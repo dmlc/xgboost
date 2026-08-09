@@ -236,6 +236,13 @@ class DeviceHistogramBuilder {
                       std::vector<common::Span<std::uint32_t const>> const& ridxs,
                       std::vector<common::Span<GradientPairInt64>> const& hists);
 
+  template <typename Bin>
+  void BuildPackedHistogram(Context const* ctx, EllpackAccessor const& matrix,
+                            FeatureGroups const& groups,
+                            linalg::MatrixView<GradientPairInt64 const> gpair,
+                            std::vector<common::Span<std::uint32_t const>> const& rows,
+                            std::vector<common::Span<Bin>> const& hists);
+
   [[nodiscard]] auto GetNodeHistogram(bst_node_t nidx) { return hist_.GetNodeHistogram(nidx); }
 
   // num histograms is the number of contiguous histograms in memory to reduce over
