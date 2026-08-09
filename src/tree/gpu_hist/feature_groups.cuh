@@ -4,6 +4,7 @@
 #ifndef FEATURE_GROUPS_CUH_
 #define FEATURE_GROUPS_CUH_
 
+#include <xgboost/base.h>
 #include <xgboost/host_device_vector.h>
 #include <xgboost/span.h>
 
@@ -42,10 +43,12 @@ struct FeatureGroup {
 /** @brief FeatureGroupsAccessor is a non-owning accessor for FeatureGroups. */
 struct FeatureGroupsAccessor {
   FeatureGroupsAccessor(common::Span<const bst_feature_t> feature_segments,
-                        common::Span<const bst_bin_t> bin_segments, bst_bin_t max_group_bins)
+                        common::Span<const bst_bin_t> bin_segments, bst_bin_t max_group_bins,
+                        std::size_t bin_bytes = sizeof(GradientPairInt64))
       : feature_segments{feature_segments},
         bin_segments{bin_segments.data()},
-        max_group_bins{max_group_bins} {}
+        max_group_bins{max_group_bins},
+        bin_bytes{bin_bytes} {}
 
   common::Span<const bst_feature_t> feature_segments;
   int const* bin_segments;
@@ -59,9 +62,12 @@ struct FeatureGroupsAccessor {
     auto p_fs = feature_segments.data();
     return {p_fs[i], p_fs[i + 1] - p_fs[i], bin_segments[i], bin_segments[i + 1] - bin_segments[i]};
   }
+  /** @brief Bytes per privatized histogram bin (GradientPairInt64 or packed int32/int64). */
+  std::size_t bin_bytes{sizeof(GradientPairInt64)};
+
   /** @brief The needed shared memory size for the largest group. */
   [[nodiscard]] std::size_t ShmemSize() const {
-    return sizeof(GradientPairInt64) * this->max_group_bins;
+    return this->bin_bytes * static_cast<std::size_t>(this->max_group_bins);
   }
 };
 
@@ -93,6 +99,8 @@ struct FeatureGroups {
   /** Maximum number of bins in a group. Useful to compute the amount of dynamic
       shared memory when launching a kernel. */
   int max_group_bins;
+  /** Bytes per histogram bin used when forming groups / sizing shared memory. */
+  std::size_t bin_bytes{sizeof(GradientPairInt64)};
 
   /**
    * @brief Creates feature groups by splitting features into groups.
@@ -101,8 +109,10 @@ struct FeatureGroups {
    * @param is_dense Whether the data matrix is dense.
    * @param shm_size Available size of shared memory per thread block (in bytes) used to
    *  compute feature groups.
+   * @param bin_bytes Bytes per privatized hist bin (16 for GradientPairInt64, 8 or 4 when packed).
    */
-  FeatureGroups(common::HistogramCuts const& cuts, bool is_dense, size_t shm_size);
+  FeatureGroups(common::HistogramCuts const& cuts, bool is_dense, size_t shm_size,
+                std::size_t bin_bytes = sizeof(GradientPairInt64));
 
   /**
    * @brief Creates a single feature group containing all features and bins.
@@ -110,12 +120,17 @@ struct FeatureGroups {
    * @notes This is used as a fallback for sparse matrices, and is also useful for
    *        testing.
    */
-  explicit FeatureGroups(const common::HistogramCuts& cuts) { this->InitSingle(cuts); }
+  explicit FeatureGroups(const common::HistogramCuts& cuts,
+                         std::size_t bin_bytes = sizeof(GradientPairInt64)) {
+    this->bin_bytes = bin_bytes;
+    this->InitSingle(cuts);
+  }
 
   [[nodiscard]] FeatureGroupsAccessor DeviceAccessor(DeviceOrd device) const {
     feature_segments.SetDevice(device);
     bin_segments.SetDevice(device);
-    return {feature_segments.ConstDeviceSpan(), bin_segments.ConstDeviceSpan(), max_group_bins};
+    return {feature_segments.ConstDeviceSpan(), bin_segments.ConstDeviceSpan(), max_group_bins,
+            bin_bytes};
   }
 
 private:
