@@ -37,14 +37,15 @@ XGBOOST_DEV_INLINE bool IsBackward(SplitKind kind, DefaultDirection dir) {
 }
 
 // Sum one target's histogram bins in [begin, end). Lane 0 receives the total.
-XGBOOST_DEV_INLINE GradientPairInt64 SumBins(GradientPairInt64 const *hist, bst_bin_t begin,
-                                             bst_bin_t end, SumT::TempStorage *storage,
+XGBOOST_DEV_INLINE GradientPairInt64 SumBins(EvaluateSplitInputs const &node, std::size_t offset,
+                                             bst_bin_t begin, bst_bin_t end,
+                                             SumT::TempStorage *storage,
                                              bst_bin_t const *sorted_idx = nullptr) {
   GradientPairInt64 local;
   auto lane_idx = cuda::ptx::get_sreg_laneid();
   for (std::int64_t i = static_cast<std::int64_t>(begin) + lane_idx; i < end;
        i += dh::WarpThreads()) {
-    local += LoadGpair(hist + (sorted_idx ? sorted_idx[i] : i));
+    local += node.Bin(offset + (sorted_idx ? sorted_idx[i] : i));
   }
   return SumT{*storage}.Sum(local);
 }
@@ -113,15 +114,15 @@ struct EvaluateSplitAgent {
     }
     return bin;
   }
-  [[nodiscard]] __device__ GradientPairInt64 const *Histogram(bst_target_t t) const {
-    return node.histogram.data() + static_cast<std::size_t>(t) * shared.n_total_bins_per_target;
+  [[nodiscard]] __device__ std::size_t Offset(bst_target_t t) const {
+    return static_cast<std::size_t>(t) * shared.n_total_bins_per_target;
   }
 
   // Sum the observed categories once for the one-hot passes.
   __device__ void SumCategories() {
     auto lane_idx = cuda::ptx::get_sreg_laneid();
     for (bst_target_t t = 0; t < this->Targets(); ++t) {
-      auto total = SumBins(this->Histogram(t), begin, end, &storage->sum);
+      auto total = SumBins(node, this->Offset(t), begin, end, &storage->sum);
       if (lane_idx == 0) {
         feature_sums[t] = total;
       }
@@ -184,8 +185,7 @@ struct EvaluateSplitAgent {
       }
       double gain = 0, left_hess = 0, right_hess = 0;
       for (bst_target_t t = 0; t < n_targets; ++t) {
-        auto bin =
-            bin_idx < limit ? LoadGpair(this->Histogram(t) + bin_offset) : GradientPairInt64{};
+        auto bin = bin_idx < limit ? node.Bin(this->Offset(t) + bin_offset) : GradientPairInt64{};
         if constexpr (kKind != SplitKind::kOneHot) {
           bin = this->ScanTile(bin, t, lane_idx);
         } else if constexpr (kDir == kRightDir) {
@@ -331,12 +331,12 @@ __device__ void RestoreBest(EvaluateSplitInputs const &input, bst_bin_t n_bins_p
   }
 
   for (std::size_t t = warp_idx; t < sums.size(); t += kWarps) {
-    auto hist = input.histogram.data() + t * n_bins_per_targets;
-    auto sum = SumBins(hist, begin, end, &storage[warp_idx], sorted_idx);
+    auto offset = t * n_bins_per_targets;
+    auto sum = SumBins(input, offset, begin, end, &storage[warp_idx], sorted_idx);
     if (lane_idx == 0) {
       if (split.kind == SplitKind::kOneHot && split.dir == kRightDir) {
         // The left child receives every observed category except the selected one.
-        sum -= LoadGpair(hist + split.bin);
+        sum -= input.Bin(offset + split.bin);
       }
       sums[t] = sum;
     }

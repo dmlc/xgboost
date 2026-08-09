@@ -4,12 +4,15 @@
  * Packed gradient/hessian histogram helpers (LightGBM-style).
  *
  * Phase 2a: fixed 32+32 packing into one int64 per bin (overflow-safe).
- * Phase 2b: adaptive — leaf_n * num_grad_quant_bins selects 8/16/32;
- *           CUDA storage uses int32 (16+16) when bits <= 16, else int64 (32+32).
+ * Phase 2b: adaptive — leaf_n * num_grad_quant_bins selects 8/16/32/64.
+ *           8/16 → pack-16, 32 → pack-32, 64 → expanded GradientPairInt64
+ *           (n > INT32_MAX / Q). Construction width is per node.
  */
 #pragma once
 
-#include <cstdint>  // for int16_t, int32_t, int64_t, uint16_t, uint32_t, uint64_t
+#include <algorithm>  // for max
+#include <cstdint>    // for int16_t, int32_t, int64_t, uint16_t, uint32_t, uint64_t
+#include <limits>     // for numeric_limits
 
 #include "xgboost/base.h"  // for GradientPairInt64, XGBOOST_DEVICE, XGBOOST_DEV_INLINE
 
@@ -22,8 +25,14 @@ namespace xgboost::tree::packed_hist {
  */
 [[nodiscard]] inline std::uint8_t HistBitsForLeaf(std::uint64_t num_data_in_leaf,
                                                   int num_grad_quant_bins) {
-  std::uint64_t max_stat =
-      num_data_in_leaf * static_cast<std::uint64_t>(std::max(num_grad_quant_bins, 1));
+  auto const bins = static_cast<std::uint64_t>(std::max(num_grad_quant_bins, 1));
+  constexpr auto kInt32Max = static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max());
+  // Packed int32 g/h fields overflow when n * Q > INT32_MAX. Check before
+  // multiplying so a huge leaf does not wrap the uint64 product.
+  if (num_data_in_leaf > kInt32Max / bins) {
+    return 64;
+  }
+  std::uint64_t max_stat = num_data_in_leaf * bins;
   if (max_stat < 256ULL) {
     return 8;
   }
@@ -33,8 +42,21 @@ namespace xgboost::tree::packed_hist {
   return 32;
 }
 
+/**
+ * @brief Packed int32 g/h fields can overflow for this many rows × Q bins.
+ */
+[[nodiscard]] inline bool NeedsExpandedHist(std::uint64_t num_data, int num_grad_quant_bins) {
+  auto bins = static_cast<std::uint64_t>(std::max(num_grad_quant_bins, 1));
+  constexpr auto kMax = static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max());
+  return num_data > kMax / bins;
+}
+
 [[nodiscard]] XGBOOST_DEVICE inline bool Use16BitHist(std::uint8_t hist_bits) {
   return hist_bits <= 16;
+}
+
+[[nodiscard]] XGBOOST_DEVICE inline bool UseExpandedHist(std::uint8_t hist_bits) {
+  return hist_bits > 32;
 }
 
 /** @brief Pack int16 grad/hess into int32 (high=grad, low=hess). */
@@ -124,15 +146,36 @@ XGBOOST_DEVICE inline void StorePackedBin(std::int64_t* slot, std::uint8_t hist_
  * @brief parent - smaller → dest with possibly different logical widths (promote/demote).
  */
 XGBOOST_DEVICE inline void SubtractPackedCross(std::int64_t const* parent, std::uint8_t parent_bits,
-                                               std::int64_t const* smaller, std::uint8_t smaller_bits,
-                                               std::int64_t* dest, std::uint8_t dest_bits,
-                                               std::size_t idx) {
+                                               std::int64_t const* smaller,
+                                               std::uint8_t smaller_bits, std::int64_t* dest,
+                                               std::uint8_t dest_bits, std::size_t idx) {
   auto p = LoadPackedBin(parent, parent_bits, idx);
   auto s = LoadPackedBin(smaller, smaller_bits, idx);
   StorePackedBin(dest, dest_bits, idx,
                  GradientPairInt64{p.GetQuantisedGrad() - s.GetQuantisedGrad(),
                                    p.GetQuantisedHess() - s.GetQuantisedHess()});
 }
+
+// Non-owning view used for both split evaluation and cross-width subtraction.
+struct HistogramView {
+  std::int64_t* words{nullptr};
+  std::uint8_t bits{64};
+
+  [[nodiscard]] XGBOOST_DEVICE GradientPairInt64 Load(std::size_t i) const {
+    if (UseExpandedHist(bits)) {
+      return reinterpret_cast<GradientPairInt64 const*>(words)[i];
+    }
+    return LoadPackedBin(words, bits, i);
+  }
+
+  XGBOOST_DEVICE void Store(std::size_t i, GradientPairInt64 const& value) const {
+    if (UseExpandedHist(bits)) {
+      reinterpret_cast<GradientPairInt64*>(words)[i] = value;
+    } else {
+      StorePackedBin(words, bits, i, value);
+    }
+  }
+};
 
 /** @brief Bytes per histogram bin in shared-memory feature groups. */
 [[nodiscard]] inline std::size_t BinBytes(std::uint8_t hist_bits) {

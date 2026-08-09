@@ -19,6 +19,7 @@
 #include "../constraints.cuh"                    // for FeatureInteractionConstraintDevice
 #include "../split_evaluator.h"                  // for TreeEvaluator, EvalParam
 #include "expand_entry.cuh"                      // for GPUExpandEntry
+#include "packed_hist.cuh"
 #include "quantiser.cuh"                         // for GradientQuantiser
 #include "xgboost/base.h"                        // for GradientPairInt64
 #include "xgboost/context.h"                     // for Context
@@ -38,6 +39,11 @@ struct EvaluateSplitInputs {
   common::Span<bst_feature_t const> feature_set;
   // Shape: [n_targets, n_total_bins_per_target]
   common::Span<GradientPairInt64 const> histogram;
+  packed_hist::HistogramView packed{};
+
+  [[nodiscard]] XGBOOST_DEVICE GradientPairInt64 Bin(std::size_t idx) const {
+    return packed.words ? packed.Load(idx) : histogram[idx];
+  }
 };
 
 // Input for evaluation kernel that can be shared by multiple tree nodes.
