@@ -25,20 +25,21 @@
 #include "gpu_hist/feature_groups.cuh"       // for FeatureGroups
 #include "gpu_hist/histogram.cuh"            // for DeviceHistogramBuilder
 #include "gpu_hist/leaf_sum.cuh"             // for LeafGradSum
-#include "gpu_hist/row_partitioner.cuh"      // for RowPartitioner
-#include "gpu_hist/sampler.cuh"              // for GradientBasedSampler
-#include "hist/hist_param.h"                 // for HistMakerTrainParam
-#include "param.h"                           // for TrainParam
-#include "sample_position.h"                 // for SamplePosition
-#include "xgboost/base.h"                    // for bst_idx_t
-#include "xgboost/collective/result.h"       // for SafeColl
-#include "xgboost/context.h"                 // for Context
-#include "xgboost/data.h"                    // for BatchParam, DMatrix
-#include "xgboost/gradient.h"                // for GradientContainer
-#include "xgboost/host_device_vector.h"      // for HostDeviceVector
-#include "xgboost/span.h"                    // for Span
-#include "xgboost/task.h"                    // for ObjInfo
-#include "xgboost/tree_model.h"              // for RegTree
+#include "gpu_hist/low_bit_histogram.cuh"
+#include "gpu_hist/row_partitioner.cuh"  // for RowPartitioner
+#include "gpu_hist/sampler.cuh"          // for GradientBasedSampler
+#include "hist/hist_param.h"             // for HistMakerTrainParam
+#include "param.h"                       // for TrainParam
+#include "sample_position.h"             // for SamplePosition
+#include "xgboost/base.h"                // for bst_idx_t
+#include "xgboost/collective/result.h"   // for SafeColl
+#include "xgboost/context.h"             // for Context
+#include "xgboost/data.h"                // for BatchParam, DMatrix
+#include "xgboost/gradient.h"            // for GradientContainer
+#include "xgboost/host_device_vector.h"  // for HostDeviceVector
+#include "xgboost/span.h"                // for Span
+#include "xgboost/task.h"                // for ObjInfo
+#include "xgboost/tree_model.h"          // for RegTree
 
 namespace xgboost::tree::cuda_impl {
 // Use a large number to handle external memory with deep trees.
@@ -150,10 +151,11 @@ inline void CalcRootSum(Context const* ctx, linalg::MatrixView<GradientPairInt64
 inline void EvaluateSplits(Context const* ctx, DMatrix const* p_fmat,
                            common::HistogramCuts const& cuts,
                            GradientQuantiserGroup const& quantiser, TrainParam const& param,
-                           common::ColumnSampler* column_sampler,
-                           DeviceHistogramBuilder* histogram, GPUHistEvaluator* evaluator,
-                           RegTree const& tree, std::vector<GPUExpandEntry> const& candidates,
-                           common::Span<GPUExpandEntry> h_out) {
+                           common::ColumnSampler* column_sampler, DeviceHistogramBuilder* histogram,
+                           GPUHistEvaluator* evaluator, RegTree const& tree,
+                           std::vector<GPUExpandEntry> const& candidates,
+                           common::Span<GPUExpandEntry> h_out,
+                           LowBitHistograms* low_bit = nullptr) {
   auto stream = ctx->CUDACtx()->Stream();
   if (h_out.empty()) {
     CHECK(candidates.empty());
@@ -170,8 +172,10 @@ inline void EvaluateSplits(Context const* ctx, DMatrix const* p_fmat,
     feature_sets.back()->SetDevice(ctx->Device());
     auto feature_set = feature_sets.back()->ConstDeviceSpan();
     // The node sum is calculated in the last apply tree split.
-    h_inputs.push_back({nidx, depth, parent, evaluator->GetNodeSum(nidx), feature_set,
-                        histogram->GetNodeHistogram(nidx)});
+    h_inputs.push_back(
+        {nidx, depth, parent, evaluator->GetNodeSum(nidx), feature_set,
+         low_bit ? common::Span<GradientPairInt64>{} : histogram->GetNodeHistogram(nidx),
+         low_bit ? low_bit->Get(nidx) : packed_hist::HistogramView{}});
   };
   if (candidates.empty()) {
     push(RegTree::kRoot, 0, RegTree::kInvalidNodeId);
