@@ -125,6 +125,17 @@ GradientQuantiserGroup::GradientQuantiserGroup(Context const* ctx,
     : GradientQuantiserGroup(
           ctx, linalg::MakeTensorView(ctx, gpair.Values(), gpair.Size(), bst_target_t{1})) {}
 
+GradientQuantiserGroup GradientQuantiserGroup::FromQuantisers(
+    Context const* ctx, std::vector<GradientQuantiser> quantisers) {
+  GradientQuantiserGroup group;
+  group.h_quantizers_ = std::move(quantisers);
+  group.d_quantizers_.resize(group.h_quantizers_.size());
+  dh::safe_cuda(cudaMemcpyAsync(group.d_quantizers_.data(), group.h_quantizers_.data(),
+                                group.h_quantizers_.size() * sizeof(GradientQuantiser),
+                                cudaMemcpyHostToDevice, ctx->CUDACtx()->Stream()));
+  return group;
+}
+
 void CalcQuantizedGpairs(Context const* ctx, linalg::MatrixView<GradientPair const> gpairs,
                          common::Span<GradientQuantiser const> roundings,
                          linalg::Matrix<GradientPairInt64>* p_out) {

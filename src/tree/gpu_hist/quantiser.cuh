@@ -124,10 +124,15 @@ class GradientQuantiserGroup {
   dh::DeviceUVector<GradientQuantiser> d_quantizers_;
 
  public:
+  GradientQuantiserGroup() = default;
   /** @brief Construct from a gradient matrix (n_samples x n_targets). */
   GradientQuantiserGroup(Context const* ctx, linalg::MatrixView<GradientPair const> gpair);
   /** @brief Convenience constructor from a vector (single-target). */
   GradientQuantiserGroup(Context const* ctx, linalg::VectorView<GradientPair const> gpair);
+
+  /** @brief Build from explicit host quantisers (e.g. low-bit LGB scales). */
+  static GradientQuantiserGroup FromQuantisers(Context const* ctx,
+                                               std::vector<GradientQuantiser> quantisers);
 
   [[nodiscard]] common::Span<GradientQuantiser const> DeviceSpan() const {
     return dh::ToSpan(this->d_quantizers_);
