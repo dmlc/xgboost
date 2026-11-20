@@ -46,52 +46,6 @@ struct DeviceSplitCandidate {
 };
 static_assert(sizeof(DeviceSplitCandidate) == 16);
 
-struct MultiSplitCandidate {
-  float loss_chg{-std::numeric_limits<float>::max()};
-  DefaultDirection dir{kLeftDir};
-  int findex{-1};
-  float fvalue{0};
-  // categorical split, either it's the split category for OHE or the threshold for partition-based
-  // split.
-  bst_cat_t thresh{-1};
-
-  bool is_cat{false};
-
-  common::Span<GradientPairInt64 const> child_sum;
-
-  MultiSplitCandidate() = default;
-
-  XGBOOST_DEVICE void Update(float loss_chg_in, DefaultDirection dir_in, float fvalue_in,
-                             int findex_in, common::Span<GradientPairInt64 const> node_sum_in,
-                             bool cat) {
-    if (loss_chg_in > loss_chg) {
-      loss_chg = loss_chg_in;
-      dir = dir_in;
-      fvalue = fvalue_in;
-      is_cat = cat;
-      child_sum = node_sum_in;
-      findex = findex_in;
-    }
-  }
-
-  /**
-   * @brief Update for partition-based splits.
-   */
-  XGBOOST_DEVICE void UpdateCat(float loss_chg_in, DefaultDirection dir_in, bst_cat_t thresh_in,
-                                bst_feature_t findex_in,
-                                common::Span<GradientPairInt64 const> node_sum_in) {
-    if (loss_chg_in > loss_chg) {
-      loss_chg = loss_chg_in;
-      dir = dir_in;
-      fvalue = std::numeric_limits<float>::quiet_NaN();
-      thresh = thresh_in;
-      is_cat = true;
-      child_sum = node_sum_in;
-      findex = findex_in;
-    }
-  }
-};
-
 namespace cuda_impl {
 inline BatchParam HistBatch(TrainParam const& param) {
   auto p = BatchParam{param.max_bin, TrainParam::DftSparseThreshold()};
@@ -109,16 +63,4 @@ inline BatchParam ApproxBatch(TrainParam const& p, common::Span<float const> hes
 }
 }  // namespace cuda_impl
 
-template <typename T>
-struct SumCallbackOp {
-  // Running prefix
-  T running_total{T{}};
-
-  SumCallbackOp() = default;
-  XGBOOST_DEVICE T operator()(T block_aggregate) {
-    T old_prefix = running_total;
-    running_total += block_aggregate;
-    return old_prefix;
-  }
-};
 }  // namespace xgboost::tree

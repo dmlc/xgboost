@@ -326,8 +326,7 @@ struct GPUHistMakerDevice {
     // Prepare for build hist
     std::vector<bst_node_t> build_nidx(candidates.size());
     std::vector<bst_node_t> subtraction_nidx(candidates.size());
-    cuda_impl::AssignNodes(*p_tree, candidates, build_nidx, subtraction_nidx,
-                           [](GPUExpandEntry const& e) { return e.right_hess < e.left_hess; });
+    cuda_impl::AssignNodes(*p_tree, candidates, build_nidx, subtraction_nidx);
     auto prefetch_copy = !build_nidx.empty() && this->NeedCopy(p_fmat, candidates);
 
     this->histogram_.AllocateHistograms(ctx_, build_nidx, subtraction_nidx);
