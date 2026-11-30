@@ -75,7 +75,7 @@ class PartitionBuilder {
       if (any_missing && bin_id == ColumnType::kMissingId) {
         go_left = default_left;
       } else {
-        go_left = pred(rid, bin_id);
+        go_left = pred(bin_id);
       }
       // The split decision is data dependent and poorly predicted. Write the row to both
       // buffers and advance only the chosen one; both buffers hold n_samples entries, and
@@ -124,12 +124,13 @@ class PartitionBuilder {
     auto node_cats = tree.NodeCats(nid);
     auto const& cut_values = gmat.cut.Values();
 
-    auto pred_hist = [&](auto ridx, auto bin_id) {
+    auto pred_hist = [&](auto bin_id) {
       if (any_cat && is_cat) {
-        auto gidx = gmat.GetGindex(ridx, fid);
+        // `bin_id` is the global bin index read from the column: the same value `GetGindex` finds
+        // by searching the row, which is slow on sparse data. Missing values never reach here.
         bool go_left = default_left;
-        if (gidx > -1) {
-          go_left = Decision(node_cats, cut_values[gidx]);
+        if (bin_id > -1) {
+          go_left = Decision(node_cats, cut_values[bin_id]);
         }
         return go_left;
       } else {
@@ -193,7 +194,7 @@ class PartitionBuilder {
       auto const bin_id = column[row_id - base_rowid];
       if (any_missing && bin_id == ColumnType::kMissingId) {
         missing_bits->Set(row_id - base_rowid);
-      } else if (pred(row_id, bin_id)) {
+      } else if (pred(bin_id)) {
         decision_bits->Set(row_id - base_rowid);
       }
     }
@@ -235,11 +236,10 @@ class PartitionBuilder {
         }
       }
     } else {
-      auto pred_hist = [&](auto ridx, auto bin_id) {
+      auto pred_hist = [&](auto bin_id) {
         if (any_cat && is_cat) {
-          auto gidx = gmat.GetGindex(ridx, fid);
-          CHECK_GT(gidx, -1);
-          return Decision(node_cats, cut_values[gidx]);
+          // See `Partition`: `bin_id` is the global bin index of a non-missing value.
+          return Decision(node_cats, cut_values[bin_id]);
         } else {
           return bin_id <= split_cond;
         }
