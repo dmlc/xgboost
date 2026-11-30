@@ -191,16 +191,6 @@ __global__ __launch_bounds__(kBlockThreads) void ScanHistogramKernel(
 }
 
 namespace {
-struct QuantizedGradientSum {
-  GradientPairInt64 const *values;
-  common::Span<GradientQuantiser const> roundings;
-
-  [[nodiscard]] XGBOOST_DEVICE std::size_t Size() const { return roundings.size(); }
-  [[nodiscard]] XGBOOST_DEVICE GradientPairPrecise operator()(std::size_t t) const {
-    return roundings.data()[t].ToFloatingPoint(values[t]);
-  }
-};
-
 struct QuantizedGradientDifference {
   GradientPairInt64 const *parent;
   GradientPairInt64 const *child;
@@ -212,7 +202,6 @@ struct QuantizedGradientDifference {
   }
 };
 
-static_assert(std::is_trivially_copyable_v<QuantizedGradientSum>);
 static_assert(std::is_trivially_copyable_v<QuantizedGradientDifference>);
 
 struct EvaluateSplitAgent {
@@ -234,7 +223,7 @@ struct EvaluateSplitAgent {
                                        TreeEvaluator::SplitEvaluator<EvalParam> const &evaluator) {
     auto offset = bin_idx * n_targets;
     auto child_values = child_scan.subspan(offset, n_targets);
-    QuantizedGradientSum child{child_values.data(), shared.roundings};
+    QuantizedGradientSum<> child{child_values.data(), shared.roundings};
     QuantizedGradientDifference sibling{node.parent_sum.data(), child_values.data(),
                                         shared.roundings};
     if constexpr (d_dir == kRightDir) {
@@ -673,7 +662,7 @@ void MultiHistEvaluator::EvaluateSplits(Context const *ctx,
     bst_node_t nidx = input.nidx;
     auto base_weight = d_weights.Base(nidx);
     auto roundings = shared_inputs.roundings;
-    QuantizedGradientSum parent_sum{input.parent_sum.data(), roundings};
+    QuantizedGradientSum<> parent_sum{input.parent_sum.data(), roundings};
     double parent_gain = evaluator.CalcGain(nidx, shared_inputs.param, parent_sum);
     double parent_hess = 0;
     for (bst_target_t t = 0; t < n_targets; ++t) {
@@ -722,7 +711,7 @@ void MultiHistEvaluator::EvaluateSplits(Context const *ctx,
     // The child_sum span in best_split points to scan_buffer_ which gets reused,
     // so we store it persistently indexed by node id.
     auto split_sum_dest = GetNodeSumImpl(d_split_sums, nidx, n_targets);
-    QuantizedGradientSum child{split_sum.data(), roundings};
+    QuantizedGradientSum<> child{split_sum.data(), roundings};
     QuantizedGradientDifference sibling{input.parent_sum.data(), split_sum.data(), roundings};
 
     double left_hess = 0, right_hess = 0;  // Sum of child hessians across all targets
