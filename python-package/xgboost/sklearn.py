@@ -1814,7 +1814,7 @@ class XGBClassifier(XGBClassifierMixIn, XGBModel):
         sample_weight_eval_set: Optional[Sequence[ArrayLike]] = None,
         base_margin_eval_set: Optional[Sequence[ArrayLike]] = None,
     ) -> "XGBClassifier":
-        # pylint: disable = attribute-defined-outside-init,too-many-statements
+        # pylint: disable = attribute-defined-outside-init,too-many-statements,too-many-branches
         with self._verbosity_context():
             # We keep the n_classes_ as a simple member instead of loading it from
             # booster in a Python property. This way we can have efficient and
@@ -1836,6 +1836,16 @@ class XGBClassifier(XGBClassifierMixIn, XGBModel):
                 expected_classes = np.arange(len(classes))
 
             n_classes = len(classes)
+            if n_classes < 2:
+                # Binary classification is treated as regression in XGBoost, so a
+                # single observed class is still a two-class model, as in `load_model`.
+                n_classes = 2
+                expected_classes = np.arange(n_classes)
+                valid_classes = bool(((classes == 0) | (classes == 1)).all())
+            else:
+                valid_classes = classes.shape == expected_classes.shape and bool(
+                    (classes == expected_classes).all()
+                )
             if self.__sklearn_is_fitted__() and self.n_classes_ != n_classes:
                 raise ValueError(
                     "The number of classes in the new labels does not match the "
@@ -1843,10 +1853,7 @@ class XGBClassifier(XGBClassifierMixIn, XGBModel):
                     f"!= {n_classes}"
                 )
             self.n_classes_ = n_classes
-            if (
-                classes.shape != expected_classes.shape
-                or not (classes == expected_classes).all()
-            ):
+            if not valid_classes:
                 raise ValueError(
                     f"Invalid classes inferred from unique values of `y`.  "
                     f"Expected: {expected_classes}, got {classes}"
