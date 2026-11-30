@@ -104,3 +104,5 @@ List of Contributors
 * [Haoda Fu](https://github.com/fuhaoda)
 * [Evan Kepner](https://github.com/EvanKepner)
   - Evan Kepner added support for os.PathLike file paths in Python
+* [adityajai119](https://github.com/adityajai119)
+  - Fixed `XGBOOST_BUILD_DOC` flag parsing in the Python library path helper

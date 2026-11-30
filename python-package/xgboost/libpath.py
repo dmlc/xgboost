@@ -13,7 +13,13 @@ class XGBoostLibraryNotFound(Exception):
 
 def is_sphinx_build() -> bool:
     """`XGBOOST_BUILD_DOC` is used by the sphinx conf.py to skip building the C++ code."""
-    return bool(os.environ.get("XGBOOST_BUILD_DOC", False))
+    return os.environ.get("XGBOOST_BUILD_DOC", "").strip().lower() not in (
+        "",
+        "0",
+        "false",
+        "no",
+        "off",
+    )
 
 
 def find_lib_path() -> List[str]:
