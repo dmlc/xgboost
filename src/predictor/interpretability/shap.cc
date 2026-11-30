@@ -722,54 +722,54 @@ void ApproxFeatureImportance(Context const *ctx, DMatrix *p_fmat,
   auto base_margin = info.base_margin_.View(device);
 
   auto process_view = [&](auto &&view) {
-    common::ParallelFor(
-        view.Size(), n_threads, common::WithWorker([&](auto i, common::Worker worker) {
-          auto tid = worker.Id();
-          auto &feats = feats_tloc[tid];
-          if (feats.Size() == 0) {
-            feats.Init(model.learner_model_state->num_feature);
-          }
-          auto &this_tree_contribs = contribs_tloc[tid];
-          std::vector<bst_feature_t> path_features;
-          auto row_idx = view.base_rowid + i;
-          auto n_valid = view.DoFill(i, feats.Data().data());
-          feats.HasMissing(n_valid != feats.Size());
-          for (bst_target_t gid = 0; gid < n_groups; ++gid) {
-            float *p_contribs = &contribs[(row_idx * n_groups + gid) * ncolumns];
-            for (bst_tree_t j = 0; j < tree_end; ++j) {
-              if (h_tree_groups[j] != gid) {
-                continue;
-              }
+    common::ParallelFor(view.Size(), n_threads,
+                        common::WithWorker([&](auto i, common::Worker worker) {
+                          auto tid = worker.Id();
+                          auto &feats = feats_tloc[tid];
+                          if (feats.Size() == 0) {
+                            feats.Init(model.learner_model_state->num_feature);
+                          }
+                          auto &this_tree_contribs = contribs_tloc[tid];
+                          std::vector<bst_feature_t> path_features;
+                          auto row_idx = view.base_rowid + i;
+                          auto n_valid = view.DoFill(i, feats.Data().data());
+                          feats.HasMissing(n_valid != feats.Size());
+                          for (bst_target_t gid = 0; gid < n_groups; ++gid) {
+                            float *p_contribs = &contribs[(row_idx * n_groups + gid) * ncolumns];
+                            for (bst_tree_t j = 0; j < tree_end; ++j) {
+                              if (h_tree_groups[j] != gid) {
+                                continue;
+                              }
 
-              path_features.clear();
-              auto const sc_tree = model.trees[j]->HostScView();
-              CalculateApproxContributions(sc_tree, feats, &mean_values[j], &this_tree_contribs,
-                                           &path_features);
-              auto const weight = tree_weights == nullptr ? 1 : (*tree_weights)[j];
-              if (std::isfinite(weight)) {
-                for (auto fidx : path_features) {
-                  p_contribs[fidx] += this_tree_contribs[fidx] * weight;
-                  this_tree_contribs[fidx] = 0.0f;
-                }
-                auto const bias = ncolumns - 1;
-                p_contribs[bias] += this_tree_contribs[bias] * weight;
-                this_tree_contribs[bias] = 0.0f;
-              } else {
-                for (size_t ci = 0; ci < ncolumns; ++ci) {
-                  p_contribs[ci] += this_tree_contribs[ci] * weight;
-                  this_tree_contribs[ci] = 0.0f;
-                }
-              }
-            }
-            if (base_margin.Size() != 0) {
-              CHECK_EQ(base_margin.Shape(1), n_groups);
-              p_contribs[ncolumns - 1] += base_margin(row_idx, gid);
-            } else {
-              p_contribs[ncolumns - 1] += base_score(gid);
-            }
-          }
-          feats.Drop();
-        }));
+                              path_features.clear();
+                              auto const sc_tree = model.trees[j]->HostScView();
+                              CalculateApproxContributions(sc_tree, feats, &mean_values[j],
+                                                           &this_tree_contribs, &path_features);
+                              auto const weight = tree_weights == nullptr ? 1 : (*tree_weights)[j];
+                              if (std::isfinite(weight)) {
+                                for (auto fidx : path_features) {
+                                  p_contribs[fidx] += this_tree_contribs[fidx] * weight;
+                                  this_tree_contribs[fidx] = 0.0f;
+                                }
+                                auto const bias = ncolumns - 1;
+                                p_contribs[bias] += this_tree_contribs[bias] * weight;
+                                this_tree_contribs[bias] = 0.0f;
+                              } else {
+                                for (size_t ci = 0; ci < ncolumns; ++ci) {
+                                  p_contribs[ci] += this_tree_contribs[ci] * weight;
+                                  this_tree_contribs[ci] = 0.0f;
+                                }
+                              }
+                            }
+                            if (base_margin.Size() != 0) {
+                              CHECK_EQ(base_margin.Shape(1), n_groups);
+                              p_contribs[ncolumns - 1] += base_margin(row_idx, gid);
+                            } else {
+                              p_contribs[ncolumns - 1] += base_score(gid);
+                            }
+                          }
+                          feats.Drop();
+                        }));
   };
 
   LaunchShap(ctx, p_fmat, model, process_view);
