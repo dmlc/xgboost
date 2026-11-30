@@ -124,7 +124,7 @@ class PartitionBuilder {
     auto node_cats = tree.NodeCats(nid);
     auto const& cut_values = gmat.cut.Values();
 
-    auto pred_hist = [&](auto ridx, auto bin_id) {
+    auto pred_hist = [&](auto, auto bin_id) {
       if (any_cat && is_cat) {
         // `bin_id` is the global bin index read from the column: the same value `GetGindex` finds
         // by searching the row, which is slow on sparse data. Missing values never reach here.
@@ -236,7 +236,7 @@ class PartitionBuilder {
         }
       }
     } else {
-      auto pred_hist = [&](auto ridx, auto bin_id) {
+      auto pred_hist = [&](auto, auto bin_id) {
         if (any_cat && is_cat) {
           // See `Partition`: `bin_id` is the global bin index of a non-missing value.
           return Decision(node_cats, cut_values[bin_id]);
