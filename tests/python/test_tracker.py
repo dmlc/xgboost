@@ -1,7 +1,8 @@
 import re
+from concurrent.futures import Executor
 from functools import partial, update_wrapper
 from platform import system
-from typing import Dict, Union
+from typing import Dict, List, Union
 
 import numpy as np
 import pytest
@@ -64,7 +65,7 @@ def test_worker_port() -> None:
     tracker.start()
     args = tracker.worker_args()
 
-    def local_test(worker_id: int, rabit_args: dict) -> int:
+    def local_test(worker_id: int, rabit_args: Dict[str, Union[str, int]]) -> int:
         cfg = collective.Config(worker_port=lambda: 0)
         cfg.update_worker_args(rabit_args)
         assert rabit_args["dmlc_worker_port"] == 0
@@ -81,12 +82,12 @@ def test_worker_port() -> None:
         assert sum(results) == n_workers
 
 
-def run_rabit_ops(pool, n_workers: int, address: str) -> None:
+def run_rabit_ops(pool: Executor, n_workers: int, address: str) -> None:
     tracker = RabitTracker(host_ip=address, n_workers=n_workers)
     tracker.start()
     args = tracker.worker_args()
 
-    def local_test(worker_id: int, rabit_args: dict) -> int:
+    def local_test(worker_id: int, rabit_args: Dict[str, Union[str, int]]) -> int:
         with collective.CommunicatorContext(**rabit_args):
             a = 1
             assert collective.is_distributed()
@@ -106,7 +107,7 @@ def run_rabit_ops(pool, n_workers: int, address: str) -> None:
 
 
 @pytest.mark.skipif(**tm.no_loky())
-def test_rabit_ops():
+def test_rabit_ops() -> None:
     from loky import get_reusable_executor
 
     n_workers = 4
@@ -116,7 +117,7 @@ def test_rabit_ops():
 
 @pytest.mark.skipif(**tm.no_ipv6())
 @pytest.mark.skipif(**tm.no_loky())
-def test_rabit_ops_ipv6():
+def test_rabit_ops_ipv6() -> None:
     from loky import get_reusable_executor
 
     n_workers = 4
@@ -124,7 +125,7 @@ def test_rabit_ops_ipv6():
         run_rabit_ops(pool, n_workers, "::1")
 
 
-def run_allreduce(pool, n_workers: int) -> None:
+def run_allreduce(pool: Executor, n_workers: int) -> None:
     tracker = RabitTracker(host_ip="127.0.0.1", n_workers=n_workers)
     tracker.start()
     args = tracker.worker_args()
@@ -157,12 +158,12 @@ def test_allreduce() -> None:
             run_allreduce(pool, n_workers)
 
 
-def run_broadcast(pool, n_workers: int) -> None:
+def run_broadcast(pool: Executor, n_workers: int) -> None:
     tracker = RabitTracker(host_ip="127.0.0.1", n_workers=n_workers)
     tracker.start()
     args = tracker.worker_args()
 
-    def local_test(worker_id: int, rabit_args: Dict[str, Union[str, int]]):
+    def local_test(worker_id: int, rabit_args: Dict[str, Union[str, int]]) -> int:
         with collective.CommunicatorContext(**rabit_args):
             res = collective.broadcast(17, 0)
             return res
@@ -173,7 +174,7 @@ def run_broadcast(pool, n_workers: int) -> None:
 
 
 @pytest.mark.skipif(**tm.no_loky())
-def test_broadcast():
+def test_broadcast() -> None:
     from loky import get_reusable_executor
 
     n_workers = 4
@@ -191,10 +192,12 @@ def test_rank_assignment() -> None:
     from xgboost import dask as dxgb
     from xgboost.testing.dask import get_rabit_args
 
-    def local_test(worker_id):
+    def local_test(worker_id: int) -> None:
         with dxgb.CommunicatorContext(**args) as ctx:
             task_id = ctx["DMLC_TASK_ID"]
+            assert isinstance(task_id, str)
             matched = re.search(".*-([0-9]).*", task_id)
+            assert matched is not None
             rank = collective.get_rank()
             # As long as the number of workers is lesser than 10, rank and worker id
             # should be the same
@@ -221,7 +224,7 @@ ops_strategy = strategies.lists(
     max_examples=10,
     suppress_health_check=[HealthCheck.function_scoped_fixture],
 )
-def test_ops_restart_comm(ops, size) -> None:
+def test_ops_restart_comm(ops: List[str], size: int) -> None:
     from loky import get_reusable_executor
 
     n_workers = 8
