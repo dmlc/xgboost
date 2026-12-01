@@ -113,11 +113,13 @@ score for each row. Sort rows by descending score within each query group:
 
     scores = ranker.predict(X)
     ranked_rows = np.lexsort((-scores, qid))
+    ranked_scores = scores[ranked_rows]
 
   .. code-tab:: r R
 
     scores <- predict(ranker, dtrain)
     ranked_rows <- order(qid, -scores)
+    ranked_scores <- scores[ranked_rows]
 
 Cross-validation with scikit-learn
 ==================================
