@@ -348,25 +348,29 @@ TEST(GpuHist, PartitionInterleavedFeatures) {
       EvaluateSplitInputs{0, 0, parent_sum, dh::ToSpan(feature_set), dh::ToSpan(tied_node_0)};
   tie_inputs[1] =
       EvaluateSplitInputs{1, 0, parent_sum, dh::ToSpan(feature_set), dh::ToSpan(tied_node_1)};
-  auto sorted = evaluator.SortHistogram(&ctx, dh::ToSpan(tie_inputs), shared_inputs,
-                                        evaluator.GetEvaluator());
-  std::vector<bst_feature_t> h_sorted(sorted.size());
+  auto sorted = evaluator.SortHistogram(&ctx, dh::ToSpan(tie_inputs), shared_inputs);
+  std::vector<bst_bin_t> h_sorted(sorted.size());
   dh::CopyDeviceSpanToVector(&h_sorted, sorted);
-  auto const total_bins = static_cast<bst_feature_t>(cuts.TotalBins());
-  auto const base_0 = bst_feature_t{0};
-  auto const base_1 = total_bins;
-  EXPECT_EQ(h_sorted[base_0 + 0], base_0 + 1);
-  EXPECT_EQ(h_sorted[base_0 + 1], base_0 + 2);
-  EXPECT_EQ(h_sorted[base_0 + 2], base_0 + 0);
-  EXPECT_EQ(h_sorted[base_1 + 0], base_1 + 0);
-  EXPECT_EQ(h_sorted[base_1 + 1], base_1 + 2);
-  EXPECT_EQ(h_sorted[base_1 + 2], base_1 + 1);
-  for (bst_feature_t node = 0; node < 2; ++node) {
+  // The sorted indices are local to each node.
+  auto const total_bins = cuts.TotalBins();
+  EXPECT_EQ(h_sorted[0], 1);
+  EXPECT_EQ(h_sorted[1], 2);
+  EXPECT_EQ(h_sorted[2], 0);
+  EXPECT_EQ(h_sorted[total_bins + 0], 0);
+  EXPECT_EQ(h_sorted[total_bins + 1], 2);
+  EXPECT_EQ(h_sorted[total_bins + 2], 1);
+  for (std::size_t node = 0; node < 2; ++node) {
     auto base = node * total_bins;
-    EXPECT_EQ(h_sorted[base + 8], base + 9);
-    EXPECT_EQ(h_sorted[base + 9], base + 10);
-    EXPECT_EQ(h_sorted[base + 10], base + 8);
+    EXPECT_EQ(h_sorted[base + 8], 9);
+    EXPECT_EQ(h_sorted[base + 9], 10);
+    EXPECT_EQ(h_sorted[base + 10], 8);
   }
+
+  // Reusing the evaluator with a one-hot threshold above every category count skips sorting.
+  tparam.max_cat_to_onehot = 4;
+  shared_inputs.param = EvalParam{tparam};
+  evaluator.Reset(&ctx, cuts, dh::ToSpan(feature_types), feature_set.size(), tparam);
+  EXPECT_TRUE(evaluator.SortHistogram(&ctx, dh::ToSpan(tie_inputs), shared_inputs).empty());
 }
 
 TEST(GpuHist, PartitionTwoNodes) {

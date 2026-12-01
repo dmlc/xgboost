@@ -4,10 +4,11 @@
  * @brief Some components of GPU Hist evaluator, this file only exist to reduce nvcc
  *        compilation time.
  */
-#include <thrust/copy.h>      // for copy_if
-#include <thrust/for_each.h>  // for for_each
-#include <thrust/logical.h>   // for any_of
-#include <thrust/sort.h>      // for stable_sort
+#include <thrust/copy.h>       // for copy_if
+#include <thrust/for_each.h>   // for for_each
+#include <thrust/logical.h>    // for any_of
+#include <thrust/sort.h>       // for stable_sort
+#include <thrust/transform.h>  // for transform
 
 #include <cuda/std/tuple>  // for make_tuple, get
 
@@ -25,24 +26,29 @@ void GPUHistEvaluator::Reset(Context const *ctx, common::HistogramCuts const &cu
   param_ = param;
   tree_evaluator_ = TreeEvaluator{param, n_features, ctx->Device(), 1u};
   has_categoricals_ = cuts.HasCategorical();
+  this->feature_idx_.clear();
   if (cuts.HasCategorical()) {
-    auto ptrs = cuts.cut_ptrs_.ConstDeviceSpan();
-    auto beg = dh::make_counting_iterator<size_t>(1ul);
-    auto end = dh::make_counting_iterator<size_t>(ptrs.size());
-    auto to_onehot = param.max_cat_to_onehot;
-    // This condition avoids sort-based split function calls if the users want
-    // onehot-encoding-based splits.
-    // For some reason, any_of adds 1.5 minutes to compilation time for CUDA 11.x.
-    need_sort_histogram_ =
-        thrust::any_of(ctx->CUDACtx()->CTP(), beg, end, [=] XGBOOST_DEVICE(size_t i) {
-          auto idx = i - 1;
-          if (common::IsCat(ft, idx)) {
-            auto n_bins = ptrs[i] - ptrs[idx];
-            bool use_sort = !common::UseOneHot(n_bins, to_onehot);
-            return use_sort;
+    auto feature_segments = cuts.cut_ptrs_.ConstDeviceSpan();
+    auto feature_it = dh::make_counting_iterator<bst_feature_t>(0);
+    auto max_cat_to_onehot = param.max_cat_to_onehot;
+    bool has_partition_splits = thrust::any_of(
+        ctx->CUDACtx()->CTP(), feature_it, feature_it + (feature_segments.size() - 1),
+        [=] XGBOOST_DEVICE(bst_feature_t fidx) {
+          if (!common::IsCat(ft, fidx)) {
+            return false;
           }
-          return false;
+          auto n_cats = feature_segments[fidx + 1] - feature_segments[fidx];
+          return n_cats > 0 && !common::UseOneHot(n_cats, max_cat_to_onehot);
         });
+    if (has_partition_splits) {
+      auto n_total_bins = cuts.TotalBins();
+      this->feature_idx_.resize(n_total_bins);
+      auto it = dh::make_counting_iterator<bst_bin_t>(0);
+      thrust::transform(ctx->CUDACtx()->CTP(), it, it + n_total_bins, this->feature_idx_.begin(),
+                        [=] XGBOOST_DEVICE(bst_bin_t bin) -> bst_feature_t {
+                          return dh::SegmentId(feature_segments, bin);
+                        });
+    }
 
     node_categorical_storage_size_ =
         common::CatBitField::ComputeStorageSize(cuts.MaxCategory() + 1);
@@ -51,93 +57,83 @@ void GPUHistEvaluator::Reset(Context const *ctx, common::HistogramCuts const &cu
     h_split_cats_.resize(node_categorical_storage_size_);
     dh::safe_cuda(cudaMemsetAsync(split_cats_.data().get(), '\0',
                                   split_cats_.size() * sizeof(CatST), ctx->CUDACtx()->Stream()));
-
-    cat_sorted_idx_.resize(cuts.cut_values_.Size() * 2);  // evaluate 2 nodes at a time.
-    sort_input_.resize(cat_sorted_idx_.size());
-
-    /**
-     * cache feature index binary search result
-     */
-    feature_idx_.resize(cat_sorted_idx_.size());
-    auto it = dh::make_counting_iterator(0ul);
-    thrust::transform(ctx->CUDACtx()->CTP(), it, it + feature_idx_.size(), feature_idx_.begin(),
-                      [=] XGBOOST_DEVICE(size_t i) {
-                        auto fidx = dh::SegmentId(ptrs, i);
-                        return fidx;
-                      });
   }
   device_ = ctx->Device();
 }
 
-common::Span<bst_feature_t const> GPUHistEvaluator::SortHistogram(
-    Context const *ctx, common::Span<const EvaluateSplitInputs> d_inputs,
-    EvaluateSplitSharedInputs shared_inputs, TreeEvaluator::SplitEvaluator<EvalParam> evaluator) {
-  auto sorted_idx = this->SortedIdx(d_inputs.size(), shared_inputs.feature_values.size());
-  dh::Iota(sorted_idx, ctx->CUDACtx()->Stream());
-  auto data = this->SortInput(d_inputs.size(), shared_inputs.feature_values.size());
-  auto it = dh::make_counting_iterator(0u);
-  auto d_feature_idx = dh::ToSpan(feature_idx_);
-  auto total_bins = shared_inputs.feature_values.size();
-  dh::TemporaryArray<bst_feature_t> partition_bins(data.size());
-  auto d_partition_bins = dh::ToSpan(partition_bins);
-  auto to_onehot = shared_inputs.param.max_cat_to_onehot;
-  auto partition_end = thrust::copy_if(ctx->CUDACtx()->CTP(), it, it + data.size(),
-                                       partition_bins.data(), [=] XGBOOST_DEVICE(std::uint32_t i) {
-                                         auto bin = i % total_bins;
-                                         auto fidx = d_feature_idx[bin];
-                                         auto feature_bins =
-                                             shared_inputs.feature_segments[fidx + 1] -
-                                             shared_inputs.feature_segments[fidx];
-                                         return common::IsCat(shared_inputs.feature_types, fidx) &&
-                                                !common::UseOneHot(feature_bins, to_onehot);
+// Sort partition-based features by category weight. The result is node-local bin indices.
+common::Span<bst_bin_t const> GPUHistEvaluator::SortHistogram(
+    Context const *ctx, common::Span<EvaluateSplitInputs const> d_inputs,
+    EvaluateSplitSharedInputs const &shared_inputs) {
+  if (this->feature_idx_.empty()) {
+    return {};
+  }
+  std::size_t n_total_bins = shared_inputs.feature_values.size();
+  std::size_t n = d_inputs.size() * n_total_bins;
+  this->sorted_idx_.resize(n);
+  auto shared = shared_inputs;
+
+  auto it = dh::make_counting_iterator<std::size_t>(0ul);
+  auto d_feature_idx = dh::ToSpan(this->feature_idx_);
+  dh::TemporaryArray<std::size_t> partition_bins(n);  // bins that are part of partition-based split
+  auto partition_end = thrust::copy_if(ctx->CUDACtx()->CTP(), it, it + n, partition_bins.data(),
+                                       [=] XGBOOST_DEVICE(std::size_t i) {
+                                         // The % maps index back to node-local
+                                         return shared.IsPartition(d_feature_idx[i % n_total_bins]);
                                        });
-  auto partition_n = partition_end - partition_bins.data();
-  auto partition_key = data.subspan(0, partition_n);
-  thrust::for_each(
-      ctx->CUDACtx()->CTP(), it, it + partition_n, [=] XGBOOST_DEVICE(std::uint32_t k) {
-        auto global_idx = d_partition_bins[k];
-        auto node = global_idx / total_bins;
-        auto bin = global_idx % total_bins;
-        auto const &input = d_inputs[node];
-        auto grad = shared_inputs.rounding.ToFloatingPoint(input.gradient_histogram[bin]);
-        auto lw = evaluator.CalcWeightCat(grad);
-        partition_key[k] = cuda::std::make_tuple(global_idx, lw);
-      });
+  auto partition_n = std::distance(partition_bins.data(), partition_end);
+  auto d_partition_bins = dh::ToSpan(partition_bins).subspan(0, partition_n);
+
+  using SortPair = cuda::std::tuple<std::size_t, double>;
+  dh::TemporaryArray<SortPair> keys(partition_n);
+  auto d_keys = dh::ToSpan(keys);
+  auto evaluator = this->GetEvaluator();
+  thrust::for_each_n(ctx->CUDACtx()->CTP(), it, partition_n, [=] XGBOOST_DEVICE(std::size_t k) {
+    auto global_bin_idx = d_partition_bins[k];
+    auto const &input = d_inputs[global_bin_idx / n_total_bins];
+    auto bin_idx = global_bin_idx % n_total_bins;
+    common::Span<GradientQuantiser const, 1> roundings{&shared.rounding, 1};
+    common::Span<GradientPairInt64 const, 1> parent_sum{&input.parent_sum, 1};
+    double score = 0;
+    auto n_split_targets = roundings.size();
+    for (bst_target_t t = 0; t < n_split_targets; ++t) {
+      auto rounding = roundings[t];
+      auto child = rounding.ToFloatingPoint(input.gradient_histogram[t * n_total_bins + bin_idx]);
+      if (n_split_targets == 1) {
+        score = evaluator.CalcWeightCat(child);
+      } else {
+        // Project the child weight onto the parent weight.
+        auto parent = rounding.ToFloatingPoint(parent_sum[t]);
+        score += evaluator.CalcWeightCat(parent) * evaluator.CalcWeightCat(child);
+      }
+    }
+    d_keys[k] = cuda::std::make_tuple(global_bin_idx, score);
+  });
   // Sort an array segmented according to
   // - nodes
   // - features within each node
-  // - gradients within each feature
-  thrust::stable_sort(ctx->CUDACtx()->CTP(), dh::tbegin(partition_key), dh::tend(partition_key),
+  // - scores within each feature
+  thrust::stable_sort(ctx->CUDACtx()->CTP(), keys.data(), keys.data() + partition_n,
                       [=] XGBOOST_DEVICE(SortPair const &l, SortPair const &r) {
                         auto li = cuda::std::get<0>(l);
                         auto ri = cuda::std::get<0>(r);
-
-                        auto l_node = li / total_bins;
-                        auto r_node = ri / total_bins;
-
+                        auto l_node = li / n_total_bins;
+                        auto r_node = ri / n_total_bins;
                         if (l_node != r_node) {
-                          return l_node < r_node;  // not the same node
+                          return l_node < r_node;
                         }
-
-                        li = li % total_bins;
-                        ri = ri % total_bins;
-
-                        auto lfidx = d_feature_idx[li];
-                        auto rfidx = d_feature_idx[ri];
-
+                        auto lfidx = d_feature_idx[li % n_total_bins];
+                        auto rfidx = d_feature_idx[ri % n_total_bins];
                         if (lfidx != rfidx) {
-                          return lfidx < rfidx;  // not the same feature
+                          return lfidx < rfidx;
                         }
-
-                        auto lw = cuda::std::get<1>(l);
-                        auto rw = cuda::std::get<1>(r);
-                        return lw < rw;
+                        return cuda::std::get<1>(l) < cuda::std::get<1>(r);
                       });
-  thrust::for_each(ctx->CUDACtx()->CTP(), it, it + partition_n,
-                   [=] XGBOOST_DEVICE(std::uint32_t k) {
-                     sorted_idx[d_partition_bins[k]] = cuda::std::get<0>(partition_key[k]);
-                   });
-
-  return dh::ToSpan(cat_sorted_idx_);
+  auto sorted_idx = dh::ToSpan(this->sorted_idx_);
+  thrust::for_each_n(ctx->CUDACtx()->CTP(), it, partition_n, [=] XGBOOST_DEVICE(std::size_t k) {
+    // Map bin to its sorted idx.
+    sorted_idx[d_partition_bins[k]] = cuda::std::get<0>(d_keys[k]) % n_total_bins;
+  });
+  return sorted_idx;
 }
 }  // namespace xgboost::tree

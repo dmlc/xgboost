@@ -13,6 +13,7 @@
 #include "../split_gain.h"                // for ThresholdLossChange
 #include "evaluate_splits.cuh"
 #include "expand_entry.cuh"
+#include "histogram.cuh"  // for LoadGpair
 
 namespace xgboost::tree {
 // With constraints
@@ -100,15 +101,6 @@ class EvaluateSplitAgent {
       local_sum += LoadGpair(node_histogram + idx);
     }
     return WarpSum(local_sum);
-  }
-
-  // Load using efficient 128 vector load instruction
-  __device__ __forceinline__ static GradientPairInt64 LoadGpair(const GradientPairInt64 *ptr) {
-    float4 tmp = *reinterpret_cast<const float4 *>(ptr);
-    auto gpair = *reinterpret_cast<const GradientPairInt64 *>(&tmp);
-    static_assert(sizeof(decltype(gpair)) == sizeof(float4),
-                  "Vector type size does not match gradient pair size.");
-    return gpair;
   }
 
   __device__ __forceinline__ void Numerical(DeviceSplitCandidate *best_split) {
@@ -213,8 +205,8 @@ class EvaluateSplitAgent {
    * \brief Partition-based split for categorical feature.
    */
   __device__ __forceinline__ void Partition(DeviceSplitCandidate *best_split,
-                                            common::Span<bst_feature_t> sorted_idx,
-                                            std::size_t node_offset, EvalParam const &param) {
+                                            common::Span<bst_bin_t const> sorted_idx,
+                                            EvalParam const &param) {
     bst_bin_t n_bins_feature = gidx_end - gidx_begin;
     auto n_bins = std::min(param.max_cat_threshold, n_bins_feature);
 
@@ -226,8 +218,8 @@ class EvaluateSplitAgent {
       auto it = scan_begin + static_cast<bst_bin_t>(threadIdx.x);
       bool thread_active = it < it_end;
 
-      auto right_sum = thread_active ? LoadGpair(node_histogram + sorted_idx[it] - node_offset)
-                                     : GradientPairInt64();
+      auto right_sum =
+          thread_active ? LoadGpair(node_histogram + sorted_idx[it]) : GradientPairInt64();
       // No min value for cat feature, use inclusive scan.
       BlockScanT(temp_storage->scan).InclusiveSum(right_sum, right_sum, prefix_op);
       GradientPairInt64 left_sum = parent_sum - right_sum;
@@ -244,8 +236,8 @@ class EvaluateSplitAgent {
       auto it = scan_begin - static_cast<bst_bin_t>(threadIdx.x);
       bool thread_active = it > it_end;
 
-      auto left_sum = thread_active ? LoadGpair(node_histogram + sorted_idx[it] - node_offset)
-                                    : GradientPairInt64();
+      auto left_sum =
+          thread_active ? LoadGpair(node_histogram + sorted_idx[it]) : GradientPairInt64();
       // No min value for cat feature, use inclusive scan.
       BlockScanT(temp_storage->scan).InclusiveSum(left_sum, left_sum, prefix_op);
       GradientPairInt64 right_sum = parent_sum - left_sum;
@@ -258,7 +250,7 @@ class EvaluateSplitAgent {
 template <int kBlockThreads>
 __global__ __launch_bounds__(kBlockThreads) void EvaluateSplitsKernel(
     bst_feature_t max_active_features, common::Span<const EvaluateSplitInputs> d_inputs,
-    const EvaluateSplitSharedInputs shared_inputs, common::Span<bst_feature_t> sorted_idx,
+    const EvaluateSplitSharedInputs shared_inputs, common::Span<bst_bin_t const> sorted_idx,
     const TreeEvaluator::SplitEvaluator<EvalParam> evaluator,
     common::Span<DeviceSplitCandidate> out_candidates) {
   // Aligned && shared storage for best_split
@@ -299,7 +291,7 @@ __global__ __launch_bounds__(kBlockThreads) void EvaluateSplitsKernel(
       auto total_bins = shared_inputs.feature_values.size();
       size_t offset = total_bins * input_idx;
       auto node_sorted_idx = sorted_idx.subspan(offset, total_bins);
-      agent.Partition(&best_split, node_sorted_idx, offset, shared_inputs.param);
+      agent.Partition(&best_split, node_sorted_idx, shared_inputs.param);
     }
   } else {
     agent.Numerical(&best_split);
@@ -321,8 +313,8 @@ __device__ DeviceSplitCandidate operator+(const DeviceSplitCandidate &a,
  * \brief Set the bits for categorical splits based on the split threshold.
  */
 __device__ void SetCategoricalSplit(const EvaluateSplitSharedInputs &shared_inputs,
-                                    common::Span<bst_feature_t const> d_sorted_idx,
-                                    bst_feature_t fidx, std::size_t input_idx,
+                                    common::Span<bst_bin_t const> d_sorted_idx, bst_feature_t fidx,
+                                    std::size_t input_idx,
                                     common::Span<common::CatBitField::value_type> out,
                                     DeviceSplitCandidate *p_out_split) {
   auto &out_split = *p_out_split;
@@ -337,7 +329,6 @@ __device__ void SetCategoricalSplit(const EvaluateSplitSharedInputs &shared_inpu
   // partition-based split
   auto node_sorted_idx = d_sorted_idx.subspan(shared_inputs.feature_values.size() * input_idx,
                                               shared_inputs.feature_values.size());
-  size_t node_offset = input_idx * shared_inputs.feature_values.size();
   auto const best_thresh = out_split.thresh;
   if (best_thresh == -1) {
     return;
@@ -348,8 +339,8 @@ __device__ void SetCategoricalSplit(const EvaluateSplitSharedInputs &shared_inpu
   bst_bin_t partition = forward ? best_thresh + 1 : best_thresh;
   auto beg = dh::tcbegin(f_sorted_idx);
   assert(partition > 0 && "Invalid partition.");
-  thrust::for_each(thrust::seq, beg, beg + partition, [&](size_t c) {
-    auto cat = shared_inputs.feature_values[c - node_offset];
+  thrust::for_each(thrust::seq, beg, beg + partition, [&](bst_bin_t bin) {
+    auto cat = shared_inputs.feature_values[bin];
     out_cats.Set(common::AsCat(cat));
   });
 }
@@ -359,9 +350,7 @@ void GPUHistEvaluator::LaunchEvaluateSplits(Context const *ctx, bst_feature_t ma
                                             EvaluateSplitSharedInputs shared_inputs,
                                             TreeEvaluator::SplitEvaluator<EvalParam> evaluator,
                                             common::Span<DeviceSplitCandidate> out_splits) {
-  if (need_sort_histogram_) {
-    this->SortHistogram(ctx, d_inputs, shared_inputs, evaluator);
-  }
+  auto d_sorted_idx = this->SortHistogram(ctx, d_inputs, shared_inputs);
 
   size_t combined_num_features = max_active_features * d_inputs.size();
   // Every block writes its candidate, no initialization is needed.
@@ -372,8 +361,7 @@ void GPUHistEvaluator::LaunchEvaluateSplits(Context const *ctx, bst_feature_t ma
   dh::LaunchKernel{static_cast<uint32_t>(combined_num_features), kBlockThreads, 0,  // NOLINT
                    ctx->CUDACtx()->Stream()}(
       EvaluateSplitsKernel<kBlockThreads>, max_active_features, d_inputs, shared_inputs,
-      this->SortedIdx(d_inputs.size(), shared_inputs.feature_values.size()), evaluator,
-      dh::ToSpan(feature_best_splits));
+      d_sorted_idx, evaluator, dh::ToSpan(feature_best_splits));
 
   // Reduce to get best candidate for left and right child over all features
   auto reduce_offset = dh::MakeTransformIterator<size_t>(
@@ -416,7 +404,7 @@ void GPUHistEvaluator::EvaluateSplits(Context const *ctx, const std::vector<bst_
   this->LaunchEvaluateSplits(ctx, max_active_features, d_inputs, shared_inputs, evaluator,
                              out_splits);
 
-  auto d_sorted_idx = this->SortedIdx(d_inputs.size(), shared_inputs.feature_values.size());
+  auto d_sorted_idx = dh::ToSpan(sorted_idx_);
   auto d_entries = out_entries;
   auto device_cats_accessor = this->DeviceCatStorage(nidx);
   // turn candidate into entry, along with handling sort based split.

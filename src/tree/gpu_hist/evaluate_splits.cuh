@@ -5,8 +5,6 @@
 #define EVALUATE_SPLITS_CUH_
 #include <xgboost/span.h>
 
-#include <cuda/std/tuple>  // for tuple
-
 #include "../../common/categorical.h"
 #include "../../common/cuda_pinned_allocator.h"
 #include "../../common/cuda_stream.h"       // for Stream
@@ -51,8 +49,16 @@ struct EvaluateSplitSharedInputs {
   common::Span<const float> feature_values;
   bool is_dense;
   [[nodiscard]] XGBOOST_DEVICE auto Features() const { return feature_segments.size() - 1; }
-  [[nodiscard]] __device__ std::uint32_t FeatureBins(bst_feature_t fidx) const {
+  [[nodiscard]] XGBOOST_DEVICE bool IsCategorical(bst_feature_t fidx) const {
+    return common::IsCat(this->feature_types, fidx);
+  }
+  [[nodiscard]] XGBOOST_DEVICE std::uint32_t FeatureBins(bst_feature_t fidx) const {
     return feature_segments[fidx + 1] - feature_segments[fidx];
+  }
+  // Whether the feature uses a sort-based partition split.
+  [[nodiscard]] XGBOOST_DEVICE bool IsPartition(bst_feature_t fidx) const {
+    return this->IsCategorical(fidx) &&
+           !common::UseOneHot(this->FeatureBins(fidx), this->param.max_cat_to_onehot);
   }
 };
 
@@ -81,17 +87,11 @@ class GPUHistEvaluator {
   // stream for copying categories from device back to host for expanding the decision tree.
   curt::Stream copy_stream_;
   // storage for sorted index of feature histogram, used for sort based splits.
-  dh::device_vector<bst_feature_t> cat_sorted_idx_;
-  // cached input for sorting the histogram, used for sort based splits.
-  using SortPair = cuda::std::tuple<std::uint32_t, float>;
-  dh::device_vector<SortPair> sort_input_;
-  // cache for feature index
+  dh::device_vector<bst_bin_t> sorted_idx_;
+  // Feature index for each bin. Empty when no feature needs partition-based evaluation.
   dh::device_vector<bst_feature_t> feature_idx_;
   // Training param used for evaluation
   TrainParam param_;
-  // Do we have any categorical features that require sorting histograms?
-  // use this to skip the expensive sort step
-  bool need_sort_histogram_ = false;
   bool has_categoricals_ = false;
   // Number of elements of categorical storage type
   // needed to hold categoricals for a single mode
@@ -126,21 +126,6 @@ class GPUHistEvaluator {
       split_cats_.resize(min_size);
     }
     return CatAccessor{dh::ToSpan(split_cats_), node_categorical_storage_size_};
-  }
-
-  /**
-   * \brief Get sorted index storage based on the left node of inputs.
-   */
-  auto SortedIdx(int num_nodes, bst_bin_t total_bins) {
-    if (!need_sort_histogram_) return common::Span<bst_feature_t>{};
-    cat_sorted_idx_.resize(num_nodes * total_bins);
-    return dh::ToSpan(cat_sorted_idx_);
-  }
-
-  auto SortInput(int num_nodes, bst_feature_t total_bins) {
-    if (!need_sort_histogram_) return common::Span<SortPair>();
-    sort_input_.resize(num_nodes * total_bins);
-    return dh::ToSpan(sort_input_);
   }
 
  public:
@@ -189,10 +174,9 @@ class GPUHistEvaluator {
   /**
    * \brief Sort the histogram based on output to obtain contiguous partitions.
    */
-  common::Span<bst_feature_t const> SortHistogram(
-      Context const *ctx, common::Span<const EvaluateSplitInputs> d_inputs,
-      EvaluateSplitSharedInputs shared_inputs,
-      TreeEvaluator::SplitEvaluator<EvalParam> evaluator);
+  common::Span<bst_bin_t const> SortHistogram(Context const *ctx,
+                                              common::Span<EvaluateSplitInputs const> d_inputs,
+                                              EvaluateSplitSharedInputs const &shared_inputs);
 
   // impl of evaluate splits, contains CUDA kernels so it's public
   void LaunchEvaluateSplits(Context const *ctx, bst_feature_t max_active_features,
