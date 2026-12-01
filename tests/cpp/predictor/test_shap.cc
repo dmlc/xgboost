@@ -482,9 +482,8 @@ TEST(Predictor, ApproxContribsBasic) {
   }
 
   HostDeviceVector<float> interactions;
-  EXPECT_THROW(
-      learner->Predict(dmat, false, &interactions, 0, 0, false, false, false, true, true),
-      dmlc::Error);
+  EXPECT_THROW(learner->Predict(dmat, false, &interactions, 0, 0, false, false, false, true, true),
+               dmlc::Error);
   learner->Predict(dmat, false, &interactions, 0, 0, false, false, false, false, true);
 
   // SYCL has no interaction kernel; dispatch must select CPU with a CPU context.
