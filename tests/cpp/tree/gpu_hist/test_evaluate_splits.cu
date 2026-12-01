@@ -365,6 +365,12 @@ TEST(GpuHist, PartitionInterleavedFeatures) {
     EXPECT_EQ(h_sorted[base + 9], 10);
     EXPECT_EQ(h_sorted[base + 10], 8);
   }
+
+  // Reusing the evaluator with a one-hot threshold above every category count skips sorting.
+  tparam.max_cat_to_onehot = 4;
+  shared_inputs.param = EvalParam{tparam};
+  evaluator.Reset(&ctx, cuts, dh::ToSpan(feature_types), feature_set.size(), tparam);
+  EXPECT_TRUE(evaluator.SortHistogram(&ctx, dh::ToSpan(tie_inputs), shared_inputs).empty());
 }
 
 TEST(GpuHist, PartitionTwoNodes) {

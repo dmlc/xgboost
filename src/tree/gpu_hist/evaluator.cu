@@ -4,10 +4,11 @@
  * @brief Some components of GPU Hist evaluator, this file only exist to reduce nvcc
  *        compilation time.
  */
-#include <thrust/copy.h>      // for copy_if
-#include <thrust/for_each.h>  // for for_each
-#include <thrust/logical.h>   // for any_of
-#include <thrust/sort.h>      // for stable_sort
+#include <thrust/copy.h>       // for copy_if
+#include <thrust/for_each.h>   // for for_each
+#include <thrust/logical.h>    // for any_of
+#include <thrust/sort.h>       // for stable_sort
+#include <thrust/transform.h>  // for transform
 
 #include <cuda/std/tuple>  // for make_tuple, get
 
@@ -25,26 +26,29 @@ void GPUHistEvaluator::Reset(Context const *ctx, common::HistogramCuts const &cu
   param_ = param;
   tree_evaluator_ = TreeEvaluator{param, n_features, ctx->Device(), 1u};
   has_categoricals_ = cuts.HasCategorical();
-  need_sort_histogram_ = false;
-  feature_idx_.resize(0);  // The cuts can change between trees.
+  this->feature_idx_.clear();
   if (cuts.HasCategorical()) {
-    auto ptrs = cuts.cut_ptrs_.ConstDeviceSpan();
-    auto beg = dh::make_counting_iterator<size_t>(1ul);
-    auto end = dh::make_counting_iterator<size_t>(ptrs.size());
-    auto to_onehot = param.max_cat_to_onehot;
-    // This condition avoids sort-based split function calls if the users want
-    // onehot-encoding-based splits.
-    // For some reason, any_of adds 1.5 minutes to compilation time for CUDA 11.x.
-    need_sort_histogram_ =
-        thrust::any_of(ctx->CUDACtx()->CTP(), beg, end, [=] XGBOOST_DEVICE(size_t i) {
-          auto idx = i - 1;
-          if (common::IsCat(ft, idx)) {
-            auto n_bins = ptrs[i] - ptrs[idx];
-            bool use_sort = !common::UseOneHot(n_bins, to_onehot);
-            return use_sort;
+    auto feature_segments = cuts.cut_ptrs_.ConstDeviceSpan();
+    auto feature_it = dh::make_counting_iterator<bst_feature_t>(0);
+    auto max_cat_to_onehot = param.max_cat_to_onehot;
+    bool has_partition_splits = thrust::any_of(
+        ctx->CUDACtx()->CTP(), feature_it, feature_it + (feature_segments.size() - 1),
+        [=] XGBOOST_DEVICE(bst_feature_t fidx) {
+          if (!common::IsCat(ft, fidx)) {
+            return false;
           }
-          return false;
+          auto n_cats = feature_segments[fidx + 1] - feature_segments[fidx];
+          return n_cats > 0 && !common::UseOneHot(n_cats, max_cat_to_onehot);
         });
+    if (has_partition_splits) {
+      auto n_total_bins = cuts.TotalBins();
+      this->feature_idx_.resize(n_total_bins);
+      auto it = dh::make_counting_iterator<bst_bin_t>(0);
+      thrust::transform(ctx->CUDACtx()->CTP(), it, it + n_total_bins, this->feature_idx_.begin(),
+                        [=] XGBOOST_DEVICE(bst_bin_t bin) -> bst_feature_t {
+                          return dh::SegmentId(feature_segments, bin);
+                        });
+    }
 
     node_categorical_storage_size_ =
         common::CatBitField::ComputeStorageSize(cuts.MaxCategory() + 1);
@@ -61,20 +65,15 @@ void GPUHistEvaluator::Reset(Context const *ctx, common::HistogramCuts const &cu
 common::Span<bst_bin_t const> GPUHistEvaluator::SortHistogram(
     Context const *ctx, common::Span<EvaluateSplitInputs const> d_inputs,
     EvaluateSplitSharedInputs const &shared_inputs) {
+  if (this->feature_idx_.empty()) {
+    return {};
+  }
   std::size_t n_total_bins = shared_inputs.feature_values.size();
   std::size_t n = d_inputs.size() * n_total_bins;
   this->sorted_idx_.resize(n);
   auto shared = shared_inputs;
 
   auto it = dh::make_counting_iterator<std::size_t>(0ul);
-  if (this->feature_idx_.empty()) {
-    // Cache the feature index of each bin.
-    this->feature_idx_.resize(n_total_bins);
-    thrust::transform(ctx->CUDACtx()->CTP(), it, it + n_total_bins, this->feature_idx_.begin(),
-                      [=] XGBOOST_DEVICE(std::size_t i) -> bst_feature_t {
-                        return dh::SegmentId(shared.feature_segments, i);
-                      });
-  }
   auto d_feature_idx = dh::ToSpan(this->feature_idx_);
   dh::TemporaryArray<std::size_t> partition_bins(n);  // bins that are part of partition-based split
   auto partition_end = thrust::copy_if(ctx->CUDACtx()->CTP(), it, it + n, partition_bins.data(),

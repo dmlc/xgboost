@@ -88,13 +88,10 @@ class GPUHistEvaluator {
   curt::Stream copy_stream_;
   // storage for sorted index of feature histogram, used for sort based splits.
   dh::device_vector<bst_bin_t> sorted_idx_;
-  // cache for feature index
+  // Feature index for each bin. Empty when no feature needs partition-based evaluation.
   dh::device_vector<bst_feature_t> feature_idx_;
   // Training param used for evaluation
   TrainParam param_;
-  // Do we have any categorical features that require sorting histograms?
-  // use this to skip the expensive sort step
-  bool need_sort_histogram_ = false;
   bool has_categoricals_ = false;
   // Number of elements of categorical storage type
   // needed to hold categoricals for a single mode

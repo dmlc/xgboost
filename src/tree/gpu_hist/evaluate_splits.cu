@@ -350,10 +350,7 @@ void GPUHistEvaluator::LaunchEvaluateSplits(Context const *ctx, bst_feature_t ma
                                             EvaluateSplitSharedInputs shared_inputs,
                                             TreeEvaluator::SplitEvaluator<EvalParam> evaluator,
                                             common::Span<DeviceSplitCandidate> out_splits) {
-  common::Span<bst_bin_t const> d_sorted_idx;
-  if (need_sort_histogram_) {
-    d_sorted_idx = this->SortHistogram(ctx, d_inputs, shared_inputs);
-  }
+  auto d_sorted_idx = this->SortHistogram(ctx, d_inputs, shared_inputs);
 
   size_t combined_num_features = max_active_features * d_inputs.size();
   // Every block writes its candidate, no initialization is needed.
