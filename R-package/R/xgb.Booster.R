@@ -191,6 +191,7 @@ xgb.get.handle <- function(object) {
 #' of the model and the current prediction (where the hessian weights are used to compute the expectations).
 #' Setting `approxcontrib = TRUE` approximates these values following the idea explained
 #' in \url{http://blog.datadive.net/interpreting-random-forests/}.
+#' Combining `approxcontrib = TRUE` with `predinteraction = TRUE` is deprecated and raises an error.
 #'
 #' With `predinteraction = TRUE`, SHAP values of contributions of interaction of each pair of features
 #' are computed. Note that this operation might be rather expensive in terms of compute and memory.
