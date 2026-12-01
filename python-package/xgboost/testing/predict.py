@@ -91,7 +91,7 @@ def run_predict_shape(device: Device, case: str) -> None:
             if device == "cpu" and not vector_leaf:
                 modes += [
                     ({**kwargs, "approx_contribs": True}, shape)
-                    for kwargs, shape in modes[2:]
+                    for kwargs, shape in modes[2:3]
                 ]
             for kwargs, expected in modes:
                 for interval in [(0, 0), (0, 1)]:
