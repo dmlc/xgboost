@@ -49,7 +49,8 @@ class TypeCheckPaths:
         # demo
         "demo/dask/",
         "demo/guide-python/",
-        "demo/aft_survival/aft_survival_viz_demo.py",
+        "demo/aft_survival/",
+        "demo/multiclass_classification/train.py",
         # CI
         "ops/",
     )
