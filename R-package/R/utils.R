@@ -309,19 +309,17 @@ generate.cv.folds <- function(nfold, nrows, stratified, label, group, params) {
     stop("\n\tAutomatic generation of CV-folds is not implemented for ranking without 'group' field!\n",
          "\tConsider providing pre-computed CV-folds through the 'folds=' parameter.\n")
   }
-  # shuffle
-  rnd_idx <- sample.int(nrows)
-  if (stratified && length(label) == length(rnd_idx)) {
-    y <- label[rnd_idx]
+  if (stratified && length(label) == nrows) {
     #  - For classification, need to convert y labels to factor before making the folds,
     #    and then do stratification by factor levels.
     #  - For regression, leave y numeric and do stratification by quantiles.
     if (is.character(objective)) {
-      y <- convert.labels(y, objective)
+      label <- convert.labels(label, objective)
     }
-    folds <- xgb.createFolds(y = y, k = nfold)
+    folds <- xgb.createFolds(y = label, k = nfold)
   } else {
     # make simple non-stratified folds
+    rnd_idx <- sample.int(nrows)
     kstep <- length(rnd_idx) %/% nfold
     folds <- list()
     for (i in seq_len(nfold - 1)) {
