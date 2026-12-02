@@ -265,11 +265,19 @@ def test_cv_group_kfold_with_query_groups() -> None:
     params = {"objective": "rank:ndcg", "tree_method": "hist", "eval_metric": "ndcg"}
     splitter = GroupKFold(n_splits=4)
     # The splitter receives the query group of each row.
-    by_splitter = xgboost.cv(params, Xy, num_boost_round=2, folds=splitter)
-    by_indices = xgboost.cv(
-        params, Xy, num_boost_round=2, folds=list(splitter.split(X, y, groups=qid))
+    by_splitter = xgboost.cv(
+        params, Xy, num_boost_round=2, folds=splitter, as_pandas=False
     )
-    np.testing.assert_allclose(by_splitter.to_numpy(), by_indices.to_numpy())
+    by_indices = xgboost.cv(
+        params,
+        Xy,
+        num_boost_round=2,
+        folds=list(splitter.split(X, y, groups=qid)),
+        as_pandas=False,
+    )
+    assert by_splitter.keys() == by_indices.keys()
+    for key, value in by_splitter.items():
+        np.testing.assert_allclose(value, by_indices[key])
 
 
 def test_error_msg() -> None:
