@@ -98,8 +98,12 @@ Vector Leaf
 
 .. versionadded:: 3.4.0
 
-For vector leaves, XGBoost applies the same constraint independently to every output. If
-a target's child weights violate the required order, their constrained optimum is the
+For vector leaves, a feature's constraint applies in the same direction to each target's
+raw margin. In Python, use ``Booster.predict(..., output_margin=True)`` to inspect these
+values. With ``multi:softprob``, softmax uses all class margins, so a class's probability
+can fall when its margin stays constant and another class's margin increases.
+
+If a target's child weights violate the required order, their constrained optimum is the
 common weight
 
 .. math::
