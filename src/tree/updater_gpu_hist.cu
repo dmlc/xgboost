@@ -127,7 +127,6 @@ struct GPUHistMakerDevice {
 
  public:
   linalg::Matrix<GradientPairInt64> d_gpair;  // storage for gpair;
-  dh::device_vector<int> monotone_constraints;
 
   TrainParam const param;
 
@@ -157,11 +156,6 @@ struct GPUHistMakerDevice {
         param{std::move(_param)},
         sampler{std::make_unique<cuda_impl::Sampler>(info.num_row_, param.subsample,
                                                      param.sampling_method)} {
-    if (!param.monotone_constraints.empty()) {
-      // Copy assigning an empty vector causes an exception in MSVC debug builds
-      monotone_constraints = param.monotone_constraints;
-    }
-
     CHECK(column_sampler_);
     monitor.Init(std::string("GPUHistMakerDevice") + ctx_->Device().Name());
   }
