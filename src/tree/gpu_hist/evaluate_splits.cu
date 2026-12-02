@@ -1,6 +1,8 @@
 /**
  * Copyright 2020-2026, XGBoost Contributors
  */
+#include <thrust/fill.h>  // for fill_n
+
 #include <algorithm>                               // for :max
 #include <cub/device/device_segmented_reduce.cuh>  // for DeviceSegmentedReduce
 #include <cuda/std/functional>                     // for plus
@@ -9,7 +11,7 @@
 #include "../../common/categorical.h"
 #include "../../common/cuda_compat.cuh"   // for CUDA compatibility
 #include "../../common/cuda_context.cuh"  // for CUDAContext
-#include "../../common/cuda_stream.h"     // for Event
+#include "../../common/nvtx_utils.h"      // for xgboost_NVTX_FN_RANGE
 #include "../split_gain.h"                // for ThresholdLossChange
 #include "evaluate_splits.cuh"
 #include "expand_entry.cuh"
@@ -84,11 +86,11 @@ class EvaluateSplitAgent {
         nidx(inputs.nidx),
         gidx_begin(__ldg(shared_inputs.feature_segments.data() + fidx)),
         gidx_end(__ldg(shared_inputs.feature_segments.data() + fidx + 1)),
-        feature_values(shared_inputs.feature_values.data()),
-        node_histogram(inputs.gradient_histogram.data()),
+        feature_values(shared_inputs.feature_values),
+        node_histogram(inputs.histogram.data()),
         temp_storage(temp_storage),
-        rounding(shared_inputs.rounding),
-        parent_sum(dh::LDGIterator<GradientPairInt64>(&inputs.parent_sum)[0]),
+        rounding(shared_inputs.roundings[0]),
+        parent_sum(dh::LDGIterator<GradientPairInt64>(inputs.parent_sum.data())[0]),
         // A dense matrix has no missing value, skip the reduction over the feature.
         missing(shared_inputs.is_dense ? GradientPairInt64{} : parent_sum - ReduceFeature()),
         param(shared_inputs.param),
@@ -288,7 +290,7 @@ __global__ __launch_bounds__(kBlockThreads) void EvaluateSplitsKernel(
     if (common::UseOneHot(n_bins_in_feat, shared_inputs.param.max_cat_to_onehot)) {
       agent.OneHot(&best_split);
     } else {
-      auto total_bins = shared_inputs.feature_values.size();
+      auto total_bins = shared_inputs.n_total_bins_per_tar;
       size_t offset = total_bins * input_idx;
       auto node_sorted_idx = sorted_idx.subspan(offset, total_bins);
       agent.Partition(&best_split, node_sorted_idx, shared_inputs.param);
@@ -316,8 +318,7 @@ __device__ void SetCategoricalSplit(const EvaluateSplitSharedInputs &shared_inpu
                                     common::Span<bst_bin_t const> d_sorted_idx, bst_feature_t fidx,
                                     std::size_t input_idx,
                                     common::Span<common::CatBitField::value_type> out,
-                                    DeviceSplitCandidate *p_out_split) {
-  auto &out_split = *p_out_split;
+                                    DeviceSplitCandidate const &out_split) {
   auto out_cats = common::CatBitField{out};
 
   // Simple case for one hot split
@@ -327,8 +328,8 @@ __device__ void SetCategoricalSplit(const EvaluateSplitSharedInputs &shared_inpu
   }
 
   // partition-based split
-  auto node_sorted_idx = d_sorted_idx.subspan(shared_inputs.feature_values.size() * input_idx,
-                                              shared_inputs.feature_values.size());
+  auto node_sorted_idx = d_sorted_idx.subspan(shared_inputs.n_total_bins_per_tar * input_idx,
+                                              shared_inputs.n_total_bins_per_tar);
   auto const best_thresh = out_split.thresh;
   if (best_thresh == -1) {
     return;
@@ -345,14 +346,15 @@ __device__ void SetCategoricalSplit(const EvaluateSplitSharedInputs &shared_inpu
   });
 }
 
-void GPUHistEvaluator::LaunchEvaluateSplits(Context const *ctx, bst_feature_t max_active_features,
-                                            common::Span<const EvaluateSplitInputs> d_inputs,
-                                            EvaluateSplitSharedInputs shared_inputs,
-                                            TreeEvaluator::SplitEvaluator<EvalParam> evaluator,
-                                            common::Span<DeviceSplitCandidate> out_splits) {
-  auto d_sorted_idx = this->SortHistogram(ctx, d_inputs, shared_inputs);
-
-  size_t combined_num_features = max_active_features * d_inputs.size();
+namespace {
+void LaunchEvaluateSplits(Context const *ctx, common::Span<EvaluateSplitInputs const> d_inputs,
+                          EvaluateSplitSharedInputs const &shared_inputs,
+                          common::Span<bst_bin_t const> d_sorted_idx,
+                          TreeEvaluator::SplitEvaluator<EvalParam> evaluator,
+                          common::Span<DeviceSplitCandidate> out_splits) {
+  auto max_active_features = shared_inputs.max_active_feature;
+  size_t combined_num_features = static_cast<std::size_t>(max_active_features) * d_inputs.size();
+  CHECK_LE(combined_num_features, std::numeric_limits<std::uint32_t>::max());
   // Every block writes its candidate, no initialization is needed.
   dh::TemporaryArray<DeviceSplitCandidate> feature_best_splits(combined_num_features);
 
@@ -377,79 +379,157 @@ void GPUHistEvaluator::LaunchEvaluateSplits(Context const *ctx, bst_feature_t ma
       temp.data().get(), temp_storage_bytes, feature_best_splits.data(), out_splits.data(),
       num_segments, reduce_offset, reduce_offset + 1, ctx->CUDACtx()->Stream()));
 }
+}  // anonymous namespace
 
-void GPUHistEvaluator::CopyToHost(const std::vector<bst_node_t> &nidx) {
-  if (!has_categoricals_) return;
-  auto d_cats = this->DeviceCatStorage(nidx);
-  auto h_cats = this->HostCatStorage(nidx);
-  curt::Event event;
-  event.Record(curt::DefaultStream());
-  for (auto idx : nidx) {
-    copy_stream_.View().Wait(event);
-    dh::safe_cuda(cudaMemcpyAsync(
-        h_cats.GetNodeCatStorage(idx).data(), d_cats.GetNodeCatStorage(idx).data(),
-        d_cats.GetNodeCatStorage(idx).size_bytes(), cudaMemcpyDeviceToHost, copy_stream_.View()));
-  }
+GPUExpandEntry GPUHistEvaluator::EvaluateSingleSplit(
+    Context const *ctx, EvaluateSplitInputs const &input,
+    EvaluateSplitSharedInputs const &shared_inputs) {
+  dh::CachingDeviceUVector<EvaluateSplitInputs> inputs(1);
+  dh::safe_cuda(cudaMemcpyAsync(inputs.data(), &input, sizeof(input), cudaMemcpyDefault,
+                                ctx->CUDACtx()->Stream()));
+  dh::CachingDeviceUVector<GPUExpandEntry> outputs(1);
+  this->EvaluateSplits(ctx, dh::ToSpan(inputs), shared_inputs, input.nidx, dh::ToSpan(outputs));
+  GPUExpandEntry entry;
+  dh::safe_cuda(cudaMemcpyAsync(&entry, outputs.data(), sizeof(entry), cudaMemcpyDefault,
+                                ctx->CUDACtx()->Stream()));
+  ctx->CUDACtx()->Stream().Sync();
+  return entry;
 }
 
-void GPUHistEvaluator::EvaluateSplits(Context const *ctx, const std::vector<bst_node_t> &nidx,
-                                      bst_feature_t max_active_features,
-                                      common::Span<const EvaluateSplitInputs> d_inputs,
-                                      EvaluateSplitSharedInputs shared_inputs,
-                                      common::Span<GPUExpandEntry> out_entries) {
-  auto evaluator = this->tree_evaluator_.template GetEvaluator<EvalParam>();
+void GPUHistEvaluator::EvaluateSplits(Context const *ctx,
+                                      common::Span<EvaluateSplitInputs const> d_inputs,
+                                      EvaluateSplitSharedInputs const &shared_inputs,
+                                      bst_node_t max_nidx,
+                                      common::Span<GPUExpandEntry> out_splits) {
+  xgboost_NVTX_FN_RANGE();
+  auto n_targets = shared_inputs.Targets();
+  auto evaluator = this->GetEvaluator();
+  CHECK_EQ(n_targets, evaluator.n_targets);
+  CHECK_EQ(n_targets, 1);
+  auto n_features = shared_inputs.max_active_feature;
+  CHECK_LT(n_features, shared_inputs.feature_segments.size());
+
+  std::uint32_t n_nodes = d_inputs.size();
+  CHECK_EQ(n_nodes, out_splits.size());
+  if (n_nodes == 0) {
+    return;
+  }
+
+  // Allocate weight and split sum storage on demand for the maximum node ID being evaluated.
+  this->node_cat_storage_size_ = shared_inputs.cat_storage_size;
+  Grow(&this->node_weights_, max_nidx, n_targets * NodeWeightBuffer::kWeightsPerNode);
+  Grow(&this->split_sums_, max_nidx, n_targets);
+  Grow(&this->split_cats_, max_nidx, this->node_cat_storage_size_);
+
+  auto d_sorted_idx = this->SortHistogram(ctx, d_inputs, shared_inputs);
 
   dh::TemporaryArray<DeviceSplitCandidate> splits_out_storage(d_inputs.size());
-  auto out_splits = dh::ToSpan(splits_out_storage);
-  this->LaunchEvaluateSplits(ctx, max_active_features, d_inputs, shared_inputs, evaluator,
-                             out_splits);
+  auto out = dh::ToSpan(splits_out_storage);
+  if (n_features != 0) {
+    LaunchEvaluateSplits(ctx, d_inputs, shared_inputs, d_sorted_idx, evaluator, out);
+  }
 
-  auto d_sorted_idx = dh::ToSpan(sorted_idx_);
-  auto d_entries = out_entries;
-  auto device_cats_accessor = this->DeviceCatStorage(nidx);
-  // turn candidate into entry, along with handling sort based split.
-  dh::LaunchN(d_inputs.size(), ctx->CUDACtx()->Stream(), [=] __device__(size_t i) mutable {
-    auto const input = d_inputs[i];
-    auto &split = out_splits[i];
-    // Subtract parent gain here
-    // As it is constant, this is more efficient than doing it during every
-    // split evaluation
-    float parent_gain = evaluator.CalcGain(
-        input.nidx, shared_inputs.param, shared_inputs.rounding.ToFloatingPoint(input.parent_sum));
+  auto d_weights = this->GetNodeWeights();
+  auto d_split_sums = dh::ToSpan(this->split_sums_);
+  auto d_split_cats = dh::ToSpan(this->split_cats_);
+  dh::LaunchN(d_inputs.size(), ctx->CUDACtx()->Stream(), [=] __device__(std::size_t i) {
+    auto const &input = d_inputs[i];
+    auto nidx = input.nidx;
+    auto const &rounding = shared_inputs.roundings[0];
+    auto parent = rounding.ToFloatingPoint(input.parent_sum[0]);
+    d_weights.Base(nidx)[0] = evaluator.CalcWeight(nidx, shared_inputs.param, parent);
+
+    auto split = n_features == 0 ? DeviceSplitCandidate{} : out[i];
+    float parent_gain = evaluator.CalcGain(nidx, shared_inputs.param, parent);
     split.loss_chg = ThresholdLossChange(split.loss_chg - parent_gain, parent_gain);
-    auto fidx = out_splits[i].findex;
+    auto &entry = out_splits[i];
+    entry = GPUExpandEntry{nidx, input.depth, split, parent.GetHess(), 0.0};
 
+    auto cat_storage_size = shared_inputs.cat_storage_size;
+    auto node_cats = d_split_cats.subspan(nidx * cat_storage_size, cat_storage_size);
+    thrust::fill_n(thrust::seq, node_cats.data(), node_cats.size(), CatWordT{0});
+    if (split.findex < 0) {
+      return;
+    }
     if (split.is_cat) {
-      SetCategoricalSplit(shared_inputs, d_sorted_idx, fidx, i,
-                          device_cats_accessor.GetNodeCatStorage(input.nidx), &out_splits[i]);
+      SetCategoricalSplit(shared_inputs, d_sorted_idx, split.findex, i, node_cats, split);
     }
 
-    float base_weight = evaluator.CalcWeight(
-        input.nidx, shared_inputs.param,
-        shared_inputs.rounding.ToFloatingPoint(split.left_sum + split.right_sum));
-    float left_weight = evaluator.CalcWeight(
-        input.nidx, shared_inputs.param, shared_inputs.rounding.ToFloatingPoint(split.left_sum));
-    float right_weight = evaluator.CalcWeight(
-        input.nidx, shared_inputs.param, shared_inputs.rounding.ToFloatingPoint(split.right_sum));
-
-    d_entries[i] = GPUExpandEntry{input.nidx,  input.depth, out_splits[i],
-                                  base_weight, left_weight, right_weight};
+    d_split_sums[nidx] = split.dir == kRightDir ? split.left_sum : split.right_sum;
+    auto left = rounding.ToFloatingPoint(split.left_sum);
+    auto right = rounding.ToFloatingPoint(split.right_sum);
+    d_weights.Left(nidx)[0] = evaluator.CalcWeight(nidx, shared_inputs.param, left);
+    d_weights.Right(nidx)[0] = evaluator.CalcWeight(nidx, shared_inputs.param, right);
+    entry.left_hess = left.GetHess();
+    entry.right_hess = right.GetHess();
   });
-
-  this->CopyToHost(nidx);
 }
 
-GPUExpandEntry GPUHistEvaluator::EvaluateSingleSplit(Context const *ctx, EvaluateSplitInputs input,
-                                                     EvaluateSplitSharedInputs shared_inputs) {
-  dh::CachingDeviceUVector<EvaluateSplitInputs> inputs(1);
-  dh::safe_cuda(cudaMemcpyAsync(inputs.data(), &input, sizeof(input), cudaMemcpyDefault));
+void GPUHistEvaluator::CopyToHost(Context const *ctx, bst_node_t first_nidx, bst_node_t last_nidx) {
+  CHECK_LE(first_nidx, last_nidx);
+  auto copy = [&](auto const &d_vec, auto *h_vec, std::size_t n_per_node) {
+    if (n_per_node == 0) {
+      return;
+    }
+    auto required = static_cast<std::size_t>(last_nidx + 1) * n_per_node;
+    CHECK_GE(d_vec.size(), required);
+    if (h_vec->size() < required) {
+      h_vec->resize(required);
+    }
+    auto offset = static_cast<std::size_t>(first_nidx) * n_per_node;
+    auto n_bytes = (required - offset) * sizeof(*h_vec->data());
+    dh::safe_cuda(cudaMemcpyAsync(h_vec->data() + offset, d_vec.data() + offset, n_bytes,
+                                  cudaMemcpyDeviceToHost, ctx->CUDACtx()->Stream()));
+  };
+  copy(this->node_weights_, &this->h_node_weights_,
+       this->Targets() * NodeWeightBuffer::kWeightsPerNode);
+  copy(this->split_cats_, &this->h_split_cats_, this->node_cat_storage_size_);
+}
 
-  dh::TemporaryArray<GPUExpandEntry> out_entries(1);
-  this->EvaluateSplits(ctx, {input.nidx}, input.feature_set.size(), dh::ToSpan(inputs),
-                       shared_inputs, dh::ToSpan(out_entries));
-  GPUExpandEntry root_entry;
-  dh::safe_cuda(cudaMemcpyAsync(&root_entry, out_entries.data().get(), sizeof(GPUExpandEntry),
-                                cudaMemcpyDeviceToHost));
-  return root_entry;
+void GPUHistEvaluator::ApplyTreeSplit(Context const *ctx, RegTree const *p_tree,
+                                      common::Span<GPUExpandEntry const> h_candidates) {
+  xgboost_NVTX_FN_RANGE();
+  CHECK(!h_candidates.empty());
+  auto h_splits = this->h_splits_.GetSpan<NodeSplit>(h_candidates.size());
+  bst_node_t max_nidx{0};
+  for (std::size_t i = 0; i < h_candidates.size(); ++i) {
+    auto const &c = h_candidates[i];
+    h_splits[i] = {c.nidx, p_tree->LeftChild(c.nidx), p_tree->RightChild(c.nidx),
+                   static_cast<bst_feature_t>(c.split.findex), c.split.dir};
+    max_nidx = std::max({max_nidx, h_splits[i].left_nidx, h_splits[i].right_nidx});
+  }
+  this->d_splits_.resize(h_splits.size());
+  dh::safe_cuda(cudaMemcpyAsync(this->d_splits_.data(), h_splits.data(), h_splits.size_bytes(),
+                                cudaMemcpyDefault, ctx->CUDACtx()->Stream()));
+  auto d_splits = dh::ToSpan(this->d_splits_);
+
+  auto weights = this->GetNodeWeights();
+  this->tree_evaluator_->AddSplits(d_splits.size(), max_nidx,
+                                   [=] XGBOOST_DEVICE(std::size_t i, bst_target_t t) {
+                                     auto const &s = d_splits[i];
+                                     return TreeEvaluator::SplitBounds{s.nidx,
+                                                                       s.left_nidx,
+                                                                       s.right_nidx,
+                                                                       s.fidx,
+                                                                       weights.Left(s.nidx)[t],
+                                                                       weights.Right(s.nidx)[t]};
+                                   });
+
+  // Assign the node sums for the next evaluation.
+  this->AllocNodeSum(max_nidx);
+  auto node_sums = dh::ToSpan(this->node_sums_);
+  auto split_sums = dh::ToSpan(this->split_sums_);
+  auto n_targets = this->Targets();
+  dh::LaunchN(n_targets * d_splits.size(), ctx->CUDACtx()->Stream(),
+              [=] XGBOOST_DEVICE(std::size_t i) {
+                auto const &s = d_splits[i / n_targets];
+                auto t = i % n_targets;
+                auto parent = node_sums[s.nidx * n_targets + t];
+                auto child = split_sums[s.nidx * n_targets + t];
+                auto non_missing = s.dir == kRightDir ? s.left_nidx : s.right_nidx;
+                auto missing = s.dir == kRightDir ? s.right_nidx : s.left_nidx;
+                node_sums[non_missing * n_targets + t] = child;
+                node_sums[missing * n_targets + t] = parent - child;
+              });
 }
 }  // namespace xgboost::tree
