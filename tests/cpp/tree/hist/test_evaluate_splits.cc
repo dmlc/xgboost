@@ -9,11 +9,16 @@
 #include <xgboost/data.h>        // for FeatureType, MetaInfo
 #include <xgboost/tree_model.h>  // for RegTree
 
+#include <algorithm>         // for copy
+#include <cmath>             // for floor
+#include <cstddef>           // for size_t
+#include <cstdint>           // for int32_t, uint32_t
 #include <initializer_list>  // for initializer_list
 #include <memory>            // for make_shared, make_unique
 #include <numeric>           // for accumulate, iota
 #include <string>            // for to_string
 #include <tuple>             // for make_tuple
+#include <vector>            // for vector
 
 #include "../../../../src/common/random.h"              // for ColumnSampler
 #include "../../../../src/tree/hist/evaluate_splits.h"  // for HistEvaluator
@@ -367,5 +372,222 @@ TYPED_TEST(TestHistEvaluator, PartitionUnregularizedOrder) {
       this->Evaluate({{{-4.0, 1.0}, {-2.0, 3.0}, {-1.0, 1.0}}}, {}, {{"reg_lambda", "2"}});
   EXPECT_NEAR(split.loss_chg, 0.05f * this->kSplitTargets, kRtEps);
   this->CheckCategories({false, true, false});
+}
+
+namespace {
+using SplitEntryVec = SplitEntryContainer<std::vector<GradientPairPrecise>>;
+
+// The scan of HistEvaluator before the scalar single-target scan: the vector split gain and an
+// entry update for every bin, skipping empty bins after the first.
+template <bst_bin_t d_step>
+bool ReferenceScan(TrainParam const &param,
+                   TreeEvaluator::SplitEvaluator<TrainParam> const &evaluator,
+                   common::HistogramCuts const &cuts, bst_node_t nidx, bst_feature_t fidx,
+                   common::Span<GradientPairPrecise const> hist, GradientPairPrecise parent_sum,
+                   double parent_gain, SplitEntryVec *best) {
+  auto const &ptrs = cuts.Ptrs();
+  auto const &vals = cuts.Values();
+  auto ibegin = static_cast<bst_bin_t>(d_step > 0 ? ptrs[fidx] : ptrs[fidx + 1] - 1);
+  auto iend = static_cast<bst_bin_t>(d_step > 0 ? ptrs[fidx + 1] : ptrs[fidx] - 1);
+  GradientPairPrecise left_sum, right_sum;
+  auto left = linalg::MakeVec(&left_sum, 1);
+  auto right = linalg::MakeVec(&right_sum, 1);
+  for (bst_bin_t i = ibegin; i != iend; i += d_step) {
+    if (i != ibegin && hist[i].GetGrad() == 0.0 && hist[i].GetHess() == 0.0) {
+      continue;
+    }
+    left_sum += hist[i];
+    right_sum = parent_sum - left_sum;
+    if (d_step > 0) {
+      auto loss_chg = evaluator.CalcSplitGain(param, nidx, fidx, left, right) - parent_gain;
+      best->Update(loss_chg, fidx, vals[i], false, false, left, right);
+    } else {
+      auto split_pt = common::HistogramCuts::NumericBinLowerBound(ptrs, vals, fidx, i);
+      auto loss_chg = evaluator.CalcSplitGain(param, nidx, fidx, right, left) - parent_gain;
+      best->Update(loss_chg, fidx, split_pt, true, false, right, left);
+    }
+  }
+  if (!best->is_cat) {
+    best->cat_bits.clear();
+  }
+  return d_step > 0 && !(left_sum == parent_sum);
+}
+
+// The best numeric split of a node with the reference scan, starting from `best`.
+SplitEntryVec ReferenceSplit(TrainParam const &param,
+                             TreeEvaluator::SplitEvaluator<TrainParam> const &evaluator,
+                             common::HistogramCuts const &cuts, bst_node_t nidx,
+                             common::Span<GradientPairPrecise const> hist,
+                             GradientPairPrecise parent_sum, SplitEntryVec best) {
+  auto parent_gain = evaluator.CalcGain(nidx, param, linalg::MakeVec(&parent_sum, 1));
+  for (bst_feature_t f = 0; f + 1 < cuts.Ptrs().size(); ++f) {
+    if (ReferenceScan<+1>(param, evaluator, cuts, nidx, f, hist, parent_sum, parent_gain, &best)) {
+      ReferenceScan<-1>(param, evaluator, cuts, nidx, f, hist, parent_sum, parent_gain, &best);
+    }
+  }
+  best.loss_chg = ThresholdLossChange(best.loss_chg, parent_gain);
+  return best;
+}
+
+void CheckSplit(SplitEntryVec const &split, SplitEntryVec const &expected, std::size_t node_idx) {
+  EXPECT_EQ(split.loss_chg, expected.loss_chg) << "node: " << node_idx;
+  EXPECT_EQ(split.sindex, expected.sindex) << "node: " << node_idx;
+  EXPECT_EQ(split.split_value, expected.split_value) << "node: " << node_idx;
+  EXPECT_EQ(split.is_cat, expected.is_cat) << "node: " << node_idx;
+  EXPECT_EQ(split.cat_bits, expected.cat_bits) << "node: " << node_idx;
+  EXPECT_EQ(split.left_sum, expected.left_sum) << "node: " << node_idx;
+  EXPECT_EQ(split.right_sum, expected.right_sum) << "node: " << node_idx;
+}
+
+struct NodeHist {
+  std::vector<GradientPairPrecise> hist;  // all features
+  GradientPairPrecise parent_sum;
+};
+}  // namespace
+
+// The single-target scan must choose the same split as the per-bin reference scan.
+TEST(HistEvaluator, SingleTargetScan) {
+  bst_feature_t constexpr kCols = 4;
+  bst_bin_t constexpr kBins = 6;
+  std::vector<float> values;
+  std::vector<std::uint32_t> ptrs{0};
+  for (bst_feature_t f = 0; f < kCols; ++f) {
+    for (bst_bin_t b = 0; b < kBins; ++b) {
+      values.push_back(static_cast<float>(b));
+    }
+    ptrs.push_back(ptrs.back() + kBins);
+  }
+  auto cuts = MakeCutsForTest(values, ptrs, DeviceOrd::CPU());
+  std::vector<FeatureType> ft(kCols, FeatureType::kNumerical);
+  MetaInfo info;
+  info.num_col_ = kCols;
+
+  std::vector<Args> configs{
+      {{"reg_lambda", "1"}, {"min_child_weight", "0"}},
+      {{"reg_lambda", "0"}, {"min_child_weight", "0"}},
+      // Splits near either end leave a child under the minimum weight.
+      {{"reg_lambda", "1"}, {"min_child_weight", "4"}},
+      {{"reg_alpha", "0.5"}, {"max_delta_step", "0.7"}, {"min_child_weight", "1"}},
+      {{"monotone_constraints", "(1,-1,0,1)"}, {"min_child_weight", "0"}},
+      {{"monotone_constraints", "(-1,1,1,0)"}, {"reg_lambda", "0"}, {"min_child_weight", "1"}},
+  };
+
+  std::vector<NodeHist> nodes;
+  // The same bins for every feature, which gives equal gains across features.
+  auto repeat = [&](std::vector<GradientPairPrecise> const &bins, GradientPairPrecise missing) {
+    CHECK_EQ(bins.size(), kBins);
+    NodeHist node;
+    for (bst_feature_t f = 0; f < kCols; ++f) {
+      node.hist.insert(node.hist.end(), bins.cbegin(), bins.cend());
+    }
+    node.parent_sum = std::accumulate(bins.cbegin(), bins.cend(), missing);
+    nodes.push_back(node);
+  };
+  // Mirrored bins tie within a feature in the forward scan: (1, 1) | (-3, 3) and (-3, 3) | (1, 1).
+  repeat({{1.0, 1.0}, {-2.0, 1.0}, {0.0, 0.0}, {-2.0, 1.0}, {1.0, 1.0}, {0.0, 0.0}}, {});
+  // With lambda = 1, the best gain ties within a feature in the backward scan:
+  // (-9, 6) | (-1, 2) and (-5, 2) | (-5, 6).
+  repeat({{-3.0, 1.0}, {-2.0, 2.0}, {-2.0, 2.0}, {-1.0, 2.0}, {0.0, 0.0}, {0.0, 0.0}}, {-2.0, 1.0});
+
+  SimpleLCG lcg;
+  SimpleRealUniformDistribution<double> dist{0.0, 1.0};
+  // Integer gradients from a few rows give more ties, empty bins and missing values. Feature 1
+  // duplicates feature 0.
+  for (std::size_t iter = 0; iter < 64; ++iter) {
+    NodeHist node{std::vector<GradientPairPrecise>(cuts.TotalBins()), {}};
+    for (std::size_t r = 0; r < 12; ++r) {
+      GradientPairPrecise g{std::floor(dist(&lcg) * 5.0) - 2.0, std::floor(dist(&lcg) * 2.0) + 1.0};
+      node.parent_sum += g;
+      bst_bin_t bin = 0;
+      for (bst_feature_t f = 0; f < kCols; ++f) {
+        if (f != 1) {
+          bin = static_cast<bst_bin_t>(dist(&lcg) * (kBins + 1));
+        }
+        // The extra bin is missing.
+        if (bin < kBins) {
+          node.hist[ptrs[f] + bin] += g;
+        }
+      }
+    }
+    nodes.push_back(node);
+  }
+  // Non-integer gradients round differently in the forward and the backward scan. Without
+  // missing values, the forward sum of the bins equals the parent sum exactly.
+  for (std::size_t iter = 0; iter < 32; ++iter) {
+    std::vector<GradientPairPrecise> bins(kBins);
+    for (auto &bin : bins) {
+      bin = {dist(&lcg) * 4.0 - 2.0, dist(&lcg) * 2.0 + 0.1};
+    }
+    GradientPairPrecise missing;
+    if (iter % 2 == 1) {
+      missing = {dist(&lcg) * 4.0 - 2.0, dist(&lcg) + 0.1};
+    }
+    repeat(bins, missing);
+  }
+
+  std::size_t n_splits = 0;
+  for (std::size_t node_idx = 0; node_idx < nodes.size(); ++node_idx) {
+    auto const &node = nodes[node_idx];
+    common::Span<GradientPairPrecise const> h{node.hist};
+    BoundedHistCollection hist;
+    hist.Reset(cuts.TotalBins(), 3);
+    // The children reuse the root histogram.
+    hist.AllocateHistograms({0, 1, 2});
+    for (bst_node_t nidx : {0, 1, 2}) {
+      std::copy(node.hist.cbegin(), node.hist.cend(), hist[nidx].begin());
+    }
+
+    for (auto const &args : configs) {
+      TrainParam param;
+      param.UpdateAllowUnknown(args);
+      TreeEvaluator tree_evaluator{param, kCols, DeviceOrd::CPU(), 1};
+      auto expected =
+          ReferenceSplit(param, tree_evaluator.GetEvaluator(), cuts, 0, h, node.parent_sum, {});
+      n_splits += expected.loss_chg > 0.0f;
+      // Also start from a categorical candidate on the last feature with the best gain. An
+      // equal gain on a lower feature replaces it, which clears the categories.
+      SplitEntryVec preset;
+      preset.loss_chg = expected.loss_chg;
+      preset.sindex = kCols - 1;
+      preset.is_cat = true;
+      preset.cat_bits = {1u};
+      auto expected_preset =
+          ReferenceSplit(param, tree_evaluator.GetEvaluator(), cuts, 0, h, node.parent_sum, preset);
+
+      for (std::int32_t n_threads : {1, 4}) {
+        Context ctx;
+        ctx.UpdateAllowUnknown(Args{{"nthread", std::to_string(n_threads)}});
+        for (bool use_preset : {false, true}) {
+          auto sampler = std::make_shared<common::ColumnSampler>();
+          HistEvaluator evaluator{&ctx, &param, info, sampler};
+          auto weight = evaluator.InitRoot(GradStats{node.parent_sum});
+          std::vector<CPUExpandEntry> entries{{0, 0}};
+          entries.front().split = use_preset ? preset : SplitEntryVec{};
+          evaluator.EvaluateSplits(hist, cuts, ft, &entries);
+          auto const &split = entries.front().split;
+          CheckSplit(split, use_preset ? expected_preset : expected, node_idx);
+          if (use_preset || !(split.loss_chg > 0.0f)) {
+            continue;
+          }
+
+          // Split the root to evaluate its children, with the weight bounds of the monotone
+          // constraints.
+          RegTree tree{1, kCols};
+          tree.SetRoot(weight, node.parent_sum.GetHess());
+          evaluator.ApplyTreeSplit(entries.front(), &tree);
+          std::vector<CPUExpandEntry> children{{tree.LeftChild(0), 1}, {tree.RightChild(0), 1}};
+          evaluator.EvaluateSplits(hist, cuts, ft, &children);
+          for (std::size_t c = 0; c < children.size(); ++c) {
+            auto child_sum = (c == 0 ? split.left_sum : split.right_sum).front();
+            auto expected_child = ReferenceSplit(param, evaluator.Evaluator(), cuts,
+                                                 children[c].nid, h, child_sum, {});
+            CheckSplit(children[c].split, expected_child, node_idx);
+          }
+        }
+      }
+    }
+  }
+  // Most nodes have a split.
+  EXPECT_GT(n_splits, nodes.size() * configs.size() / 2);
 }
 }  // namespace xgboost::tree
