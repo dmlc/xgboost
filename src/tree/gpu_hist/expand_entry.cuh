@@ -24,14 +24,8 @@ struct GPUExpandEntry {
 
   [[nodiscard]] float GetLossChange() const { return split.loss_chg; }
   [[nodiscard]] bst_node_t GetNodeId() const { return nidx; }
-
-  friend std::ostream& operator<<(std::ostream& os, GPUExpandEntry const& e) {
-    os << "GPUExpandEntry: nidx: " << e.nidx << ", depth: " << e.depth
-       << ", loss: " << e.split.loss_chg << ", findex: " << e.split.findex
-       << ", left_hess: " << e.left_hess << ", right_hess: " << e.right_hess;
-    return os;
-  }
 };
+
 namespace cuda_impl {
 struct MultiExpandEntry {
   bst_node_t nidx{0};
