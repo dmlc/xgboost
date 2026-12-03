@@ -40,6 +40,7 @@ void FeatureInteractionConstraintHost::Reset() {
   //   convert to std::vector<std::unordered_set<bst_feature_t>>
   std::vector<std::vector<bst_feature_t>> tmp;
   ParseInteractionConstraint(this->interaction_constraint_str_, &tmp);
+  interaction_constraints_.clear();
   for (const auto& e : tmp) {
     interaction_constraints_.emplace_back(e.begin(), e.end());
   }
