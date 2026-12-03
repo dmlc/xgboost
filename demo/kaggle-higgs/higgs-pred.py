@@ -1,5 +1,7 @@
 #!/usr/bin/python
 # make prediction
+from typing import Dict
+
 import numpy as np
 
 import xgboost as xgb
@@ -24,7 +26,7 @@ ypred = bst.predict(xgmat)
 
 res = [(int(idx[i]), ypred[i]) for i in range(len(ypred))]
 
-rorder = {}
+rorder: Dict[int, int] = {}
 for k, v in sorted(res, key=lambda x: -x[1]):
     rorder[k] = len(rorder) + 1
 
