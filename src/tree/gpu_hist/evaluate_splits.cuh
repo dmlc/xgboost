@@ -60,7 +60,7 @@ struct EvaluateSplitSharedInputs {
   // Number of bit-field storage elements required for one categorical split.
   std::size_t cat_storage_size{0};
   // Number of histogram bins for one target, across all features.
-  bst_bin_t n_total_bins_per_tar;
+  bst_bin_t n_total_bins_per_target;
   bst_feature_t max_active_feature;
   EvalParam param;
   bool is_dense{false};

@@ -290,7 +290,7 @@ __global__ __launch_bounds__(kBlockThreads) void EvaluateSplitsKernel(
     if (common::UseOneHot(n_bins_in_feat, shared_inputs.param.max_cat_to_onehot)) {
       agent.OneHot(&best_split);
     } else {
-      auto total_bins = shared_inputs.n_total_bins_per_tar;
+      auto total_bins = shared_inputs.n_total_bins_per_target;
       auto offset = total_bins * static_cast<bst_idx_t>(input_idx);
       auto node_sorted_idx = sorted_idx.subspan(offset, total_bins);
       agent.Partition(&best_split, node_sorted_idx, shared_inputs.param);
@@ -328,8 +328,8 @@ __device__ void SetCategoricalSplit(const EvaluateSplitSharedInputs &shared_inpu
   }
 
   // partition-based split
-  auto node_sorted_idx = d_sorted_idx.subspan(shared_inputs.n_total_bins_per_tar * input_idx,
-                                              shared_inputs.n_total_bins_per_tar);
+  auto node_sorted_idx = d_sorted_idx.subspan(shared_inputs.n_total_bins_per_target * input_idx,
+                                              shared_inputs.n_total_bins_per_target);
   auto const best_thresh = out_split.thresh;
   if (best_thresh == -1) {
     return;

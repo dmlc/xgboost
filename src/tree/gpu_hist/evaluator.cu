@@ -62,7 +62,7 @@ common::Span<bst_bin_t const> GPUHistEvaluator::SortHistogram(
   if (this->feature_idx_.empty()) {
     return {};
   }
-  std::size_t n_total_bins = shared_inputs.n_total_bins_per_tar;
+  std::size_t n_total_bins = shared_inputs.n_total_bins_per_target;
   std::size_t n = d_inputs.size() * n_total_bins;
   this->sorted_idx_.resize(n);
   auto shared = shared_inputs;
