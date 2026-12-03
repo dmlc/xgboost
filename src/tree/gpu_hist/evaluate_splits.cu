@@ -291,7 +291,7 @@ __global__ __launch_bounds__(kBlockThreads) void EvaluateSplitsKernel(
       agent.OneHot(&best_split);
     } else {
       auto total_bins = shared_inputs.n_total_bins_per_tar;
-      size_t offset = total_bins * input_idx;
+      auto offset = total_bins * static_cast<bst_idx_t>(input_idx);
       auto node_sorted_idx = sorted_idx.subspan(offset, total_bins);
       agent.Partition(&best_split, node_sorted_idx, shared_inputs.param);
     }

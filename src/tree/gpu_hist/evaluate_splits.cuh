@@ -96,7 +96,7 @@ class GPUHistEvaluator {
   /** @brief Buffer to access node weights indexed by node id. */
   struct NodeWeightBuffer {
     // * 3 because of base, left, right weights per node.
-    constexpr static bst_node_t kWeightsPerNode = 3;
+    constexpr static std::size_t kWeightsPerNode = 3;
 
     common::Span<float> weights;
     bst_target_t n_targets;
