@@ -402,12 +402,9 @@ void GPUHistEvaluator::EvaluateSplits(Context const *ctx,
                                       bst_node_t max_nidx,
                                       common::Span<GPUExpandEntry> out_splits) {
   xgboost_NVTX_FN_RANGE();
-  auto n_targets = shared_inputs.Targets();
   auto evaluator = this->GetEvaluator();
-  CHECK_EQ(n_targets, evaluator.n_targets);
-  CHECK_EQ(n_targets, 1);
-  auto n_features = shared_inputs.max_active_feature;
-  CHECK_LT(n_features, shared_inputs.feature_segments.size());
+  CHECK_EQ(shared_inputs.Targets(), evaluator.n_targets);
+  CHECK_LT(shared_inputs.max_active_feature, shared_inputs.feature_segments.size());
 
   std::uint32_t n_nodes = d_inputs.size();
   CHECK_EQ(n_nodes, out_splits.size());
@@ -417,15 +414,15 @@ void GPUHistEvaluator::EvaluateSplits(Context const *ctx,
 
   // Allocate weight and split sum storage on demand for the maximum node ID being evaluated.
   this->node_cat_storage_size_ = shared_inputs.cat_storage_size;
-  Grow(&this->node_weights_, max_nidx, n_targets * NodeWeightBuffer::kWeightsPerNode);
-  Grow(&this->split_sums_, max_nidx, n_targets);
+  Grow(&this->node_weights_, max_nidx, shared_inputs.Targets() * NodeWeightBuffer::kWeightsPerNode);
+  Grow(&this->split_sums_, max_nidx, shared_inputs.Targets());
   Grow(&this->split_cats_, max_nidx, this->node_cat_storage_size_);
 
   auto d_sorted_idx = this->SortHistogram(ctx, d_inputs, shared_inputs);
 
   dh::TemporaryArray<DeviceSplitCandidate> splits_out_storage(d_inputs.size());
   auto out = dh::ToSpan(splits_out_storage);
-  if (n_features != 0) {
+  if (shared_inputs.max_active_feature != 0) {
     LaunchEvaluateSplits(ctx, d_inputs, shared_inputs, d_sorted_idx, evaluator, out);
   }
 
@@ -439,7 +436,7 @@ void GPUHistEvaluator::EvaluateSplits(Context const *ctx,
     auto parent = rounding.ToFloatingPoint(input.parent_sum[0]);
     d_weights.Base(nidx)[0] = evaluator.CalcWeight(nidx, shared_inputs.param, parent);
 
-    auto split = n_features == 0 ? DeviceSplitCandidate{} : out[i];
+    auto split = shared_inputs.max_active_feature == 0 ? DeviceSplitCandidate{} : out[i];
     float parent_gain = evaluator.CalcGain(nidx, shared_inputs.param, parent);
     split.loss_chg = ThresholdLossChange(split.loss_chg - parent_gain, parent_gain);
     auto &entry = out_splits[i];
