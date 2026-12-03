@@ -29,6 +29,8 @@ namespace xgboost::common {
  * @brief Simple implementation of a thread pool.
  */
 class ThreadPool {
+  friend struct GlobalThreadPoolExecutor;
+
   std::string name_;
   std::function<void()> worker_fn_;
   mutable std::mutex grow_mu_;
@@ -37,6 +39,9 @@ class ThreadPool {
   std::condition_variable cv_;
   std::vector<std::thread> pool_;
   bool stop_{false};
+
+  // Run block 0 on the caller and join the queued blocks before returning or throwing.
+  void RunBlocks(std::int32_t n_blocks, std::function<void(std::int32_t)> const& run);
 
  public:
   /**
@@ -56,14 +61,14 @@ class ThreadPool {
             if (this->stop_) {
               // Drain
               while (!tasks_.empty()) {
-                auto fn = tasks_.front();
+                auto fn = std::move(tasks_.front());
                 tasks_.pop();
                 fn();
               }
               return;
             }
 
-            auto fn = tasks_.front();
+            auto fn = std::move(tasks_.front());
             tasks_.pop();
             lock.unlock();
             fn();
@@ -178,29 +183,15 @@ struct GlobalThreadPoolExecutor {
       run(0);
       return;
     }
-    auto& pool = *GetGlobalThreadPool(n_threads);
-    std::vector<std::future<void>> futures;
-    futures.reserve(n_threads);
-
-    // Keep borrowed callback state alive on either submission or task failure.
-    auto drain = common::MakeCleanup([&] {
-      for (auto& future : futures) {
-        if (future.valid()) {
-          future.wait();
-        }
-      }
+    // Preserve the static block boundaries used by the histogram builder and skip empty blocks.
+    auto const n_blocks = sched.sched == Sched::kDynamic
+                              ? n_threads
+                              : static_cast<std::int32_t>(1 + (length - 1) / block_size);
+    GetGlobalThreadPool(n_blocks - 1)->RunBlocks(n_blocks, [&](std::int32_t t) {
+      in_parallel_ = true;
+      auto reset = common::MakeCleanup([] { in_parallel_ = false; });
+      run(t);
     });
-
-    for (std::int32_t t = 0; t < n_threads; ++t) {
-      futures.emplace_back(pool.Submit([&, t] {
-        in_parallel_ = true;
-        auto reset = common::MakeCleanup([] { in_parallel_ = false; });
-        run(t);
-      }));
-    }
-    for (auto& fut : futures) {
-      fut.get();
-    }
   }
 
   template <typename Space, typename Func>
