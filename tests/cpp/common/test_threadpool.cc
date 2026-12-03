@@ -272,6 +272,35 @@ TEST(ThreadPool, ExecutorShortLoops) {
   CheckLoop(64, 8, Sched::Static());
 }
 
+TEST(ThreadPool, SpinBudget) {
+  using detail::SpinBudget;
+  using std::chrono::microseconds;
+  using std::chrono::milliseconds;
+  SpinBudget budget;
+  auto const t0 = SpinBudget::Clock::now();
+  EXPECT_EQ(budget.Start(t0), SpinBudget::kMax);
+  // Losing the core halves the spin time, and a hit doubles it.
+  budget.Preempted(t0);
+  budget.Preempted(t0);
+  EXPECT_EQ(budget.Start(t0 + milliseconds{1}), SpinBudget::kMax / 4);
+  budget.Hit();
+  EXPECT_EQ(budget.Start(t0 + milliseconds{2}), SpinBudget::kMax / 2);
+  // A second without losing the core doubles it once, up to kMax.
+  EXPECT_EQ(budget.Start(t0 + milliseconds{1500}), SpinBudget::kMax);
+  budget.Hit();
+  EXPECT_EQ(budget.Start(t0 + milliseconds{1600}), SpinBudget::kMax);
+  // After many losses, a hit brings it back to kMin.
+  for (int i = 0; i < 64; ++i) {
+    budget.Preempted(t0 + milliseconds{2000});
+  }
+  EXPECT_EQ(budget.Start(t0 + milliseconds{2000}), microseconds{0});
+  budget.Hit();
+  EXPECT_EQ(budget.Start(t0 + milliseconds{2000}), SpinBudget::kMin);
+  // Recovery is counted from the last loss, not from the last call.
+  EXPECT_EQ(budget.Start(t0 + milliseconds{2900}), SpinBudget::kMin);
+  EXPECT_EQ(budget.Start(t0 + milliseconds{3100}), SpinBudget::kMin * 2);
+}
+
 TEST(ThreadPool, ExecutorDestroyTeams) {
   ResetTeams reset;
   // Destroy teams whose workers are asleep and teams whose workers are still spinning.

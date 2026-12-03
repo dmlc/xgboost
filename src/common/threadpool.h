@@ -4,6 +4,7 @@
 #pragma once
 #include <algorithm>           // for max, min
 #include <atomic>              // for atomic
+#include <chrono>              // for steady_clock, nanoseconds, microseconds, seconds
 #include <condition_variable>  // for condition_variable
 #include <cstddef>             // for size_t
 #include <cstdint>             // for int32_t
@@ -223,6 +224,39 @@ void SetTeamWorkerBudget(std::int32_t n_workers);
 [[nodiscard]] std::int32_t NumTeamWorkers();
 /** @brief Join and destroy every idle team. Teams in use are kept. */
 void DestroyIdleTeams();
+
+/**
+ * @brief How long a thread spins on a condition before it sleeps.
+ *
+ * Training and prediction often run parallel loops separated by a few hundred microseconds of
+ * serial work, and spinning through that gap saves a system call to wake each worker for the next
+ * loop. But when there are more runnable threads than cores, spinning takes cores from threads
+ * with work to do, and the spinning thread is the one that gets preempted. So each time a thread
+ * loses its core while spinning, it halves its spin time. It doubles it again, up to kMax, when
+ * the condition comes true while it spins, and once per kRecovery in which it has not lost its
+ * core. Going back to kMax at once instead makes the time per round swing widely while the
+ * machine stays busy.
+ */
+class SpinBudget {
+ public:
+  using Clock = std::chrono::steady_clock;
+  static constexpr std::chrono::nanoseconds kMax{std::chrono::microseconds{500}};
+  static constexpr std::chrono::nanoseconds kMin{std::chrono::microseconds{16}};
+  static constexpr std::chrono::seconds kRecovery{1};
+
+  /** @brief Start spinning at `now`. Returns how long to spin. */
+  [[nodiscard]] std::chrono::nanoseconds Start(Clock::time_point now);
+  /** @brief The condition came true while the thread was spinning. */
+  void Hit() { this->Grow(); }
+  /** @brief The thread lost its core while spinning, as seen at `now`. */
+  void Preempted(Clock::time_point now);
+
+ private:
+  void Grow();
+
+  std::chrono::nanoseconds budget_{kMax};
+  Clock::time_point last_change_{};  // When the budget last shrank, or grew without a hit.
+};
 }  // namespace detail
 
 struct GlobalThreadPoolExecutor {

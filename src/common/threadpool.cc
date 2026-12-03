@@ -49,11 +49,6 @@ void ThreadPool::Start(std::int32_t n_threads) {
 
 namespace detail {
 namespace {
-// How long an idle thread spins before it sleeps. Training and prediction often run parallel
-// loops separated by a few hundred microseconds of serial work, and spinning through that gap
-// saves a system call to wake each worker for the next loop. The cost is that an idle worker
-// keeps a core busy for up to this long after each loop, which the worker cap bounds.
-constexpr std::chrono::microseconds kSpinTime{500};
 
 void CpuRelax() {
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
@@ -65,26 +60,56 @@ void CpuRelax() {
 #endif
 }
 
-// Spin until `ready()` holds or kSpinTime has passed. Returns whether `ready()` holds.
+// A gap this long between two checks of the clock while spinning means the thread lost its core.
+constexpr std::chrono::microseconds kPreemptGap{50};
+
+thread_local SpinBudget spin_budget;
+
+// Spin until `ready()` holds or this thread's spin time has passed. Returns whether `ready()`
+// holds.
 template <typename Ready>
 bool SpinUntil(Ready&& ready) {
   if (ready()) {
     return true;
   }
-  auto const deadline = std::chrono::steady_clock::now() + kSpinTime;
+  auto& budget = spin_budget;
+  auto now = SpinBudget::Clock::now();
+  auto const deadline = now + budget.Start(now);
   while (true) {
     for (std::int32_t i = 0; i < 64; ++i) {
       CpuRelax();
       if (ready()) {
+        budget.Hit();
         return true;
       }
     }
-    if (std::chrono::steady_clock::now() >= deadline) {
+    auto const last = now;
+    now = SpinBudget::Clock::now();
+    if (now - last > kPreemptGap) {
+      budget.Preempted(now);
+      return ready();
+    }
+    if (now >= deadline) {
       return ready();
     }
   }
 }
 }  // namespace
+
+std::chrono::nanoseconds SpinBudget::Start(Clock::time_point now) {
+  if (now - last_change_ > kRecovery) {
+    this->Grow();
+    last_change_ = now;
+  }
+  return budget_;
+}
+
+void SpinBudget::Preempted(Clock::time_point now) {
+  budget_ /= 2;
+  last_change_ = now;
+}
+
+void SpinBudget::Grow() { budget_ = std::clamp<std::chrono::nanoseconds>(budget_ * 2, kMin, kMax); }
 
 /**
  * @brief Persistent worker threads that run parallel loops for one calling thread at a time.
