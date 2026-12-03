@@ -3,6 +3,7 @@
  */
 #pragma once
 #include <algorithm>           // for max, min
+#include <atomic>              // for atomic, memory_order_relaxed
 #include <condition_variable>  // for condition_variable
 #include <cstddef>             // for size_t
 #include <cstdint>             // for int32_t
@@ -139,9 +140,9 @@ struct GlobalThreadPoolExecutor {
  public:
   [[nodiscard]] static std::int32_t MaxNumWorkers() noexcept;
 
-  // Scheduling hints currently use contiguous blocks in the pool executor.
+  // Dynamic loops claim chunks as workers finish. Other hints use contiguous blocks.
   template <typename Index, typename Func>
-  static void Execute(Index size, std::int32_t n_threads, Sched, Func&& fn) {
+  static void Execute(Index size, std::int32_t n_threads, Sched sched, Func&& fn) {
     CHECK_GE(n_threads, 1);
     if (size <= 0) {
       return;
@@ -149,8 +150,24 @@ struct GlobalThreadPoolExecutor {
     n_threads = in_parallel_ ? 1 : std::min<std::size_t>(n_threads, size);
     auto const length = static_cast<std::size_t>(size);
     auto const block_size = length / n_threads + (length % n_threads != 0);
+    std::atomic<std::size_t> next{0};
     auto run = [&](std::int32_t t) {
       auto&& callback = detail::BindWorker(fn, [t] { return Worker{t}; });
+      if (sched.sched == Sched::kDynamic && n_threads > 1) {
+        auto const chunk = std::max<std::size_t>(1, sched.chunk);
+        auto begin = next.load(std::memory_order_relaxed);
+        while (begin < length) {
+          // Clamp the claim before advancing the cursor so even a large chunk cannot wrap it.
+          auto const end = begin + std::min(chunk, length - begin);
+          if (next.compare_exchange_weak(begin, end, std::memory_order_relaxed)) {
+            for (auto i = begin; i < end; ++i) {
+              callback(static_cast<Index>(i));
+            }
+            begin = next.load(std::memory_order_relaxed);
+          }
+        }
+        return;
+      }
       auto const begin = t * block_size;
       auto const end = std::min(begin + block_size, length);
       for (auto i = begin; i < end; ++i) {
