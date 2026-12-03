@@ -113,6 +113,7 @@ class ThreadTeam {
   void Work(Slot* slot, std::int32_t t);
 
   InitNewThread init_;
+  std::vector<BlockClaim> claims_;  // Used by one loop at a time, see TeamJob::claims.
   std::vector<std::unique_ptr<Slot>> slots_;
   std::vector<std::thread> workers_;
   std::mutex done_mu_;
@@ -174,6 +175,10 @@ void ThreadTeam::Work(Slot* slot, std::int32_t t) {
       }
     }
     auto* job = slot->job.exchange(nullptr);
+    if (job == nullptr) {
+      // The caller took the job back: every block had already been started.
+      continue;
+    }
     job->RunMember(t);
     // `job` lives on the caller's stack and can be gone once `remaining` reaches zero.
     if (job->remaining.fetch_sub(1) == 1 && caller_waiting_.load()) {
@@ -186,6 +191,16 @@ void ThreadTeam::Work(Slot* slot, std::int32_t t) {
 void ThreadTeam::Run(TeamJob* job, std::int32_t n_blocks) {
   CHECK_GE(this->NumWorkers(), 1) << "The thread team has no workers.";
   auto const n_workers = std::min(this->NumWorkers(), n_blocks - 1);
+  if (claims_.size() < static_cast<std::size_t>(n_blocks)) {
+    // No worker uses the flags between loops, so they can be reallocated here.
+    claims_ = std::vector<BlockClaim>(n_blocks);
+  } else {
+    // Publishing the job to the workers below orders these stores before their reads.
+    for (std::int32_t t = 0; t < n_blocks; ++t) {
+      claims_[t].taken.store(false, std::memory_order_relaxed);
+    }
+  }
+  job->claims = claims_.data();
   job->n_blocks = n_blocks;
   job->stride = n_workers + 1;
   job->remaining.store(n_workers, std::memory_order_relaxed);
@@ -198,6 +213,21 @@ void ThreadTeam::Run(TeamJob* job, std::int32_t n_blocks) {
     }
   }
   job->RunMember(0);
+  // Every block has been started. If a block was taken from its owner, that worker may not have
+  // picked up the job yet: take it back, so the caller does not wait for the worker to get a core
+  // only to find nothing left to do.
+  if (job->stolen.load(std::memory_order_relaxed)) {
+    std::int32_t n_retracted = 0;
+    for (std::int32_t t = 1; t <= n_workers; ++t) {
+      auto* expected = job;
+      if (slots_[t - 1]->job.compare_exchange_strong(expected, nullptr)) {
+        ++n_retracted;
+      }
+    }
+    if (n_retracted != 0) {
+      job->remaining.fetch_sub(n_retracted);
+    }
+  }
   auto done = [job] {
     return job->remaining.load() == 0;
   };

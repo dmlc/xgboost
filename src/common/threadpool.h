@@ -130,26 +130,57 @@ class ThreadPool {
 };
 
 namespace detail {
+/** @brief A per-block flag, set by the thread that runs the block. */
+struct alignas(64) BlockClaim {
+  std::atomic<bool> taken{false};
+};
+
 /**
- * @brief One parallel loop run by @ref RunOnTeam. Team member `m` runs blocks m, m + stride, ...
- *        where stride is the team size, and the calling thread is member 0.
+ * @brief One parallel loop run by @ref RunOnTeam. Team member `m` owns blocks m, m + stride, ...
+ *        where stride is the team size, and the calling thread is member 0. A member that has
+ *        finished its own blocks runs any block that its owner has not started, so a thread that
+ *        is slow to get a core does not hold up the loop.
  */
 struct TeamJob {
   void (*run)(void const* ctx, std::int32_t t);
   void const* ctx;
   std::int32_t n_blocks{0};
   std::int32_t stride{1};
-  // Workers decrement this as they finish while the caller polls it, so keep it away from the
-  // read-only fields above.
+  // One flag per block, cleared before the loop starts. Null when the caller runs every block.
+  BlockClaim* claims{nullptr};
+  // Set before a member tries to run a block it does not own. While it is unset, every worker
+  // has claimed its first block itself and so has picked up the job.
+  std::atomic<bool> stolen{false};
+  // The number of workers that may still use this job. A worker decrements it when it is done
+  // and the caller polls it, so keep it away from the read-only fields above.
   alignas(64) std::atomic<std::int32_t> remaining{0};
   std::mutex error_mu;
   std::int32_t error_block{-1};  // Guarded by error_mu.
   std::exception_ptr error;      // Guarded by error_mu.
 
-  // Run the blocks of team member `member`.
+  // Run the blocks owned by team member `member`, then any block that no thread has started.
   void RunMember(std::int32_t member) noexcept {
+    if (claims == nullptr) {
+      for (auto t = member; t < n_blocks; t += stride) {
+        this->Run(t);
+      }
+      return;
+    }
     for (auto t = member; t < n_blocks; t += stride) {
-      this->Run(t);
+      if (!claims[t].taken.exchange(true, std::memory_order_acq_rel)) {
+        this->Run(t);
+      }
+    }
+    for (std::int32_t i = 1; i < n_blocks; ++i) {
+      auto const t = (member + i) % n_blocks;
+      if (t % stride == member || claims[t].taken.load(std::memory_order_acquire)) {
+        continue;
+      }
+      // Publish the flag before the claim: a thread that sees the claim also sees the flag.
+      stolen.store(true, std::memory_order_relaxed);
+      if (!claims[t].taken.exchange(true, std::memory_order_acq_rel)) {
+        this->Run(t);
+      }
     }
   }
   // Run block `t`. When several blocks throw, keep the exception from the lowest block so the
@@ -171,7 +202,8 @@ class ThreadTeam;
 
 /**
  * @brief Run blocks [0, n_blocks) of `job` and wait for all of them. Block 0 runs on the calling
- *        thread and block `k` on worker `k` of a team checked out for this call.
+ *        thread and block `k` on worker `k` of a team checked out for this call, unless that
+ *        worker has not started it by the time another thread runs out of work.
  *
  * Each concurrent caller gets its own team, and teams are kept for reuse until the process exits.
  * Workers take the thread-local global configuration of the thread that created their team. The
@@ -205,11 +237,12 @@ struct GlobalThreadPoolExecutor {
    * @brief Run `fn` over [0, size) on `n_threads` threads.
    *
    * The scheduling hint is ignored. The range is split into contiguous blocks of
-   * ceil(size / n_threads) iterations, and block `k` runs as worker `k`: on the calling thread for
-   * `k == 0` and otherwise on the same team thread from one loop to the next, so per-worker
-   * buffers stay on one thread. When the worker cap leaves fewer threads than blocks, a thread
-   * runs several blocks one after another (see detail::RunOnTeam). Loops nested inside a block
-   * run serially.
+   * ceil(size / n_threads) iterations, and block `k` always runs as worker `k`. It runs on the
+   * calling thread for `k == 0` and otherwise on the same team thread from one loop to the next,
+   * so per-worker buffers stay on one thread. A thread that has finished its blocks runs a block
+   * whose thread has not started yet, for example because it is waiting for a core. When the
+   * worker cap leaves fewer threads than blocks, a thread runs several blocks one after another
+   * (see detail::RunOnTeam). Loops nested inside a block run serially.
    */
   template <typename Index, typename Func>
   static void Execute(Index size, std::int32_t n_threads, Sched, Func&& fn) {

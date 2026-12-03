@@ -4,7 +4,7 @@
 #include <gtest/gtest.h>
 #include <xgboost/global_config.h>  // for GlobalConfigThreadLocalStore
 
-#include <algorithm>  // for min
+#include <algorithm>  // for count, min, sort, unique
 #include <atomic>     // for atomic
 #include <chrono>     // for milliseconds, microseconds
 #include <cstddef>    // for size_t
@@ -43,11 +43,22 @@ void CheckLoop(std::size_t size, std::int32_t n_threads, Sched sched) {
   }
 }
 
-// Thread ids of the workers, indexed by worker id.
-std::vector<std::thread::id> WorkerThreads(std::int32_t n_threads) {
+// Thread ids of the workers, indexed by worker id. Each block waits until the other blocks in its
+// group of `group` consecutive blocks have started, so no thread can finish early and run a block
+// that its owner has not started yet.
+std::vector<std::thread::id> WorkerThreads(std::int32_t n_threads, std::int32_t group = 0) {
+  group = group == 0 ? n_threads : group;
   std::vector<std::thread::id> ids(n_threads);
-  Exec::Execute(n_threads, n_threads, Sched::Static(),
-                WithWorker{[&](int, Worker w) { ids[w.Id()] = std::this_thread::get_id(); }});
+  std::vector<std::atomic<int>> arrived(n_threads / group);
+  Exec::Execute(n_threads, n_threads, Sched::Static(), WithWorker{[&](int, Worker w) {
+                  ids[w.Id()] = std::this_thread::get_id();
+                  auto& count = arrived[w.Id() / group];
+                  ++count;
+                  auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{30};
+                  while (count.load() < group && std::chrono::steady_clock::now() < deadline) {
+                    std::this_thread::yield();
+                  }
+                }});
   return ids;
 }
 
@@ -193,7 +204,7 @@ TEST(ThreadPool, ExecutorSmallTeam) {
   });
   holding.get_future().wait();
   CheckLoop(64, 4, Sched::Static());
-  auto ids = WorkerThreads(4);
+  auto ids = WorkerThreads(4, 2);
   release.set_value();
   other.get();
   EXPECT_EQ(detail::NumTeamWorkers(), 4);
@@ -201,6 +212,64 @@ TEST(ThreadPool, ExecutorSmallTeam) {
   EXPECT_EQ(ids[2], ids[0]);
   EXPECT_NE(ids[1], ids[0]);
   EXPECT_EQ(ids[3], ids[1]);
+}
+
+TEST(ThreadPool, ExecutorRunsUnstartedBlocks) {
+  ResetTeams reset;
+  detail::DestroyIdleTeams();
+  detail::SetTeamWorkerBudget(4);
+  // Another thread holds a team of 3 workers, so this caller's team gets 1 worker for 4 blocks:
+  // the calling thread owns blocks 0 and 2, and the worker owns blocks 1 and 3. While the worker
+  // is held up in block 1, the calling thread runs block 3 as well.
+  std::promise<void> holding, release;
+  auto other = std::async(std::launch::async, [&] {
+    Exec::Execute(4, 4, Sched::Static(), [&](int i) {
+      if (i == 0) {
+        holding.set_value();
+        release.get_future().wait();
+      }
+    });
+  });
+  holding.get_future().wait();
+  std::vector<std::thread::id> ids(4);
+  std::atomic<bool> started{false};
+  Exec::Execute(4, 4, Sched::Static(), WithWorker{[&](int, Worker w) {
+                  ids[w.Id()] = std::this_thread::get_id();
+                  if (w.Id() == 0) {
+                    // Let the worker start block 1 before the calling thread runs out of blocks.
+                    while (!started.load()) {
+                      std::this_thread::yield();
+                    }
+                  } else if (w.Id() == 1) {
+                    started = true;
+                    std::this_thread::sleep_for(std::chrono::milliseconds{100});
+                  }
+                }});
+  release.set_value();
+  other.get();
+  EXPECT_EQ(detail::NumTeamWorkers(), 4);
+  EXPECT_EQ(ids[0], std::this_thread::get_id());
+  EXPECT_EQ(ids[2], ids[0]);
+  EXPECT_NE(ids[1], ids[0]);
+  EXPECT_EQ(ids[3], ids[0]);
+}
+
+TEST(ThreadPool, ExecutorShortLoops) {
+  // The workers fall asleep between loops, and each loop is so short that a thread usually runs
+  // other blocks before their workers wake up, so the caller takes the job back from them.
+  std::int32_t n_shared = 0;
+  for (int rep = 0; rep < 200; ++rep) {
+    std::this_thread::sleep_for(std::chrono::milliseconds{2});
+    std::vector<std::thread::id> ids(8);
+    Exec::Execute(8, 8, Sched::Static(),
+                  WithWorker{[&](int, Worker w) { ids[w.Id()] = std::this_thread::get_id(); }});
+    ASSERT_EQ(std::count(ids.cbegin(), ids.cend(), std::thread::id{}), 0) << rep;
+    std::sort(ids.begin(), ids.end());
+    n_shared += std::unique(ids.begin(), ids.end()) != ids.end();
+  }
+  // In some loops a thread ran more than one block.
+  EXPECT_GT(n_shared, 0);
+  CheckLoop(64, 8, Sched::Static());
 }
 
 TEST(ThreadPool, ExecutorDestroyTeams) {
