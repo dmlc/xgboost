@@ -2481,8 +2481,12 @@ class Booster:
 
         approx_contribs :
             Approximate the contributions of each feature.  Used when ``pred_contribs``
-            or ``pred_interactions`` is set to True.  Changing the default of this
-            parameter (False) is not recommended.
+            is set to True.  Changing the default of this parameter (False) is not
+            recommended.
+
+            .. deprecated:: 3.5.0
+
+                Using ``approx_contribs`` with ``pred_interactions`` raises an error.
 
         pred_interactions :
             When this is True the output will be a matrix of size (nsample,

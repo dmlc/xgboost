@@ -2,6 +2,7 @@
  * Copyright 2025-2026, XGBoost contributors
  */
 #pragma once
+#include <thrust/fill.h>     // for fill_n
 #include <thrust/reduce.h>   // for reduce_by_key
 #include <thrust/version.h>  // for THRUST_MAJOR_VERSION
 
@@ -82,25 +83,29 @@ void AssignNodes(TreeView const& tree, std::vector<ExpandEntry> const& candidate
   }
 }
 
+/** @brief Calculate the gradient sum of the root node. */
 inline void CalcRootSum(Context const* ctx, linalg::MatrixView<GradientPairInt64 const> d_gpair,
                         common::Span<GradientPairInt64> root_sum) {
   auto n_samples = d_gpair.Shape(0);
-  auto n_targets = d_gpair.Shape(1);
-  // Calculate the root sum
-  CHECK_EQ(n_targets, root_sum.size());
+  CHECK_EQ(d_gpair.Shape(1), root_sum.size());
 
-  auto key_it = dh::MakeIndexTransformIter([=] XGBOOST_DEVICE(std::size_t i) {
-    auto cidx = i / n_samples;
-    return cidx;
-  });
+  auto key_it =
+      dh::MakeIndexTransformIter([=] XGBOOST_DEVICE(std::size_t i) { return i / n_samples; });
   auto val_it = dh::MakeIndexTransformIter([=] XGBOOST_DEVICE(std::size_t i) -> GradientPairInt64 {
-    auto cidx = i / n_samples;
-    auto ridx = i % n_samples;
-    auto g = d_gpair(ridx, cidx);
-    return g;
+    return d_gpair(i % n_samples, i / n_samples);
   });
-  thrust::reduce_by_key(ctx->CUDACtx()->CTP(), key_it, key_it + d_gpair.Size(), val_it,
-                        thrust::make_discard_iterator(), dh::tbegin(root_sum));
+  if (n_samples == 0) {
+    // Empty worker, the reduction doesn't write any output.
+    thrust::fill_n(ctx->CUDACtx()->CTP(), dh::tbegin(root_sum), root_sum.size(),
+                   GradientPairInt64{});
+  } else {
+    thrust::reduce_by_key(ctx->CUDACtx()->CTP(), key_it, key_it + d_gpair.Size(), val_it,
+                          thrust::make_discard_iterator(), dh::tbegin(root_sum));
+  }
+  using ReduceT = typename GradientPairInt64::ValueT;
+  auto rc = collective::GlobalSum(ctx, linalg::MakeVec(reinterpret_cast<ReduceT*>(root_sum.data()),
+                                                       root_sum.size() * 2, ctx->Device()));
+  collective::SafeColl(rc);
 }
 
 /**
@@ -250,11 +255,6 @@ class MultiTargetHistMaker {
     this->evaluator_.AllocNodeSum(RegTree::kRoot, n_targets);
     auto d_root_sum = this->evaluator_.GetNodeSum(RegTree::kRoot, n_targets);
     CalcRootSum(this->ctx_, d_gpair, d_root_sum);
-    using ReduceT = typename GradientPairInt64::ValueT;
-    auto rc =
-        collective::GlobalSum(ctx_, linalg::MakeVec(reinterpret_cast<ReduceT*>(d_root_sum.data()),
-                                                    d_root_sum.size() * 2, ctx_->Device()));
-    collective::SafeColl(rc);
 
     // Build the root histogram.
     histogram_.AllocateHistograms(ctx_, {RegTree::kRoot});

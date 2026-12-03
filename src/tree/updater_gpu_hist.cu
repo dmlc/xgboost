@@ -3,17 +3,15 @@
  */
 #include <thrust/transform.h>  // for transform
 
-#include <algorithm>            // for max
-#include <cmath>                // for isnan
-#include <cstdint>              // for int32_t, uint32_t
-#include <cuda/std/functional>  // for plus
-#include <memory>               // for make_shared, make_unique, shared_ptr, unique_ptr
-#include <string>               // for string
-#include <type_traits>          // for is_trivially_copyable_v
-#include <utility>              // for move
-#include <vector>               // for vector
+#include <algorithm>    // for max
+#include <cmath>        // for isnan
+#include <cstdint>      // for int32_t, uint32_t
+#include <memory>       // for make_shared, make_unique, shared_ptr, unique_ptr
+#include <string>       // for string
+#include <type_traits>  // for is_trivially_copyable_v
+#include <utility>      // for move
+#include <vector>       // for vector
 
-#include "../collective/aggregator.h"
 #include "../collective/communicator-inl.h"  // for IsDistributed
 #include "../common/categorical.h"           // for KCatBitField
 #include "../common/cuda_context.cuh"        // for CUDAContext
@@ -44,7 +42,6 @@
 #include "updater_gpu_common.cuh"        // for HistBatch
 #include "updater_gpu_hist.cuh"          // for MultiTargetHistMaker
 #include "xgboost/base.h"                // for bst_idx_t
-#include "xgboost/collective/result.h"   // for Success, SafeColl
 #include "xgboost/context.h"             // for Context
 #include "xgboost/data.h"                // for DMatrix
 #include "xgboost/gradient.h"            // for GradientContainer
@@ -127,7 +124,6 @@ struct GPUHistMakerDevice {
 
  public:
   linalg::Matrix<GradientPairInt64> d_gpair;  // storage for gpair;
-  dh::device_vector<int> monotone_constraints;
 
   TrainParam const param;
 
@@ -157,11 +153,6 @@ struct GPUHistMakerDevice {
         param{std::move(_param)},
         sampler{std::make_unique<cuda_impl::Sampler>(info.num_row_, param.subsample,
                                                      param.sampling_method)} {
-    if (!param.monotone_constraints.empty()) {
-      // Copy assigning an empty vector causes an exception in MSVC debug builds
-      monotone_constraints = param.monotone_constraints;
-    }
-
     CHECK(column_sampler_);
     monitor.Init(std::string("GPUHistMakerDevice") + ctx_->Device().Name());
   }
@@ -555,14 +546,11 @@ struct GPUHistMakerDevice {
     this->monitor.Start(__func__);
 
     constexpr bst_node_t kRootNIdx = RegTree::kRoot;
-    auto gpair_it = linalg::tcbegin(this->d_gpair.View(this->ctx_->Device()));
-    GradientPairInt64 root_sum_quantised =
-        dh::Reduce(ctx_->CUDACtx()->CTP(), gpair_it, gpair_it + this->d_gpair.Size(),
-                   GradientPairInt64{}, cuda::std::plus<GradientPairInt64>{});
-    using ReduceT = typename decltype(root_sum_quantised)::ValueT;
-    auto rc = collective::GlobalSum(
-        ctx_, linalg::MakeVec(reinterpret_cast<ReduceT*>(&root_sum_quantised), 2));
-    collective::SafeColl(rc);
+    dh::TemporaryArray<GradientPairInt64> d_root_sum(1);
+    cuda_impl::CalcRootSum(ctx_, this->d_gpair.View(ctx_->Device()), dh::ToSpan(d_root_sum));
+    GradientPairInt64 root_sum_quantised;
+    dh::safe_cuda(cudaMemcpy(&root_sum_quantised, d_root_sum.data().get(),
+                             sizeof(root_sum_quantised), cudaMemcpyDeviceToHost));
 
     histogram_.AllocateHistograms(ctx_, {kRootNIdx});
     std::int32_t k = 0;
