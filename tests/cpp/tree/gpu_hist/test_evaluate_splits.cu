@@ -24,21 +24,25 @@ GradientQuantiserGroup DummyRoundingFactor(Context const* ctx) {
 }
 
 EvaluateSplitSharedInputs ResetEvaluator(Context const* ctx, GPUHistEvaluator* evaluator,
-                                         TrainParam const& param, GradientQuantiserGroup const& quantiser,
+                                         TrainParam const& param,
+                                         GradientQuantiserGroup const& quantiser,
                                          common::HistogramCuts const& cuts,
                                          common::Span<FeatureType const> feature_types,
                                          bst_feature_t max_active_feature) {
   auto segments = cuts.cut_ptrs_.ConstDeviceSpan();
   auto n_bins = static_cast<bst_bin_t>(cuts.TotalBins());
   evaluator->Reset(ctx, segments, n_bins, feature_types, param, 1);
-  auto cat_size = cuts.HasCategorical()
-                      ? common::CatBitField::ComputeStorageSize(common::AsCat(cuts.MaxCategory()) + 1)
-                      : 0;
-  return {quantiser.DeviceSpan(), segments, cuts.cut_values_.ConstDevicePointer(), feature_types,
-          cat_size, n_bins, max_active_feature, EvalParam{param}};
+  auto cat_size =
+      cuts.HasCategorical()
+          ? common::CatBitField::ComputeStorageSize(common::AsCat(cuts.MaxCategory()) + 1)
+          : 0;
+  return {quantiser.DeviceSpan(), segments,        cuts.cut_values_.ConstDevicePointer(),
+          feature_types,          cat_size,        n_bins,
+          max_active_feature,     EvalParam{param}};
 }
 
-void CopyToHost(Context const* ctx, GPUHistEvaluator* evaluator, bst_node_t first, bst_node_t last) {
+void CopyToHost(Context const* ctx, GPUHistEvaluator* evaluator, bst_node_t first,
+                bst_node_t last) {
   evaluator->CopyToHost(ctx, first, last);
   ctx->CUDACtx()->Stream().Sync();
 }
@@ -69,7 +73,8 @@ TEST_F(TestCategoricalSplitWithMissing, GPUHistEvaluator) {
   EvaluateSplitInputs input{1, 0, dh::ToSpan(d_parent_sum), dh::ToSpan(feature_set),
                             dh::ToSpan(feature_histogram)};
   GPUHistEvaluator evaluator;
-  auto shared_inputs = ResetEvaluator(&ctx, &evaluator, param_, quantiser, cuts_, d_feature_types, feature_set.size());
+  auto shared_inputs = ResetEvaluator(&ctx, &evaluator, param_, quantiser, cuts_, d_feature_types,
+                                      feature_set.size());
 
   DeviceSplitCandidate result = evaluator.EvaluateSingleSplit(&ctx, input, shared_inputs).split;
 
@@ -99,7 +104,8 @@ TEST(GpuHist, PartitionBasic) {
   d_feature_types = dh::ToSpan(feature_types);
   auto quantiser = DummyRoundingFactor(&ctx);
   GPUHistEvaluator evaluator;
-  auto shared_inputs = ResetEvaluator(&ctx, &evaluator, tparam, quantiser, cuts, d_feature_types, feature_set.size());
+  auto shared_inputs = ResetEvaluator(&ctx, &evaluator, tparam, quantiser, cuts, d_feature_types,
+                                      feature_set.size());
 
   {
     // -1.0s go right
@@ -211,7 +217,8 @@ TEST(GpuHist, PartitionTwoFeatures) {
 
   auto quantiser = DummyRoundingFactor(&ctx);
   GPUHistEvaluator evaluator;
-  auto shared_inputs = ResetEvaluator(&ctx, &evaluator, tparam, quantiser, cuts, d_feature_types, feature_set.size());
+  auto shared_inputs = ResetEvaluator(&ctx, &evaluator, tparam, quantiser, cuts, d_feature_types,
+                                      feature_set.size());
 
   {
     auto parent_sum = quantiser[0].ToFixedPoint(GradientPairPrecise{-6.0, 3.0});
@@ -267,7 +274,8 @@ TEST(GpuHist, PartitionInterleavedFeatures) {
 
   auto quantiser = DummyRoundingFactor(&ctx);
   GPUHistEvaluator evaluator;
-  auto shared_inputs = ResetEvaluator(&ctx, &evaluator, tparam, quantiser, cuts, dh::ToSpan(feature_types), feature_set.size());
+  auto shared_inputs = ResetEvaluator(&ctx, &evaluator, tparam, quantiser, cuts,
+                                      dh::ToSpan(feature_types), feature_set.size());
 
   auto parent_sum = quantiser[0].ToFixedPoint(GradientPairPrecise{-6.0, 3.0});
   dh::device_vector<GradientPairInt64> d_parent_sum(1, parent_sum);
@@ -347,10 +355,10 @@ TEST(GpuHist, PartitionInterleavedFeatures) {
                                              {-1.0, 1.0},
                                              {-1.0, 1.0}});
   thrust::device_vector<EvaluateSplitInputs> tie_inputs(2);
-  tie_inputs[0] =
-      EvaluateSplitInputs{0, 0, dh::ToSpan(d_parent_sum), dh::ToSpan(feature_set), dh::ToSpan(tied_node_0)};
-  tie_inputs[1] =
-      EvaluateSplitInputs{1, 0, dh::ToSpan(d_parent_sum), dh::ToSpan(feature_set), dh::ToSpan(tied_node_1)};
+  tie_inputs[0] = EvaluateSplitInputs{0, 0, dh::ToSpan(d_parent_sum), dh::ToSpan(feature_set),
+                                      dh::ToSpan(tied_node_0)};
+  tie_inputs[1] = EvaluateSplitInputs{1, 0, dh::ToSpan(d_parent_sum), dh::ToSpan(feature_set),
+                                      dh::ToSpan(tied_node_1)};
   auto sorted = evaluator.SortHistogram(&ctx, dh::ToSpan(tie_inputs), shared_inputs);
   std::vector<bst_bin_t> h_sorted(sorted.size());
   dh::CopyDeviceSpanToVector(&h_sorted, sorted);
@@ -371,7 +379,8 @@ TEST(GpuHist, PartitionInterleavedFeatures) {
 
   // Reusing the evaluator with a one-hot threshold above every category count skips sorting.
   tparam.max_cat_to_onehot = 4;
-  shared_inputs = ResetEvaluator(&ctx, &evaluator, tparam, quantiser, cuts, dh::ToSpan(feature_types), feature_set.size());
+  shared_inputs = ResetEvaluator(&ctx, &evaluator, tparam, quantiser, cuts,
+                                 dh::ToSpan(feature_types), feature_set.size());
   EXPECT_TRUE(evaluator.SortHistogram(&ctx, dh::ToSpan(tie_inputs), shared_inputs).empty());
 }
 
@@ -395,7 +404,8 @@ TEST(GpuHist, PartitionTwoNodes) {
 
   auto quantiser = DummyRoundingFactor(&ctx);
   GPUHistEvaluator evaluator;
-  auto shared_inputs = ResetEvaluator(&ctx, &evaluator, tparam, quantiser, cuts, d_feature_types, feature_set.size());
+  auto shared_inputs = ResetEvaluator(&ctx, &evaluator, tparam, quantiser, cuts, d_feature_types,
+                                      feature_set.size());
 
   {
     auto parent_sum = quantiser[0].ToFixedPoint(GradientPairPrecise{-6.0, 3.0});
@@ -444,7 +454,8 @@ void TestEvaluateSingleSplit(bool is_categorical) {
   EvaluateSplitInputs input{1, 0, dh::ToSpan(d_parent_sum), dh::ToSpan(feature_set),
                             dh::ToSpan(feature_histogram)};
   GPUHistEvaluator evaluator;
-  auto shared_inputs = ResetEvaluator(&ctx, &evaluator, tparam, quantiser, cuts, d_feature_types, feature_set.size());
+  auto shared_inputs = ResetEvaluator(&ctx, &evaluator, tparam, quantiser, cuts, d_feature_types,
+                                      feature_set.size());
 
   DeviceSplitCandidate result = evaluator.EvaluateSingleSplit(&ctx, input, shared_inputs).split;
 
@@ -474,7 +485,8 @@ TEST(GpuHist, EvaluateSingleSplitMissing) {
   EvaluateSplitInputs input{1, 0, dh::ToSpan(d_parent_sum), dh::ToSpan(feature_set),
                             dh::ToSpan(feature_histogram)};
   GPUHistEvaluator evaluator;
-  auto shared_inputs = ResetEvaluator(&ctx, &evaluator, tparam, quantiser, cuts, {}, feature_set.size());
+  auto shared_inputs =
+      ResetEvaluator(&ctx, &evaluator, tparam, quantiser, cuts, {}, feature_set.size());
 
   DeviceSplitCandidate result = evaluator.EvaluateSingleSplit(&ctx, input, shared_inputs).split;
 
@@ -489,7 +501,8 @@ TEST(GpuHist, EvaluateSingleSplitEmpty) {
   auto ctx = MakeCUDACtx(0);
   TrainParam tparam = ZeroParam();
   auto quantiser = DummyRoundingFactor(&ctx);
-  dh::device_vector<GradientPairInt64> d_parent_sum(1, quantiser[0].ToFixedPoint(GradientPairPrecise{-4.0, 2.0}));
+  dh::device_vector<GradientPairInt64> d_parent_sum(
+      1, quantiser[0].ToFixedPoint(GradientPairPrecise{-4.0, 2.0}));
   auto cuts = MakeCutsForTest({}, {0, 0}, ctx.Device());
   GPUHistEvaluator evaluator;
   auto shared_inputs = ResetEvaluator(&ctx, &evaluator, tparam, quantiser, cuts, {}, 0);
@@ -518,7 +531,8 @@ TEST(GpuHist, EvaluateSingleSplitFeatureSampling) {
   EvaluateSplitInputs input{1, 0, dh::ToSpan(d_parent_sum), dh::ToSpan(feature_set),
                             dh::ToSpan(feature_histogram)};
   GPUHistEvaluator evaluator;
-  auto shared_inputs = ResetEvaluator(&ctx, &evaluator, tparam, quantiser, cuts, {}, feature_set.size());
+  auto shared_inputs =
+      ResetEvaluator(&ctx, &evaluator, tparam, quantiser, cuts, {}, feature_set.size());
 
   DeviceSplitCandidate result = evaluator.EvaluateSingleSplit(&ctx, input, shared_inputs).split;
 
@@ -544,7 +558,8 @@ TEST(GpuHist, EvaluateSingleSplitBreakTies) {
   EvaluateSplitInputs input{1, 0, dh::ToSpan(d_parent_sum), dh::ToSpan(feature_set),
                             dh::ToSpan(feature_histogram)};
   GPUHistEvaluator evaluator;
-  auto shared_inputs = ResetEvaluator(&ctx, &evaluator, tparam, quantiser, cuts, {}, feature_set.size());
+  auto shared_inputs =
+      ResetEvaluator(&ctx, &evaluator, tparam, quantiser, cuts, {}, feature_set.size());
 
   DeviceSplitCandidate result = evaluator.EvaluateSingleSplit(&ctx, input, shared_inputs).split;
 
@@ -572,7 +587,8 @@ TEST(GpuHist, EvaluateSingleSplitDense) {
 
   auto evaluate = [&](bool is_dense) {
     GPUHistEvaluator evaluator;
-    auto shared_inputs = ResetEvaluator(&ctx, &evaluator, tparam, quantiser, cuts, {}, feature_set.size());
+    auto shared_inputs =
+        ResetEvaluator(&ctx, &evaluator, tparam, quantiser, cuts, {}, feature_set.size());
     shared_inputs.is_dense = is_dense;
     auto entry = evaluator.EvaluateSingleSplit(&ctx, input, shared_inputs);
     CopyToHost(&ctx, &evaluator, input.nidx, input.nidx);
@@ -614,7 +630,8 @@ TEST(GpuHist, EvaluateSplits) {
   EvaluateSplitInputs input_right{2, 0, dh::ToSpan(d_parent_sum), dh::ToSpan(feature_set),
                                   dh::ToSpan(feature_histogram_right)};
   GPUHistEvaluator evaluator;
-  auto shared_inputs = ResetEvaluator(&ctx, &evaluator, tparam, quantiser, cuts, {}, feature_set.size());
+  auto shared_inputs =
+      ResetEvaluator(&ctx, &evaluator, tparam, quantiser, cuts, {}, feature_set.size());
 
   dh::device_vector<EvaluateSplitInputs> inputs =
       std::vector<EvaluateSplitInputs>{input_left, input_right};
@@ -649,7 +666,8 @@ TEST_F(TestPartitionBasedSplit, GpuHist) {
   EvaluateSplitInputs input{0, 0, dh::ToSpan(d_parent_sum), dh::ToSpan(feature_set),
                             dh::ToSpan(d_hist)};
   GPUHistEvaluator evaluator;
-  auto shared_inputs = ResetEvaluator(&ctx, &evaluator, param_, quantiser, cuts_, dh::ToSpan(ft), feature_set.size());
+  auto shared_inputs = ResetEvaluator(&ctx, &evaluator, param_, quantiser, cuts_, dh::ToSpan(ft),
+                                      feature_set.size());
   auto split = evaluator.EvaluateSingleSplit(&ctx, input, shared_inputs).split;
   ASSERT_NEAR(split.loss_chg, best_score_, 1e-2);
 }
