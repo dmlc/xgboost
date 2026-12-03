@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cmath>    // for nextafter
+#include <cstddef>  // for size_t
 #include <cstdint>  // for uint32_t
 #include <limits>
 #include <map>
@@ -647,11 +648,23 @@ class ParallelGHistBuilder {
   std::map<std::pair<size_t, size_t>, int> tid_nid_to_hist_;
 };
 
-// construct a histogram via histogram aggregation
+/** @brief A half-open range of features. */
+struct FeatureRange {
+  bst_feature_t begin{0};
+  bst_feature_t end{std::numeric_limits<bst_feature_t>::max()};
+  [[nodiscard]] bool IsAll(std::size_t n_features) const { return begin == 0 && end >= n_features; }
+};
+
+/**
+ * @brief Add the gradients of `row_indices` to `hist`.
+ *
+ * @param features Only the bins of these features are updated; all features by default. With
+ *                 a partial range the row-wise kernel is used, whatever `read_by_column` says.
+ */
 template <bool any_missing>
 void BuildHist(Span<GradientPair const> gpair, Span<bst_idx_t const> row_indices,
                const GHistIndexMatrix& gmat, GHistRow hist, bool read_by_column,
-               std::int32_t n_threads);
+               std::int32_t n_threads, FeatureRange features = {});
 }  // namespace common
 }  // namespace xgboost
 #endif  // XGBOOST_COMMON_HIST_UTIL_H_

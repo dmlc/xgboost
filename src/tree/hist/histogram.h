@@ -4,9 +4,11 @@
 #ifndef XGBOOST_TREE_HIST_HISTOGRAM_H_
 #define XGBOOST_TREE_HIST_HISTOGRAM_H_
 
-#include <algorithm>  // for max
+#include <algorithm>  // for max, min, max_element, fill
 #include <cstddef>    // for size_t
 #include <cstdint>    // for int32_t
+#include <numeric>    // for accumulate
+#include <optional>   // for optional
 #include <utility>    // for move
 #include <vector>     // for vector
 
@@ -50,6 +52,19 @@ class HistogramBuilder {
   std::int32_t n_threads_{-1};
   // Whether XGBoost is running in distributed environment.
   bool is_distributed_{false};
+  common::CacheManager cache_manager_;
+  // Whether the current nodes are built one feature range per task, straight into their
+  // histograms, instead of one block of rows per task into per-thread buffers.
+  bool by_feature_{false};
+  // Overrides `UseFeatureRanges`, for tests.
+  std::optional<bool> force_by_feature_;
+
+  // Features per task: enough tasks to keep every thread busy.
+  [[nodiscard]] static std::size_t FeatureGrain(std::size_t n_features, std::size_t n_nodes,
+                                                std::int32_t n_threads) {
+    auto grain = common::DivRoundUp(n_features * n_nodes, static_cast<std::size_t>(n_threads));
+    return std::max<std::size_t>(std::min(grain, n_features), 1);
+  }
 
  public:
   /**
@@ -147,6 +162,84 @@ class HistogramBuilder {
     this->hist_.AllocateHistograms(nodes_to_build, nodes_to_sub);
   }
 
+  /**
+   * @brief Whether to build the nodes one feature range per task.
+   *
+   * Row blocks are sized to fit in L1, so nodes with few rows give fewer blocks than threads,
+   * and a node within one block is built by one thread. Splitting the features instead uses
+   * every thread and needs no per-thread buffers, but each task reads every row of its node.
+   * Returns true when that has the lower estimated cost on the slowest thread. Row counts come
+   * from `space`, which holds each node's largest count over the pages.
+   */
+  [[nodiscard]] bool UseFeatureRanges(common::BlockedSpace2d const &space,
+                                      GHistIndexMatrix const &gidx, std::size_t n_nodes,
+                                      std::size_t l2_size) const {
+    auto const n_features = static_cast<std::size_t>(gidx.cut.Ptrs().size() - 1);
+    if (this->n_threads_ <= 1 || n_features < 2 || !gidx.IsDense() || n_nodes == 0) {
+      return false;
+    }
+    std::vector<std::size_t> node_rows(n_nodes, 0);
+    std::size_t max_block = 0;
+    for (std::size_t i = 0; i < space.Size(); ++i) {
+      auto n = space.GetRange(i).Size();
+      node_rows[space.GetFirstDimension(i)] += n;
+      max_block = std::max(max_block, n);
+    }
+    auto const max_rows = *std::max_element(node_rows.cbegin(), node_rows.cend());
+    auto const sum_rows = std::accumulate(node_rows.cbegin(), node_rows.cend(), std::size_t{0});
+    // Each task reads every row of its node, so keep the rows of a node in L2.
+    auto const row_bytes =
+        n_features * gidx.index.GetBinTypeSize() + sizeof(GradientPair) + sizeof(bst_idx_t);
+    if (max_rows * row_bytes > l2_size) {
+      return false;
+    }
+    auto const n_threads = static_cast<std::size_t>(this->n_threads_);
+    auto const grain = FeatureGrain(n_features, n_nodes, this->n_threads_);
+    auto const n_bins = static_cast<std::size_t>(gidx.cut.Ptrs().back());
+    // Rough costs, in bin updates, on the slowest thread. Visiting a row (its index, gradient
+    // and bin indices) costs about kRowCost updates; values from 0 to 32 were measured, and
+    // the result changes little below 8.
+    constexpr std::size_t kRowCost = 4;
+    auto const blocks_per_thread = common::DivRoundUp(space.Size(), n_threads);
+    // Building by rows also zeroes a buffer per block and adds the buffers up.
+    auto const by_rows = blocks_per_thread * max_block * (kRowCost + n_features) +
+                         blocks_per_thread * n_bins +
+                         (space.Size() > n_nodes ? n_bins * space.Size() / n_threads : 0);
+    auto const n_chunks = common::DivRoundUp(n_features, grain);
+    // Each thread runs a contiguous run of tasks, which may hold several chunks of one node.
+    auto const tasks_per_thread = common::DivRoundUp(n_nodes * n_chunks, n_threads);
+    auto const by_features = std::max(
+        tasks_per_thread * max_rows * (kRowCost + grain),
+        common::DivRoundUp(sum_rows * n_chunks * kRowCost + sum_rows * n_features, n_threads));
+    return by_features < by_rows;
+  }
+
+  template <bool any_missing>
+  void BuildByFeature(GHistIndexMatrix const &gidx, std::vector<bst_node_t> const &nodes_to_build,
+                      common::RowSetCollection const &row_set_collection,
+                      common::Span<GradientPair const> gpair_h, bool first_page) {
+    auto const &cut_ptrs = gidx.cut.Ptrs();
+    auto const n_features = cut_ptrs.size() - 1;
+    common::BlockedSpace2d space{nodes_to_build.size(), [&](std::size_t) { return n_features; },
+                                 FeatureGrain(n_features, nodes_to_build.size(), this->n_threads_)};
+    common::ParallelFor2d(space, this->n_threads_, [&](std::size_t nid_in_set, common::Range1d r) {
+      bst_node_t const nidx = nodes_to_build[nid_in_set];
+      auto hist = this->hist_[nidx];
+      if (first_page) {
+        std::fill(hist.data() + cut_ptrs[r.begin()], hist.data() + cut_ptrs[r.end()],
+                  GradientPairPrecise{});
+      }
+      auto const &elem = row_set_collection[nidx];
+      if (elem.Size() == 0) {
+        return;
+      }
+      common::Span<bst_idx_t const> rows{elem.begin(), elem.Size()};
+      common::BuildHist<any_missing>(
+          gpair_h, rows, gidx, hist, false, this->n_threads_,
+          {static_cast<bst_feature_t>(r.begin()), static_cast<bst_feature_t>(r.end())});
+    });
+  }
+
   /** Main entry point of this class, build histogram for tree nodes. */
   void BuildHist(std::size_t page_idx, common::BlockedSpace2d const &space,
                  GHistIndexMatrix const &gidx, common::RowSetCollection const &row_set_collection,
@@ -154,6 +247,22 @@ class HistogramBuilder {
                  linalg::VectorView<GradientPair const> gpair, bool read_by_column) {
     monitor_.Start(__func__);
     CHECK(gpair.Contiguous());
+
+    if (page_idx == 0) {
+      this->by_feature_ = this->force_by_feature_.value_or(this->UseFeatureRanges(
+          space, gidx, nodes_to_build.size(), static_cast<std::size_t>(cache_manager_.L2Size())));
+    }
+    if (this->by_feature_) {
+      if (gidx.IsDense()) {
+        this->BuildByFeature<false>(gidx, nodes_to_build, row_set_collection, gpair.Values(),
+                                    page_idx == 0);
+      } else {
+        this->BuildByFeature<true>(gidx, nodes_to_build, row_set_collection, gpair.Values(),
+                                   page_idx == 0);
+      }
+      monitor_.Stop(__func__);
+      return;
+    }
 
     if (page_idx == 0) {
       // Add the local histogram cache to the parallel buffer before processing the first page.
@@ -183,10 +292,12 @@ class HistogramBuilder {
     auto n_total_bins = buffer_.TotalBins();
     common::BlockedSpace2d space(
         nodes_to_build.size(), [&](std::size_t) { return n_total_bins; }, 1024);
-    common::ParallelFor2d(space, this->n_threads_, [&](size_t node, common::Range1d r) {
-      // Merging histograms from each thread.
-      this->buffer_.ReduceHist(node, r.begin(), r.end());
-    });
+    if (!this->by_feature_) {
+      common::ParallelFor2d(space, this->n_threads_, [&](size_t node, common::Range1d r) {
+        // Merging histograms from each thread.
+        this->buffer_.ReduceHist(node, r.begin(), r.end());
+      });
+    }
     if (is_distributed_) {
       // The cache is contiguous, we can perform allreduce for all nodes in one go.
       CHECK(!nodes_to_build.empty());
@@ -221,6 +332,7 @@ class HistogramBuilder {
   [[nodiscard]] BoundedHistCollection const &Histogram() const { return hist_; }
   [[nodiscard]] BoundedHistCollection &Histogram() { return hist_; }
   auto &Buffer() { return buffer_; }
+  void ForceFeatureRanges(std::optional<bool> by_feature) { force_by_feature_ = by_feature; }
 };
 
 // Construct a work space for building histogram.  Eventually we should move this

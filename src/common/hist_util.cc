@@ -301,13 +301,18 @@ bool BuildSparseHistByBlocks(Span<GradientPair const> gpair, Span<bst_idx_t cons
 
 template <bool do_prefetch, class BuildingManager>
 void RowsWiseBuildHistKernel(Span<GradientPair const> gpair, Span<bst_idx_t const> row_indices,
-                             const GHistIndexMatrix &gmat, GHistRow hist, std::int32_t n_threads) {
+                             const GHistIndexMatrix &gmat, GHistRow hist, std::int32_t n_threads,
+                             FeatureRange features) {
   constexpr bool kAnyMissing = BuildingManager::kAnyMissing;
   constexpr bool kFirstPage = BuildingManager::kFirstPage;
   using BinIdxType = typename BuildingManager::BinIdxType;
 
+  auto const &cut_ptrs = gmat.cut.Ptrs();
+  std::size_t const n_total_features = cut_ptrs.size() - 1;
+  bool const all_features = features.IsAll(n_total_features);
   if constexpr (kAnyMissing) {
-    if (BuildSparseHistByBlocks<BuildingManager>(gpair, row_indices, gmat, hist, n_threads)) {
+    if (all_features &&
+        BuildSparseHistByBlocks<BuildingManager>(gpair, row_indices, gmat, hist, n_threads)) {
       return;
     }
   }
@@ -342,6 +347,12 @@ void RowsWiseBuildHistKernel(Span<GradientPair const> gpair, Span<bst_idx_t cons
                           // 2 FP values: gradient and hessian.
                           // So we need to multiply each row-index/bin-index by 2
                           // to work with gradient pairs as a singe row FP array
+  std::size_t const f_begin = std::min<std::size_t>(features.begin, n_total_features);
+  std::size_t const f_end = std::min<std::size_t>(features.end, n_total_features);
+  auto const bin_begin = static_cast<uint32_t>(cut_ptrs[f_begin]);
+  auto const bin_end = static_cast<uint32_t>(cut_ptrs[f_end]);
+  // With a partial range, prefetch only that range of a dense row.
+  bool const dense_range = !kAnyMissing && !all_features;
 
   for (std::size_t i = 0; i < size; ++i) {
     const size_t icol_start = kAnyMissing ? get_row_ptr(rid[i]) : get_rid(rid[i]) * n_features;
@@ -359,8 +370,9 @@ void RowsWiseBuildHistKernel(Span<GradientPair const> gpair, Span<bst_idx_t cons
                                            : icol_start_prefetch + n_features;
 
       PREFETCH_READ_T0(p_gpair + two * rid[i + Prefetch::kPrefetchOffset]);
-      for (size_t j = icol_start_prefetch; j < icol_end_prefetch;
-           j += Prefetch::GetPrefetchStep<uint32_t>()) {
+      const size_t j_begin = dense_range ? icol_start_prefetch + f_begin : icol_start_prefetch;
+      const size_t j_end = dense_range ? icol_start_prefetch + f_end : icol_end_prefetch;
+      for (size_t j = j_begin; j < j_end; j += Prefetch::GetPrefetchStep<uint32_t>()) {
         PREFETCH_READ_T0(gradient_index + j);
       }
     }
@@ -368,6 +380,28 @@ void RowsWiseBuildHistKernel(Span<GradientPair const> gpair, Span<bst_idx_t cons
 
     // The trick with pgh_t buffer helps the compiler to generate faster binary.
     const float pgh_t[] = {p_gpair[idx_gh], p_gpair[idx_gh + 1]};
+    if (!all_features) {
+      if constexpr (kAnyMissing) {
+        // Sparse rows hold global bin indices; keep those of the feature range.
+        for (size_t j = 0; j < row_size; ++j) {
+          auto const bin = static_cast<uint32_t>(gr_index_local[j]);
+          if (bin < bin_begin || bin >= bin_end) {
+            continue;
+          }
+          auto hist_local = hist_data + two * bin;
+          *(hist_local) += pgh_t[0];
+          *(hist_local + 1) += pgh_t[1];
+        }
+      } else {
+        for (size_t j = f_begin; j < f_end; ++j) {
+          const uint32_t idx_bin = two * (static_cast<uint32_t>(gr_index_local[j]) + offsets[j]);
+          auto hist_local = hist_data + idx_bin;
+          *(hist_local) += pgh_t[0];
+          *(hist_local + 1) += pgh_t[1];
+        }
+      }
+      continue;
+    }
     for (size_t j = 0; j < row_size; ++j) {
       const uint32_t idx_bin =
           two * (static_cast<uint32_t>(gr_index_local[j]) + (kAnyMissing ? 0 : offsets[j]));
@@ -464,8 +498,9 @@ void ColsWiseBuildHistKernel(Span<GradientPair const> gpair, Span<bst_idx_t cons
 
 template <class BuildingManager>
 void BuildHistDispatch(Span<GradientPair const> gpair, Span<bst_idx_t const> row_indices,
-                       const GHistIndexMatrix &gmat, GHistRow hist, std::int32_t n_threads) {
-  if (BuildingManager::kReadByColumn) {
+                       const GHistIndexMatrix &gmat, GHistRow hist, std::int32_t n_threads,
+                       FeatureRange features) {
+  if (BuildingManager::kReadByColumn && features.IsAll(gmat.cut.Ptrs().size() - 1)) {
     ColsWiseBuildHistKernel<BuildingManager>(gpair, row_indices, gmat, hist);
   } else {
     if (row_indices.empty()) {
@@ -480,16 +515,19 @@ void BuildHistDispatch(Span<GradientPair const> gpair, Span<bst_idx_t const> row
 
     if (contiguousBlock) {
       // contiguous memory access, built-in HW prefetching is enough
-      RowsWiseBuildHistKernel<false, BuildingManager>(gpair, row_indices, gmat, hist, n_threads);
+      RowsWiseBuildHistKernel<false, BuildingManager>(gpair, row_indices, gmat, hist, n_threads,
+                                                      features);
     } else {
       auto span1 = row_indices.subspan(0, row_indices.size() - no_prefetch_size);
       if (!span1.empty()) {
-        RowsWiseBuildHistKernel<true, BuildingManager>(gpair, span1, gmat, hist, n_threads);
+        RowsWiseBuildHistKernel<true, BuildingManager>(gpair, span1, gmat, hist, n_threads,
+                                                       features);
       }
       // no prefetching to avoid loading extra memory
       auto span2 = row_indices.subspan(row_indices.size() - no_prefetch_size);
       if (!span2.empty()) {
-        RowsWiseBuildHistKernel<false, BuildingManager>(gpair, span2, gmat, hist, n_threads);
+        RowsWiseBuildHistKernel<false, BuildingManager>(gpair, span2, gmat, hist, n_threads,
+                                                        features);
       }
     }
   }
@@ -498,22 +536,22 @@ void BuildHistDispatch(Span<GradientPair const> gpair, Span<bst_idx_t const> row
 template <bool any_missing>
 void BuildHist(Span<GradientPair const> gpair, Span<bst_idx_t const> row_indices,
                const GHistIndexMatrix &gmat, GHistRow hist, bool read_by_column,
-               std::int32_t n_threads) {
+               std::int32_t n_threads, FeatureRange features) {
   bool first_page = gmat.base_rowid == 0;
   auto bin_type_size = gmat.index.GetBinTypeSize();
 
   GHistBuildingManager<any_missing>::DispatchAndExecute(
       {first_page, read_by_column, bin_type_size}, [&](auto t) {
         using BuildingManager = decltype(t);
-        BuildHistDispatch<BuildingManager>(gpair, row_indices, gmat, hist, n_threads);
+        BuildHistDispatch<BuildingManager>(gpair, row_indices, gmat, hist, n_threads, features);
       });
 }
 
 template void BuildHist<true>(Span<GradientPair const> gpair, Span<bst_idx_t const> row_indices,
                               const GHistIndexMatrix &gmat, GHistRow hist, bool read_by_column,
-                              std::int32_t n_threads);
+                              std::int32_t n_threads, FeatureRange features);
 
 template void BuildHist<false>(Span<GradientPair const> gpair, Span<bst_idx_t const> row_indices,
                                const GHistIndexMatrix &gmat, GHistRow hist, bool read_by_column,
-                               std::int32_t n_threads);
+                               std::int32_t n_threads, FeatureRange features);
 }  // namespace xgboost::common
