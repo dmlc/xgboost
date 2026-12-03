@@ -3,9 +3,10 @@
  */
 #include <thrust/iterator/transform_iterator.h>  // for make_transform_iterator
 #include <thrust/logical.h>                      // for any_of
-#include <thrust/reduce.h>                       // for reduce_by_key, reduce
+#include <thrust/reduce.h>                       // for reduce_by_key
 #include <thrust/sort.h>                         // for stable_sort_by_key
 
+#include <algorithm>                 // for copy, max
 #include <cub/block/block_scan.cuh>  // for BlockScan
 #include <cub/util_type.cuh>         // for KeyValuePair
 #include <cub/warp/warp_reduce.cuh>  // for WarpReduce
@@ -19,6 +20,7 @@
 #include "../../common/cuda_compat.cuh"  // for CUDA compatibility
 #include "../../common/cuda_context.cuh"
 #include "../../common/nvtx_utils.h"  // for xgboost_NVTX_FN_RANGE
+#include "../split_gain.h"            // for ThresholdLossChange
 #include "../tree_view.h"             // for MultiTargetTreeView
 #include "multi_evaluate_splits.cuh"  // for MultiEvalauteSplitInputs, MultiEvaluateSplitSharedInputs
 #include "quantiser.cuh"              // for GradientQuantiser
@@ -189,16 +191,6 @@ __global__ __launch_bounds__(kBlockThreads) void ScanHistogramKernel(
 }
 
 namespace {
-struct QuantizedGradientSum {
-  GradientPairInt64 const *values;
-  common::Span<GradientQuantiser const> roundings;
-
-  [[nodiscard]] XGBOOST_DEVICE std::size_t Size() const { return roundings.size(); }
-  [[nodiscard]] XGBOOST_DEVICE GradientPairPrecise operator()(std::size_t t) const {
-    return roundings.data()[t].ToFloatingPoint(values[t]);
-  }
-};
-
 struct QuantizedGradientDifference {
   GradientPairInt64 const *parent;
   GradientPairInt64 const *child;
@@ -210,7 +202,6 @@ struct QuantizedGradientDifference {
   }
 };
 
-static_assert(std::is_trivially_copyable_v<QuantizedGradientSum>);
 static_assert(std::is_trivially_copyable_v<QuantizedGradientDifference>);
 
 struct EvaluateSplitAgent {
@@ -232,7 +223,7 @@ struct EvaluateSplitAgent {
                                        TreeEvaluator::SplitEvaluator<EvalParam> const &evaluator) {
     auto offset = bin_idx * n_targets;
     auto child_values = child_scan.subspan(offset, n_targets);
-    QuantizedGradientSum child{child_values.data(), shared.roundings};
+    QuantizedGradientSum<> child{child_values.data(), shared.roundings};
     QuantizedGradientDifference sibling{node.parent_sum.data(), child_values.data(),
                                         shared.roundings};
     if constexpr (d_dir == kRightDir) {
@@ -524,8 +515,8 @@ void SortHistogram(Context const *ctx, MultiEvaluateSplitSharedInputs const &sha
           auto target_hist = node.histogram.subspan(t * bins_per_tar, bins_per_tar);
           auto child_sum = quantizer.ToFloatingPoint(target_hist[bin_idx]);
           auto parent_sum = quantizer.ToFloatingPoint(node.parent_sum[t]);
-          auto child_weight = evaluator.CalcWeightCat(shared_inputs.param, child_sum);
-          auto parent_weight = evaluator.CalcWeightCat(shared_inputs.param, parent_sum);
+          auto child_weight = evaluator.CalcWeightCat(child_sum);
+          auto parent_weight = evaluator.CalcWeightCat(parent_sum);
           sc += child_weight * parent_weight;
         }
         return cuda::std::make_tuple(nidx_in_set, fidx, sc);
@@ -671,7 +662,7 @@ void MultiHistEvaluator::EvaluateSplits(Context const *ctx,
     bst_node_t nidx = input.nidx;
     auto base_weight = d_weights.Base(nidx);
     auto roundings = shared_inputs.roundings;
-    QuantizedGradientSum parent_sum{input.parent_sum.data(), roundings};
+    QuantizedGradientSum<> parent_sum{input.parent_sum.data(), roundings};
     double parent_gain = evaluator.CalcGain(nidx, shared_inputs.param, parent_sum);
     double parent_hess = 0;
     for (bst_target_t t = 0; t < n_targets; ++t) {
@@ -720,7 +711,7 @@ void MultiHistEvaluator::EvaluateSplits(Context const *ctx,
     // The child_sum span in best_split points to scan_buffer_ which gets reused,
     // so we store it persistently indexed by node id.
     auto split_sum_dest = GetNodeSumImpl(d_split_sums, nidx, n_targets);
-    QuantizedGradientSum child{split_sum.data(), roundings};
+    QuantizedGradientSum<> child{split_sum.data(), roundings};
     QuantizedGradientDifference sibling{input.parent_sum.data(), split_sum.data(), roundings};
 
     double left_hess = 0, right_hess = 0;  // Sum of child hessians across all targets
@@ -749,40 +740,51 @@ void MultiHistEvaluator::EvaluateSplits(Context const *ctx,
 
     // Set up the output entry after persisting its weights and split sum by node ID.
     out_splits[nidx_in_set] = {nidx, input.depth, best_split};
-    out_splits[nidx_in_set].split.loss_chg -= parent_gain;
+    // The winning child score was stored in float before subtracting the double parent score.
+    out_splits[nidx_in_set].split.loss_chg = ThresholdLossChange<decltype(best_split.loss_chg)>(
+        best_split.loss_chg - parent_gain, parent_gain, n_targets);
     out_splits[nidx_in_set].UpdateHessian(left_hess, right_hess);
   });
 }
 
+void MultiHistEvaluator::PrepareTreeSplit(Context const *ctx,
+                                          common::Span<MultiExpandEntry const> candidates) {
+  auto staged = h_split_candidates_.GetSpan<MultiExpandEntry>(candidates.size());
+  std::copy(candidates.begin(), candidates.end(), staged.begin());
+  dh::CopyTo(staged, &d_split_candidates_, ctx->CUDACtx()->Stream());
+}
+
 void MultiHistEvaluator::ApplyTreeSplit(Context const *ctx, RegTree const *p_tree,
                                         common::Span<MultiExpandEntry const> h_candidates,
-                                        common::Span<MultiExpandEntry const> d_candidates,
                                         bst_target_t n_targets) {
   xgboost_NVTX_FN_RANGE();
+  auto d_candidates = dh::ToSpan(d_split_candidates_);
   CHECK_EQ(h_candidates.size(), d_candidates.size());
   CHECK(!h_candidates.empty());
   CHECK_EQ(n_targets, this->GetEvaluator().n_targets);
 
   auto weights = this->GetNodeWeights(n_targets);
+  auto mt_tree = MultiTargetTreeView{ctx->Device(), false, p_tree};
+  bst_node_t max_node{-1};
   for (auto const &candidate : h_candidates) {
-    auto left = p_tree->LeftChild(candidate.nidx);
-    auto right = p_tree->RightChild(candidate.nidx);
-    common::Span<float const> left_weight = weights.Left(candidate.nidx);
-    common::Span<float const> right_weight = weights.Right(candidate.nidx);
-    this->tree_evaluator_->AddSplit(candidate.nidx, left, right, candidate.split.findex,
-                                    linalg::MakeVec(ctx->Device(), left_weight),
-                                    linalg::MakeVec(ctx->Device(), right_weight));
+    max_node =
+        std::max({max_node, p_tree->LeftChild(candidate.nidx), p_tree->RightChild(candidate.nidx)});
   }
+  CHECK_NE(max_node, -1);
+  this->tree_evaluator_->AddSplits(
+      d_candidates.size(), max_node, [=] XGBOOST_DEVICE(std::size_t i, bst_target_t t) {
+        auto const &candidate = d_candidates[i];
+        auto left_weight = weights.Left(candidate.nidx)[t];
+        auto right_weight = weights.Right(candidate.nidx)[t];
+        return TreeEvaluator::SplitBounds{candidate.nidx,
+                                          mt_tree.LeftChild(candidate.nidx),
+                                          mt_tree.RightChild(candidate.nidx),
+                                          static_cast<bst_feature_t>(candidate.split.findex),
+                                          left_weight,
+                                          right_weight};
+      });
 
   // Assign the node sums here, for the next evaluate split call.
-  auto mt_tree = MultiTargetTreeView{ctx->Device(), false, p_tree};
-  auto max_in_it = dh::MakeIndexTransformIter([=] __device__(std::size_t i) -> bst_node_t {
-    return std::max(mt_tree.LeftChild(d_candidates[i].nidx),
-                    mt_tree.RightChild(d_candidates[i].nidx));
-  });
-  auto max_node = thrust::reduce(
-      ctx->CUDACtx()->CTP(), max_in_it, max_in_it + d_candidates.size(), 0,
-      [=] XGBOOST_DEVICE(bst_node_t l, bst_node_t r) { return cuda::std::max(l, r); });
   this->AllocNodeSum(max_node, n_targets);
 
   auto node_sums = this->node_sums_.View();

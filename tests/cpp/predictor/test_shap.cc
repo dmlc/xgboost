@@ -482,16 +482,16 @@ TEST(Predictor, ApproxContribsBasic) {
   }
 
   HostDeviceVector<float> interactions;
-  learner->Predict(dmat, false, &interactions, 0, 0, false, false, false, true, true);
-  ASSERT_EQ(interactions.Size(), kRows * (kCols + 1) * (kCols + 1));
-  CheckShapAdditivity(kRows, kCols, interactions, margin_predt);
+  EXPECT_THROW(learner->Predict(dmat, false, &interactions, 0, 0, false, false, false, true, true),
+               dmlc::Error);
+  learner->Predict(dmat, false, &interactions, 0, 0, false, false, false, false, true);
 
   // SYCL has no interaction kernel; dispatch must select CPU with a CPU context.
   Context fallback_ctx;
   fallback_ctx.UpdateAllowUnknown(Args{{"device", DeviceSym::SyclDefault()}});
   HostDeviceVector<float> fallback;
   common::DispatchKernel<predictor::PredictInteractionContributionsKernel>(
-      &fallback_ctx, dmat.get(), &fallback, *gbtree, 0, gbtree->TreeWeights(), true);
+      &fallback_ctx, dmat.get(), &fallback, *gbtree, 0, gbtree->TreeWeights(), false);
   EXPECT_EQ(fallback.ConstHostVector(), interactions.ConstHostVector());
 
   common::DispatchKernel<predictor::PredictApproxContributionKernel>(

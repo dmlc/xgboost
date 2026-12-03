@@ -184,6 +184,48 @@ def test_best_iteration():
     train("gblinear", None)
 
 
+@pytest.mark.parametrize("early_stopping_rounds", [None, 2])
+def test_iteration_range_open_end(early_stopping_rounds: Optional[int]) -> None:
+    from sklearn.datasets import make_classification
+    from sklearn.model_selection import train_test_split
+
+    X, y = make_classification(n_samples=512, flip_y=0.3, random_state=2025)
+    X_train, X_valid, y_train, y_valid = train_test_split(X, y, random_state=2025)
+    clf = xgb.XGBClassifier(
+        n_estimators=32, early_stopping_rounds=early_stopping_rounds
+    )
+    clf.fit(X_train, y_train, eval_set=[(X_valid, y_valid)], verbose=False)
+
+    n_rounds = clf.get_booster().num_boosted_rounds()
+    if early_stopping_rounds is None:
+        end = n_rounds
+    else:
+        end = clf.best_iteration + 1
+        assert end < n_rounds
+    begin = end // 2
+    assert 0 < begin < end
+
+    # An end of 0 picks the default last iteration and keeps the first one.
+    np.testing.assert_allclose(
+        clf.predict(X, output_margin=True, iteration_range=(begin, 0)),
+        clf.predict(X, output_margin=True, iteration_range=(begin, end)),
+    )
+    np.testing.assert_allclose(
+        clf.predict_proba(X, iteration_range=(begin, 0)),
+        clf.predict_proba(X, iteration_range=(begin, end)),
+    )
+    for invalid_begin in [-1, end + 1, n_rounds + 1, 100_000_000]:
+        for predict in [clf.predict, clf.predict_proba]:
+            with pytest.raises(
+                xgb.core.XGBoostError, match="Out of range for tree layers"
+            ):
+                predict(X, iteration_range=(invalid_begin, 0))
+
+    # Same as the booster, leaf prediction doesn't take a first iteration.
+    with pytest.raises(xgb.core.XGBoostError, match="Predict leaf"):
+        clf.apply(X, iteration_range=(begin, 0))
+
+
 def test_ranking():
     # generate random data
     x_train = np.random.rand(1000, 10)
@@ -247,7 +289,8 @@ def test_ranking_categorical() -> None:
 
 @pytest.mark.parametrize("multiple", [False, True])
 @pytest.mark.parametrize("weighted", [False, True])
-def test_ranking_metric(multiple: bool, weighted: bool) -> None:
+@pytest.mark.parametrize("n_jobs", [None, 0, -1])
+def test_ranking_metric(multiple: bool, weighted: bool, n_jobs: Optional[int]) -> None:
     from sklearn.metrics import mean_squared_error, roc_auc_score
 
     X, y, qid, w = make_ltr(128, 4, 4, 1)
@@ -255,6 +298,7 @@ def test_ranking_metric(multiple: bool, weighted: bool) -> None:
     metrics = [roc_auc_score, mean_squared_error] if multiple else [roc_auc_score]
     ltr = xgb.XGBRanker(
         eval_metric=metrics if multiple else metrics[0],
+        n_jobs=n_jobs,
         n_estimators=3,
         max_depth=2,
         objective="rank:pairwise",
@@ -1149,19 +1193,57 @@ def test_XGBClassifier_resume(tmp_path: Path) -> None:
     assert log_loss1 > log_loss2
 
 
-def test_constraint_parameters():
-    reg = xgb.XGBRegressor(interaction_constraints="[[0, 1], [2, 3, 4]]")
-    X = np.random.randn(10, 10)
-    y = np.random.randn(10)
-    reg.fit(X, y)
+@pytest.mark.parametrize(
+    "name, value, expected",
+    [
+        pytest.param(
+            "interaction_constraints",
+            "[[0, 1], [2, 3, 4]]",
+            "[[0, 1], [2, 3, 4]]",
+            id="interaction-indices",
+        ),
+        pytest.param(
+            "interaction_constraints",
+            [["f0", "f1"], ["f2", "f3", "f4"]],
+            "[[0, 1], [2, 3, 4]]",
+            id="interaction-names",
+            marks=pytest.mark.skipif(**tm.no_pandas()),
+        ),
+        pytest.param(
+            "monotone_constraints",
+            {"f1": 1},
+            "(0,1,0,0,0)",
+            id="monotone-names",
+            marks=pytest.mark.skipif(**tm.no_pandas()),
+        ),
+    ],
+)
+def test_constraint_parameters(
+    name: str, value: Union[str, dict[str, int], list[list[str]]], expected: str
+) -> None:
+    rng = np.random.default_rng(2025)
+    X = rng.normal(size=(32, 5))
+    y = X[:, 1] + rng.normal(scale=0.1, size=32)
+    if not isinstance(value, str):
+        import pandas as pd
 
-    config = json.loads(reg.get_booster().save_config())
-    assert (
-        config["learner"]["gradient_booster"]["tree_train_param"][
-            "interaction_constraints"
-        ]
-        == "[[0, 1], [2, 3, 4]]"
-    )
+        X = pd.DataFrame(X, columns=[f"f{i}" for i in range(5)])
+    reg = xgb.XGBRegressor(n_estimators=3, n_jobs=1, **{name: value})
+    reg.fit(X, y)
+    predictions = reg.predict(X)
+
+    def train_param() -> str:
+        config = json.loads(reg.get_booster().save_config())
+        return config["learner"]["gradient_booster"]["tree_train_param"][name]
+
+    assert train_param() == expected
+    reg.set_params(n_jobs=2)
+    assert train_param() == expected
+    if name == "interaction_constraints":
+        reg.set_params(interaction_constraints=[[0, 1], [2, 3, 4]])
+        assert train_param() == expected
+    np.testing.assert_allclose(reg.predict(X), predictions)
+    reg.get_booster().update(xgb.DMatrix(X, y), 3)
 
 
 @pytest.mark.filterwarnings("error")
@@ -1456,6 +1538,11 @@ def test_evaluation_metric():
     for line in lines:
         assert line.find("mean_absolute_error") != -1
 
+    assert reg.evals_result()
+    reg.fit(X, y)
+    with pytest.raises(xgb.core.XGBoostError, match="No evaluation result"):
+        reg.evals_result()
+
     def merror(y_true: np.ndarray, predt: np.ndarray):
         n_samples = y_true.shape[0]
         assert n_samples == predt.size
@@ -1486,6 +1573,11 @@ def test_evaluation_metric():
     np.testing.assert_allclose(
         custom["validation_0"]["merror"], internal["validation_0"]["merror"], atol=1e-6
     )
+
+    assert clf.evals_result()
+    clf.fit(X, y)
+    with pytest.raises(xgb.core.XGBoostError, match="No evaluation result"):
+        clf.evals_result()
 
     clf = xgb.XGBRFClassifier(
         tree_method="hist",
@@ -1589,6 +1681,30 @@ def test_invalid_metric() -> None:
     clf = xgb.XGBClassifier(eval_metric=[123, log_loss], n_estimators=2)
     with pytest.raises(TypeError, match="Invalid type for the `eval_metric`"):
         clf.fit(X, y, eval_set=[(X, y)])
+
+
+@pytest.mark.parametrize(
+    "eval_metric",
+    [
+        pytest.param(["aucpr", "logloss"], id="builtin"),
+        pytest.param(["aucpr", log_loss], id="mixed"),
+    ],
+)
+def test_set_params_after_fit_with_metric_list(
+    eval_metric: list[Union[str, Callable]],
+) -> None:
+    from sklearn.datasets import make_classification
+
+    X, y = make_classification(random_state=2025)
+    clf = xgb.XGBClassifier(eval_metric=eval_metric, n_estimators=3)
+    clf.fit(X, y, eval_set=[(X, y)], verbose=False)
+    expected = clf.predict_proba(X)
+
+    clf.set_params(n_jobs=1)
+    np.testing.assert_allclose(clf.predict_proba(X), expected)
+    config = json.loads(clf.get_booster().save_config())
+    metrics = [m["name"] for m in config["learner"]["metrics"]]
+    assert metrics == [m for m in eval_metric if isinstance(m, str)]
 
 
 @pytest.mark.parametrize(

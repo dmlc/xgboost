@@ -21,12 +21,12 @@ inline TrainParam ScaleMinSplitLoss(TrainParam param, bst_target_t n_split_targe
 }
 
 template <typename ExpandEntryT>
-bool DepthWise(const ExpandEntryT& lhs, const ExpandEntryT& rhs) {
+bool DepthWise(ExpandEntryT const& lhs, ExpandEntryT const& rhs) {
   return lhs.GetNodeId() > rhs.GetNodeId();  // favor small depth
 }
 
 template <typename ExpandEntryT>
-bool LossGuide(const ExpandEntryT& lhs, const ExpandEntryT& rhs) {
+bool LossGuide(ExpandEntryT const& lhs, ExpandEntryT const& rhs) {
   if (lhs.GetLossChange() == rhs.GetLossChange()) {
     return lhs.GetNodeId() > rhs.GetNodeId();  // favor small timestamp
   } else {
@@ -38,7 +38,7 @@ template <typename ExpandEntryT>
 [[nodiscard]] bool IsValidExpandEntry(ExpandEntryT const& entry, TrainParam const& param,
                                       bst_node_t num_leaves) {
   auto loss_chg = entry.GetLossChange();
-  if (loss_chg <= kRtEps) {
+  if (!(loss_chg > 0.0f)) {  // Use !(a > b) to handle NaN and whatnot.
     return false;
   }
   if (loss_chg < param.min_split_loss) {
@@ -56,8 +56,9 @@ template <typename ExpandEntryT>
 // Drives execution of tree building on device
 template <typename ExpandEntryT>
 class Driver {
-  using ExpandQueue = std::priority_queue<ExpandEntryT, std::vector<ExpandEntryT>,
-                                          std::function<bool(ExpandEntryT, ExpandEntryT)>>;
+  using ExpandQueue =
+      std::priority_queue<ExpandEntryT, std::vector<ExpandEntryT>,
+                          std::function<bool(ExpandEntryT const&, ExpandEntryT const&)>>;
 
  public:
   explicit Driver(TrainParam param, std::size_t max_node_batch_size = 256)
@@ -71,7 +72,7 @@ class Driver {
   void Push(EntryIterT begin, EntryIterT end) {
     for (auto it = begin; it != end; ++it) {
       const ExpandEntryT& e = *it;
-      if (e.GetLossChange() > kRtEps) {
+      if (e.GetLossChange() > 0.0f) {
         queue_.push(e);
       }
     }

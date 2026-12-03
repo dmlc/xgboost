@@ -196,6 +196,10 @@ class EvalRank : public Metric {
     if (topn != kMax) {
       param_.UpdateAllowUnknown(Args{{"lambdarank_num_pair_per_sample", std::to_string(topn)},
                                      {"lambdarank_pair_method", "topk"}});
+    } else {
+      // Without a cutoff the metric covers the whole list, the default pair method would
+      // truncate it.
+      param_.UpdateAllowUnknown(Args{{"lambdarank_pair_method", "mean"}});
     }
     param_.UpdateAllowUnknown(Args{});
   }
@@ -317,7 +321,7 @@ PackedReduceResult NDCGScoreCpu(Context const* ctx, MetaInfo const& info,
     double ndcg{.0};
     double inv_idcg = h_inv_idcg(g);
     if (inv_idcg <= 0.0) {
-      ndcg_gloc(g) = minus ? 0.0 : 1.0;
+      ndcg_gloc(g) = (minus ? 0.0 : 1.0) * weights[g];
       return;
     }
     std::size_t n{std::min(sorted_idx.size(), static_cast<std::size_t>(p_cache->Param().TopK()))};

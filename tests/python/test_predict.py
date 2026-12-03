@@ -32,6 +32,20 @@ def test_inplace_predict_masked_array() -> None:
     )
 
 
+@pytest.mark.parametrize("CSR", [sparse.csr_matrix, sparse.csr_array])
+def test_inplace_predict_csr(CSR: Type) -> None:
+    rng = np.random.default_rng(2026)
+    X = rng.normal(size=(128, 8))
+    X[rng.random(X.shape) < 0.6] = 0.0
+    y = rng.normal(size=128)
+    X = CSR(X)
+    booster = xgb.train({"tree_method": "hist"}, xgb.DMatrix(X, y), 4)
+
+    np.testing.assert_allclose(
+        booster.inplace_predict(X), booster.predict(xgb.DMatrix(X)), rtol=1e-6
+    )
+
+
 def run_threaded_predict(X, rows, predict_func):
     results = []
     per_thread = 20
@@ -113,8 +127,23 @@ class TestInplacePredict:
 
         np.testing.assert_allclose(predt_from_dmatrix, predt_from_array)
 
-        with pytest.raises(ValueError):
-            booster.predict(test, iteration_range=(0, booster.num_boosted_rounds() + 2))
+        n_rounds = booster.num_boosted_rounds()
+        for invalid_range in [
+            (0, n_rounds + 2),
+            (-1, 0),
+            (n_rounds + 1, 0),
+            (100_000_000, 0),
+            (2, 1),
+            (0, -1),
+        ]:
+            with pytest.raises(
+                xgb.core.XGBoostError, match="Out of range for tree layers"
+            ):
+                booster.predict(test, iteration_range=invalid_range)
+            with pytest.raises(
+                xgb.core.XGBoostError, match="Out of range for tree layers"
+            ):
+                booster.inplace_predict(X[:10, ...], iteration_range=invalid_range)
 
         default = booster.predict(test)
 

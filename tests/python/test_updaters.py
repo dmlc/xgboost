@@ -19,6 +19,7 @@ from xgboost.testing.updater import (
     check_get_quantile_cut,
     check_quantile_loss,
     check_scalar_base_weights,
+    check_split_gain_extremes,
     run_invalid_category,
     run_max_cat,
     train_result,
@@ -28,6 +29,17 @@ from xgboost.testing.updater import (
 class TestTreeMethod:
     USE_ONEHOT = np.iinfo(np.int32).max
     USE_PART = 1
+
+    @pytest.mark.parametrize(
+        "tree_method,strategy",
+        [
+            ("exact", "one_output_per_tree"),
+            ("hist", "one_output_per_tree"),
+            ("hist", "multi_output_tree"),
+        ],
+    )
+    def test_split_gain_extremes(self, tree_method: str, strategy: str) -> None:
+        check_split_gain_extremes("cpu", strategy, tree_method)
 
     @pytest.mark.parametrize(
         "tree_method,categorical",
@@ -46,7 +58,9 @@ class TestTreeMethod:
         exact_parameter_strategy, strategies.integers(1, 20), tm.make_dataset_strategy()
     )
     @settings(deadline=None, print_blob=True)
-    def test_exact(self, param, num_rounds, dataset):
+    def test_exact(
+        self, param: Dict[str, Any], num_rounds: int, dataset: tm.TestDataset
+    ) -> None:
         if dataset.name.endswith("-l1"):
             return
         param["tree_method"] = "exact"
@@ -115,7 +129,7 @@ class TestTreeMethod:
         assert tm.non_increasing(result["train"][dataset.metric])
 
     @pytest.mark.skipif(**tm.no_sklearn())
-    def test_pruner(self):
+    def test_pruner(self) -> None:
         import sklearn
 
         params = {"tree_method": "exact"}
@@ -165,7 +179,7 @@ class TestTreeMethod:
         note(str(result))
         assert tm.non_increasing(result["train"][dataset.metric])
 
-    def test_hist_categorical(self):
+    def test_hist_categorical(self) -> None:
         # hist must be same as exact on all-categorial data
         ag_dtrain, ag_dtest = tm.load_agaricus(__file__)
         ag_param = {
@@ -175,8 +189,8 @@ class TestTreeMethod:
             "objective": "binary:logistic",
             "eval_metric": "auc",
         }
-        hist_res = {}
-        exact_res = {}
+        hist_res: xgb.callback.TrainingCallback.EvalsLog = {}
+        exact_res: xgb.callback.TrainingCallback.EvalsLog = {}
 
         xgb.train(
             ag_param,
@@ -197,7 +211,7 @@ class TestTreeMethod:
         assert hist_res["test"]["auc"] == exact_res["test"]["auc"]
 
     @pytest.mark.skipif(**tm.no_sklearn())
-    def test_hist_degenerate_case(self):
+    def test_hist_degenerate_case(self) -> None:
         # Test a degenerate case where the quantile sketcher won't return any
         # quantile points for a particular feature (the second feature in
         # this example). Source: https://github.com/dmlc/xgboost/issues/2943
@@ -218,7 +232,7 @@ class TestTreeMethod:
 
     @given(tm.sparse_datasets_strategy)
     @settings(deadline=None, print_blob=True)
-    def test_sparse(self, dataset):
+    def test_sparse(self, dataset: tm.TestDataset) -> None:
         param = {"tree_method": "hist", "max_bin": 64}
         hist_result = train_result(param, dataset.get_dmat(), 16)
         note(str(hist_result))

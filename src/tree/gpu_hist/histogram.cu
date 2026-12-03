@@ -158,12 +158,6 @@ std::size_t HistShmemBytes(std::int32_t device) {
   return std::min({static_cast<std::size_t>(n_bytes_per_block), optin, kMaxShmemBytes});
 }
 namespace {
-__device__ GradientPairInt64 LoadGpair(GradientPairInt64 const* XGBOOST_RESTRICT gpairs) {
-  static_assert(sizeof(int4) == sizeof(GradientPairInt64));
-  auto g = *reinterpret_cast<int4 const*>(gpairs);
-  return *reinterpret_cast<GradientPairInt64*>(&g);
-}
-
 // Accumulate sub-segment entries [begin, end) for one target.
 template <typename Policy, typename Accessor, typename RidxIterSpan>
 __device__ void HistKernelSegment(Accessor const& matrix, FeatureGroup const& group,
@@ -283,9 +277,12 @@ __global__ __launch_bounds__(
                             gmem_hist, begin, end);
   if constexpr (Policy::kSharedMem) {
     __syncthreads();
-    // Flush this block's histogram.
+    // Flush this block's histogram. Skip the empty bins, most of them at deep levels.
     for (auto bin_idx : dh::BlockStrideRange(0, group.num_bins)) {
-      AtomicAddGpairGlobal(gmem_hist + group.start_bin + bin_idx, smem_hist.Load(bin_idx));
+      auto gpair = smem_hist.Load(bin_idx);
+      if (gpair.GetQuantisedGrad() != 0 || gpair.GetQuantisedHess() != 0) {
+        AtomicAddGpairGlobal(gmem_hist + group.start_bin + bin_idx, gpair);
+      }
     }
   }
 }
@@ -526,7 +523,7 @@ void DeviceHistogramBuilder::Reset(Context const* ctx, std::size_t max_cached_hi
                                    bst_bin_t n_total_bins, bool force_global_memory) {
   this->monitor_.Start(__func__);
   this->p_impl_ = std::make_unique<HistKernel>(ctx, force_global_memory);
-  this->hist_.Reset(ctx, n_total_bins, max_cached_hist_nodes);
+  this->hist_.Reset(n_total_bins, max_cached_hist_nodes);
   this->monitor_.Stop(__func__);
 }
 

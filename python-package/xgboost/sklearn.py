@@ -41,19 +41,7 @@ from ._typing import (
     ModelIn,
 )
 from .callback import TrainingCallback
-
-# Do not use class names on scikit-learn directly.  Re-define the classes on
-# .compat to guarantee the behavior without scikit-learn
-from .compat import (
-    SKLEARN_INSTALLED,
-    XGBClassifierBase,
-    XGBModelBase,
-    XGBRegressorBase,
-    _sklearn_Tags,
-    _sklearn_version,
-    import_cupy,
-    is_dataframe,
-)
+from .compat import import_cupy, is_dataframe
 from .config import config_context
 from .core import (
     Booster,
@@ -62,6 +50,7 @@ from .core import (
     Metric,
     QuantileDMatrix,
     XGBoostError,
+    _configure_metrics,
     _deprecate_positional_args,
     _parse_eval_str,
 )
@@ -74,6 +63,38 @@ from .data import (
     _is_polars_lazyframe,
 )
 from .training import train
+
+# Keep the estimator module importable when scikit-learn is unavailable.
+try:
+    from sklearn import __version__ as _sklearn_version
+    from sklearn.base import BaseEstimator as XGBModelBase
+    from sklearn.base import ClassifierMixin as XGBClassifierBase
+    from sklearn.base import RegressorMixin as XGBRegressorBase
+
+    # sklearn.utils Tags types can be imported unconditionally once
+    # xgboost's minimum scikit-learn version is 1.6 or higher
+    try:
+        from sklearn.utils import Tags as _sklearn_Tags
+    except ImportError:
+        _sklearn_Tags = object
+
+    SKLEARN_INSTALLED = True
+
+except ImportError:
+
+    class XGBModelBase:  # type: ignore[no-redef]
+        """Dummy class for sklearn.base.BaseEstimator."""
+
+    class XGBClassifierBase:  # type: ignore[no-redef]
+        """Dummy class for sklearn.base.ClassifierMixin."""
+
+    class XGBRegressorBase:  # type: ignore[no-redef]
+        """Dummy class for sklearn.base.RegressorMixin."""
+
+    _sklearn_Tags = object
+    _sklearn_version = object
+
+    SKLEARN_INSTALLED = False
 
 
 class XGBRankerMixIn:
@@ -271,7 +292,7 @@ def ltr_metric_decorator(
                 return 1.0
             return func(gy, gp)
 
-        workers = n_jobs if n_jobs is not None else os.cpu_count()
+        workers = n_jobs if n_jobs is not None and n_jobs > 0 else os.cpu_count()
         with ThreadPoolExecutor(max_workers=workers) as executor:
             for i in range(1, group_ptr.size):
                 f = executor.submit(task, i)
@@ -1115,8 +1136,15 @@ class XGBModel(XGBModelBase):
                 self.kwargs[key] = value
 
         if self.__sklearn_is_fitted__():
-            parameters = self.get_xgb_params()
-            self.get_booster().set_param(parameters)
+            # Configure the evaluation metrics and the feature constraints the same
+            # way as `fit`.
+            _, _, parameters = self._configure_fit(None, self.get_xgb_params())
+            booster = self.get_booster()
+            booster.set_param(
+                booster._configure_constraints(  # pylint: disable=protected-access
+                    _configure_metrics(parameters)
+                )
+            )
 
         return self
 
@@ -1337,8 +1365,13 @@ class XGBModel(XGBModelBase):
         return DMatrix(**kwargs, nthread=self.n_jobs)
 
     def _set_evaluation_result(self, evals_result: EvalsLog) -> None:
-        if evals_result:
-            self.evals_result_ = cast(Dict[str, Dict[str, List[float]]], evals_result)
+        # A refit starts from scratch, so a fit without an eval set must not keep the
+        # history of the previous one.
+        self.evals_result_ = (
+            cast(Dict[str, Dict[str, List[float]]], evals_result)
+            if evals_result
+            else None
+        )
 
     @_deprecate_positional_args
     def fit(
@@ -1455,11 +1488,12 @@ class XGBModel(XGBModelBase):
         self, iteration_range: Optional[IterationRange]
     ) -> IterationRange:
         if iteration_range is None or iteration_range[1] == 0:
-            # Use best_iteration if defined.
+            # Use best_iteration if defined, keeping the requested first iteration.
+            begin = 0 if iteration_range is None else iteration_range[0]
             try:
-                iteration_range = (0, self.best_iteration + 1)
+                iteration_range = (begin, self.best_iteration + 1)
             except AttributeError:
-                iteration_range = (0, 0)
+                iteration_range = (begin, 0)
         if self.booster == "gblinear":
             iteration_range = (0, 0)
         return iteration_range
@@ -1599,9 +1633,8 @@ class XGBModel(XGBModelBase):
         evals_result
 
         """
-        if getattr(self, "evals_result_", None) is not None:
-            evals_result = self.evals_result_
-        else:
+        evals_result = getattr(self, "evals_result_", None)
+        if evals_result is None:
             raise XGBoostError(
                 "No evaluation result, `eval_set` is not used during training."
             )
