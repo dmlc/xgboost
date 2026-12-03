@@ -151,12 +151,13 @@ class GPUHistEvaluator {
   static void Grow(dh::DeviceUVector<T>* vec, bst_node_t max_nidx, std::size_t n_per_node) {
     auto required = static_cast<std::size_t>(max_nidx + 1) * n_per_node;
     if (vec->size() < required) {
-      vec->resize(std::max(required, vec->size() * 2));
+      // Both growth and host transfers can copy slots for unevaluated nodes.
+      vec->resize(std::max(required, vec->size() * 2), T{});
     }
   }
 
  public:
-  // Sort the histogram based on output to obtain contiguous partitions.
+  // Only the bin ranges for partition-based features contain sorted indices.
   common::Span<bst_bin_t const> SortHistogram(Context const* ctx,
                                               common::Span<EvaluateSplitInputs const> d_inputs,
                                               EvaluateSplitSharedInputs const& shared_inputs);

@@ -314,18 +314,19 @@ TEST(GpuHist, PartitionInterleavedFeatures) {
   thrust::device_vector<EvaluateSplitInputs> inputs(2);
   inputs[0] = EvaluateSplitInputs{1, 0, dh::ToSpan(d_parent_sum), dh::ToSpan(feature_set),
                                   dh::ToSpan(best_split_feature_4)};
-  inputs[1] = EvaluateSplitInputs{2, 0, dh::ToSpan(d_parent_sum), dh::ToSpan(feature_set),
+  // Leave a gap in the node IDs covered by CopyToHost.
+  inputs[1] = EvaluateSplitInputs{3, 0, dh::ToSpan(d_parent_sum), dh::ToSpan(feature_set),
                                   dh::ToSpan(best_split_feature_0)};
   thrust::device_vector<GPUExpandEntry> results(2);
-  evaluator.EvaluateSplits(&ctx, dh::ToSpan(inputs), shared_inputs, 2, dh::ToSpan(results));
-  CopyToHost(&ctx, &evaluator, 1, 2);
+  evaluator.EvaluateSplits(&ctx, dh::ToSpan(inputs), shared_inputs, 3, dh::ToSpan(results));
+  CopyToHost(&ctx, &evaluator, 1, 3);
 
   thrust::host_vector<GPUExpandEntry> h_results = results;
   EXPECT_EQ(h_results[0].split.findex, 4);
   EXPECT_EQ(h_results[1].split.findex, 0);
   EXPECT_EQ(std::bitset<32>(evaluator.GetHostNodeCats(1)[0]),
             std::bitset<32>("11000000000000000000000000000000"));
-  EXPECT_EQ(std::bitset<32>(evaluator.GetHostNodeCats(2)[0]),
+  EXPECT_EQ(std::bitset<32>(evaluator.GetHostNodeCats(3)[0]),
             std::bitset<32>("11000000000000000000000000000000"));
 
   // Feature 0 is bins 0-2. Node 0 weights 4, 1, 1 sort as 1, 2, 0. Node 1 weights 1, 4, 1
@@ -360,22 +361,19 @@ TEST(GpuHist, PartitionInterleavedFeatures) {
   tie_inputs[1] = EvaluateSplitInputs{1, 0, dh::ToSpan(d_parent_sum), dh::ToSpan(feature_set),
                                       dh::ToSpan(tied_node_1)};
   auto sorted = evaluator.SortHistogram(&ctx, dh::ToSpan(tie_inputs), shared_inputs);
-  std::vector<bst_bin_t> h_sorted(sorted.size());
-  dh::CopyDeviceSpanToVector(&h_sorted, sorted);
-  // The sorted indices are local to each node.
-  auto const total_bins = cuts.TotalBins();
-  EXPECT_EQ(h_sorted[0], 1);
-  EXPECT_EQ(h_sorted[1], 2);
-  EXPECT_EQ(h_sorted[2], 0);
-  EXPECT_EQ(h_sorted[total_bins + 0], 0);
-  EXPECT_EQ(h_sorted[total_bins + 1], 2);
-  EXPECT_EQ(h_sorted[total_bins + 2], 1);
-  for (std::size_t node = 0; node < 2; ++node) {
-    auto base = node * total_bins;
-    EXPECT_EQ(h_sorted[base + 8], 9);
-    EXPECT_EQ(h_sorted[base + 9], 10);
-    EXPECT_EQ(h_sorted[base + 10], 8);
-  }
+  auto check_order = [&](std::size_t node, bst_feature_t fidx,
+                         std::vector<bst_bin_t> const& expected) {
+    auto offset = node * cuts.TotalBins() + cuts.Ptrs()[fidx];
+    auto bins = sorted.subspan(offset, cuts.FeatureBins(fidx));
+    std::vector<bst_bin_t> actual(bins.size());
+    dh::CopyDeviceSpanToVector(&actual, bins);
+    ctx.CUDACtx()->Stream().Sync();
+    EXPECT_EQ(actual, expected);
+  };
+  check_order(0, 0, {1, 2, 0});
+  check_order(1, 0, {0, 2, 1});
+  check_order(0, 4, {9, 10, 8});
+  check_order(1, 4, {9, 10, 8});
 
   // Reusing the evaluator with a one-hot threshold above every category count skips sorting.
   tparam.max_cat_to_onehot = 4;
