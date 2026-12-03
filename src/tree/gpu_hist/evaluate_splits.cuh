@@ -162,7 +162,7 @@ class GPUHistEvaluator {
                                               EvaluateSplitSharedInputs const& shared_inputs);
   void Reset(Context const* ctx, common::Span<std::uint32_t const> feature_segments,
              bst_bin_t n_total_bins, common::Span<FeatureType const> feature_types,
-             TrainParam const& param, bst_target_t n_targets);
+             bool has_categorical, TrainParam const& param, bst_target_t n_targets);
 
   [[nodiscard]] auto GetEvaluator() const { return tree_evaluator_->GetEvaluator<EvalParam>(); }
 

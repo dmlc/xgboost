@@ -21,14 +21,15 @@
 namespace xgboost::tree {
 void GPUHistEvaluator::Reset(Context const *ctx, common::Span<std::uint32_t const> feature_segments,
                              bst_bin_t n_total_bins, common::Span<FeatureType const> feature_types,
-                             TrainParam const &param, bst_target_t n_targets) {
+                             bool has_categorical, TrainParam const &param,
+                             bst_target_t n_targets) {
   CHECK_GT(feature_segments.size(), 0);
   CHECK_GT(n_targets, 0);
   auto n_features = static_cast<bst_feature_t>(feature_segments.size() - 1);
   this->tree_evaluator_ =
       std::make_unique<TreeEvaluator>(param, n_features, ctx->Device(), n_targets);
   this->feature_idx_.clear();
-  if (feature_types.empty()) {
+  if (!has_categorical || feature_types.empty()) {
     return;
   }
 

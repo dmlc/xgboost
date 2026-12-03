@@ -31,7 +31,7 @@ EvaluateSplitSharedInputs ResetEvaluator(Context const* ctx, GPUHistEvaluator* e
                                          bst_feature_t max_active_feature) {
   auto segments = cuts.cut_ptrs_.ConstDeviceSpan();
   auto n_bins = static_cast<bst_bin_t>(cuts.TotalBins());
-  evaluator->Reset(ctx, segments, n_bins, feature_types, param, 1);
+  evaluator->Reset(ctx, segments, n_bins, feature_types, cuts.HasCategorical(), param, 1);
   auto cat_size =
       cuts.HasCategorical()
           ? common::CatBitField::ComputeStorageSize(common::AsCat(cuts.MaxCategory()) + 1)

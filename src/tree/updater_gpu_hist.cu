@@ -187,7 +187,8 @@ struct GPUHistMakerDevice {
                                 param.colsample_bylevel, param.colsample_bytree);
     this->interaction_constraints_->Reset(ctx_, param, static_cast<bst_feature_t>(info.num_col_));
     this->evaluator_.Reset(this->ctx_, cuts_->cut_ptrs_.ConstDeviceSpan(), cuts_->TotalBins(),
-                           info.feature_types.ConstDeviceSpan(), this->param, 1);
+                           info.feature_types.ConstDeviceSpan(), cuts_->HasCategorical(),
+                           this->param, 1);
 
     /**
      * Other initializations
