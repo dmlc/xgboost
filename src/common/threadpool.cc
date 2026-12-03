@@ -41,7 +41,6 @@ void ThreadPool::RunBlocks(std::int32_t n_blocks, std::function<void(std::int32_
   std::condition_variable done;
   std::int32_t remaining{0};
   std::exception_ptr error;
-  auto first_failed = n_blocks;
   auto worker = [&](std::int32_t t) {
     std::exception_ptr failure;
     try {
@@ -50,8 +49,7 @@ void ThreadPool::RunBlocks(std::int32_t n_blocks, std::function<void(std::int32_
       failure = std::current_exception();
     }
     std::lock_guard lock{done_mu};
-    if (failure && t < first_failed) {
-      first_failed = t;
+    if (failure && !error) {
       error = failure;
     }
     if (--remaining == 0) {
@@ -65,7 +63,8 @@ void ThreadPool::RunBlocks(std::int32_t n_blocks, std::function<void(std::int32_
       done.wait(lock, [&] { return remaining == 0; });
     });
     std::unique_lock lock{mu_};
-    // Workers can only start decrementing remaining after we release the queue mutex.
+    // Hold mu_ across all increments of remaining so they finish before any worker can
+    // dequeue a block from this batch. After that, done_mu protects all accesses to remaining.
     for (std::int32_t t = 1; t < n_blocks; ++t) {
       tasks_.emplace([&, t] { worker(t); });
       ++remaining;
