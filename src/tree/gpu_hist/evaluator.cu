@@ -64,6 +64,8 @@ common::Span<bst_bin_t const> GPUHistEvaluator::SortHistogram(
   }
   std::size_t n_total_bins = shared_inputs.n_total_bins_per_target;
   std::size_t n = d_inputs.size() * n_total_bins;
+  // Only partition bins are written, and each sort recomputes them.
+  this->sorted_idx_.clear();
   this->sorted_idx_.resize(n);
   auto shared = shared_inputs;
 
