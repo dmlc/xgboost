@@ -3,7 +3,7 @@
  */
 #pragma once
 #include <algorithm>           // for max, min
-#include <atomic>              // for atomic, memory_order_relaxed
+#include <atomic>              // for atomic
 #include <condition_variable>  // for condition_variable
 #include <cstddef>             // for size_t
 #include <cstdint>             // for int32_t
@@ -154,30 +154,38 @@ struct GlobalThreadPoolExecutor {
     }
     n_threads = in_parallel_ ? 1 : std::min<std::size_t>(n_threads, size);
     auto const length = static_cast<std::size_t>(size);
-    auto const block_size = length / n_threads + (length % n_threads != 0);
+
     std::atomic<std::size_t> next{0};
-    auto run = [&](std::int32_t t) {
-      auto&& callback = detail::BindWorker(fn, [t] { return Worker{t}; });
-      if (sched.sched == Sched::kDynamic && n_threads > 1) {
-        auto const chunk = std::max<std::size_t>(1, sched.chunk);
-        auto begin = next.load(std::memory_order_relaxed);
-        while (begin < length) {
-          // Clamp the claim before advancing the cursor so even a large chunk cannot wrap it.
-          auto const end = begin + std::min(chunk, length - begin);
-          if (next.compare_exchange_weak(begin, end, std::memory_order_relaxed)) {
-            for (auto i = begin; i < end; ++i) {
-              callback(static_cast<Index>(i));
-            }
-            begin = next.load(std::memory_order_relaxed);
+    auto dynamic_sched = [&](auto& callback) {
+      auto const chunk = std::max<std::size_t>(1, sched.chunk);
+      auto begin = next.load();
+      while (begin < length) {
+        // Clamp the claim before advancing the cursor so even a large chunk cannot wrap it.
+        auto const end = begin + std::min(chunk, length - begin);
+        if (next.compare_exchange_weak(begin, end)) {
+          for (auto i = begin; i < end; ++i) {
+            callback(static_cast<Index>(i));
           }
+          begin = next.load();
         }
-        return;
       }
+    };
+
+    auto const block_size = length / n_threads + (length % n_threads != 0);
+    auto static_sched = [&](std::int32_t t, auto& callback) {
       auto const begin = t * block_size;
       auto const end = std::min(begin + block_size, length);
       for (auto i = begin; i < end; ++i) {
         callback(static_cast<Index>(i));
       }
+    };
+    auto run = [&](std::int32_t t) {
+      auto&& callback = detail::BindWorker(fn, [t] { return Worker{t}; });
+      if (sched.sched == Sched::kDynamic && n_threads > 1) {
+        dynamic_sched(callback);
+        return;
+      }
+      static_sched(t, callback);
     };
     if (n_threads == 1) {
       run(0);
