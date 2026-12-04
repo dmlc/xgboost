@@ -129,8 +129,8 @@ class GPUHistEvaluator {
   dh::CachingDeviceUVector<NodeSplit> d_splits_;
   // Persistent buffer for node weights, indexed by node id.
   dh::DeviceUVector<float> node_weights_;
-  // Per (node, feature), the winning scalar child sum or the multi-target scan carry.
-  dh::DeviceUVector<GradientPairInt64> scratch_;
+  // Evaluation workspace, indexed by (node in batch, sampled feature, target).
+  dh::DeviceUVector<GradientPairInt64> scan_sums_;
   // Buffer for node gradient sums. Nodes stored in this buffer are valid nodes (exist in
   // the output tree) instead of candidates. Shape: [n_nodes, n_targets]
   dh::DeviceUVector<GradientPairInt64> node_sums_;

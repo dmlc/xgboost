@@ -32,16 +32,14 @@ struct DeviceSplitCandidate {
   DefaultDirection dir{kLeftDir};
   SplitKind kind{SplitKind::kNumerical};
 
-  [[nodiscard]] XGBOOST_DEV_INLINE bool Update(float new_loss_chg, bst_bin_t bin,
-                                               DefaultDirection dir, SplitKind kind) {
+  XGBOOST_DEV_INLINE void Update(float new_loss_chg, bst_bin_t bin, DefaultDirection dir,
+                                 SplitKind kind) {
     if (new_loss_chg > this->loss_chg) {
       this->loss_chg = new_loss_chg;
       this->bin = bin;
       this->dir = dir;
       this->kind = kind;
-      return true;
     }
-    return false;
   }
 
   [[nodiscard]] XGBOOST_DEVICE bool IsCategorical() const { return kind != SplitKind::kNumerical; }
