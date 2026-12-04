@@ -95,8 +95,7 @@ void CalculateApproxContributions(tree::ScalarTreeView const &tree, RegTree::FVe
   (*out_contribs)[split_index] += tree.LeafValue(nidx) - node_value;
 }
 
-// Keep the CPU quadrature recurrence on the same fixed 8-point rule as the GPU path so the hot
-// loops stay small and the compiler can fully unroll the basis update and extraction work.
+// Process quadrature nodes in fixed-size batches so the basis updates can be unrolled.
 constexpr std::size_t kQuadratureTreeShapPoints = detail::kQuadratureTreeShapPoints;
 constexpr float kQuadratureTreeShapUnseen = detail::kQuadratureTreeShapUnseen;
 
@@ -126,7 +125,7 @@ QuadratureBuffer ExtractQuadratureEdgeTerms(QuadratureRule const &rule,
 
 template <typename Tree>
 void WriteWeightedLeafReturn(Tree const &tree, bst_node_t nidx, bst_target_t target_idx,
-                             QuadratureBuffer const &c_vals, float w_prod,
+                             QuadratureBuffer const &c_vals,
                              QuadratureBuffer *out_h) {
   float leaf_value;
   if constexpr (tree::IsScalarTree<Tree>()) {
@@ -134,9 +133,9 @@ void WriteWeightedLeafReturn(Tree const &tree, bst_node_t nidx, bst_target_t tar
   } else {
     leaf_value = tree.LeafValue(nidx)(target_idx);
   }
-  auto const leaf_scale = w_prod * leaf_value;
+
   for (std::size_t i = 0; i < kQuadratureTreeShapPoints; ++i) {
-    (*out_h)[i] = c_vals[i] * leaf_scale;
+    (*out_h)[i] = c_vals[i] * leaf_value;
   }
 }
 
@@ -268,7 +267,7 @@ struct QuadratureTreeShapRunner {
   }
 
   void VisitChild(bst_node_t split_node, bst_node_t child_node, float child_weight, bool satisfies,
-                  QuadratureBuffer const &c_vals, float w_prod, QuadratureBuffer *out_h) {
+                  QuadratureBuffer const &c_vals, QuadratureBuffer *out_h) {
     auto split_index = tree.SplitIndex(split_node);
     auto p_old = (*path_prob)[split_index];
 
@@ -279,34 +278,33 @@ struct QuadratureTreeShapRunner {
       p_e = satisfies ? p_old / child_weight : 0.0f;
     }
 
+    // Include the branch probability in the basis on descent. Delaying the
+    // product until the leaf can overflow the basis even when its scaled value is small.
     auto c_child = c_vals;
-    auto alpha_e = p_e - 1.0f;
+    bool const first_on_path = p_old == kQuadratureTreeShapUnseen;
+    auto const previous = first_on_path ? 1.0f : p_old;
+    auto const delta = (satisfies ? previous : 0.0f) - child_weight;
     for (std::size_t i = 0; i < kQuadratureTreeShapPoints; ++i) {
-      c_child[i] *= 1.0f + alpha_e * rule.nodes[i];
+      c_child[i] *= child_weight + delta * rule.nodes[i];
     }
-
-    if (p_old != kQuadratureTreeShapUnseen) {
-      auto alpha_old = p_old - 1.0f;
-      if (alpha_old != 0.0f) {
-        for (std::size_t i = 0; i < kQuadratureTreeShapPoints; ++i) {
-          c_child[i] /= 1.0f + alpha_old * rule.nodes[i];
-        }
+    if (!first_on_path && previous != 1.0f) {
+      for (std::size_t i = 0; i < kQuadratureTreeShapPoints; ++i) {
+        c_child[i] /= 1.0f + (previous - 1.0f) * rule.nodes[i];
       }
     }
 
     (*path_prob)[split_index] = p_e;
-    bool const first_on_path = p_old == kQuadratureTreeShapUnseen;
     formulation.EnterFeature(rule, split_index, p_e, first_on_path);
-    this->RunNode(child_node, c_child, w_prod * child_weight, out_h);
+    this->RunNode(child_node, c_child, out_h);
     formulation.HandleReturn(rule, split_index, *out_h, p_e, first_on_path ? 1.0f : p_old);
     formulation.LeaveFeature(rule, split_index, p_old, first_on_path);
     (*path_prob)[split_index] = p_old;
   }
 
-  void RunNode(bst_node_t nidx, QuadratureBuffer const &c_vals, float w_prod,
+  void RunNode(bst_node_t nidx, QuadratureBuffer const &c_vals,
                QuadratureBuffer *out_h) {
     if (tree.IsLeaf(nidx)) {
-      WriteWeightedLeafReturn(tree, nidx, target_idx, c_vals, w_prod, out_h);
+      WriteWeightedLeafReturn(tree, nidx, target_idx, c_vals, out_h);
       return;
     }
 
@@ -318,8 +316,8 @@ struct QuadratureTreeShapRunner {
 
     QuadratureBuffer right_h{};
 
-    this->VisitChild(nidx, left, left_weight, goes_left, c_vals, w_prod, out_h);
-    this->VisitChild(nidx, right, right_weight, !goes_left, c_vals, w_prod, &right_h);
+    this->VisitChild(nidx, left, left_weight, goes_left, c_vals, out_h);
+    this->VisitChild(nidx, right, right_weight, !goes_left, c_vals, &right_h);
     for (std::size_t i = 0; i < kQuadratureTreeShapPoints; ++i) {
       (*out_h)[i] += right_h[i];
     }
@@ -333,7 +331,7 @@ struct QuadratureTreeShapRunner {
     QuadratureBuffer c_init{};
     c_init.fill(1.0f);
     QuadratureBuffer h_vals{};
-    this->RunNode(RegTree::kRoot, c_init, 1.0f, &h_vals);
+    this->RunNode(RegTree::kRoot, c_init, &h_vals);
   }
 };
 
@@ -355,6 +353,30 @@ std::vector<float> MakeCoverRatios(Tree const &tree) {
     out[right] = detail::BranchWeight(tree.SumHess(right), parent_cover);
   }
   return out;
+}
+
+// A path with d distinct features has degree at most d - 1. Round the required
+// quadrature order up to a whole number of batches.
+auto MakeTreeRules(gbm::GBTreeModel const &model, bst_tree_t tree_end) {
+  std::vector<std::vector<QuadratureRule>> rules(tree_end);
+  constexpr auto features_per_batch = 2 * kQuadratureTreeShapPoints;
+  for (bst_tree_t i = 0; i < tree_end; ++i) {
+    std::size_t features = model.learner_model_state->num_feature;
+    if (features > features_per_batch) {
+      features = std::min<std::size_t>(features, model.trees[i]->MaxDepth());
+    }
+    auto batches =
+        std::max<std::size_t>(1, (features + features_per_batch - 1) / features_per_batch);
+    if (batches == 1) {
+      rules[i].push_back(detail::GetQuadratureRule());
+    } else {
+      for (std::size_t batch = 0; batch < batches; ++batch) {
+        rules[i].push_back(detail::MakeGaussLegendreQuadrature(
+            batches * kQuadratureTreeShapPoints, batch * kQuadratureTreeShapPoints));
+      }
+    }
+  }
+  return rules;
 }
 
 struct QuadratureTreeShapModelData {
@@ -487,7 +509,7 @@ void QuadratureTreeShapValues(Context const *ctx, DMatrix *p_fmat,
                               bst_tree_t tree_end, std::vector<float> const *tree_weights,
                               std::size_t quadrature_points) {
   CHECK_EQ(quadrature_points, kQuadratureTreeShapPoints)
-      << "CPU QuadratureTreeSHAP currently uses a fixed quadrature size of "
+      << "CPU QuadratureTreeSHAP uses a quadrature batch size of "
       << kQuadratureTreeShapPoints << ".";
   MetaInfo const &info = p_fmat->Info();
   tree_end = predictor::GetTreeLimit(model.trees, tree_end);
@@ -501,7 +523,7 @@ void QuadratureTreeShapValues(Context const *ctx, DMatrix *p_fmat,
   contribs.resize(info.num_row_ * ncolumns * model.learner_model_state->num_output_group);
   std::fill(contribs.begin(), contribs.end(), 0.0f);
   CHECK_NE(n_groups, 0);
-  auto const &rule = detail::GetQuadratureRule();
+  auto rules = MakeTreeRules(model, tree_end);
   auto const base_score = model.learner_model_state->BaseScore(DeviceOrd::CPU());
   auto model_data = MakeQuadratureTreeShapModelData(model, tree_end, tree_weights);
   std::vector<std::vector<bst_feature_t>> tree_split_features;
@@ -544,10 +566,12 @@ void QuadratureTreeShapValues(Context const *ctx, DMatrix *p_fmat,
               auto const *cover_ratios = model_data.cover_ratios[entry.tree_idx].data();
               std::visit(
                   [&](auto const &tree) {
-                    auto runner = QuadratureTreeShapRunner<std::decay_t<decltype(tree)>,
-                                                           AdditiveContributionFormulation>{
-                        tree, cover_ratios, entry.target_idx, feats, rule, &path_prob, formulation};
-                    runner.Run();
+                    for (auto const &rule : rules[entry.tree_idx]) {
+                      auto runner = QuadratureTreeShapRunner<std::decay_t<decltype(tree)>,
+                                                             AdditiveContributionFormulation>{
+                          tree, cover_ratios, entry.target_idx, feats, rule, &path_prob, formulation};
+                      runner.Run();
+                    }
                   },
                   model_data.trees[entry.tree_idx]);
               auto const weight = entry.weight;
@@ -576,7 +600,7 @@ void QuadratureTreeShapInteractionValues(Context const *ctx, DMatrix *p_fmat,
                                          std::vector<float> const *tree_weights,
                                          std::size_t quadrature_points) {
   CHECK_EQ(quadrature_points, kQuadratureTreeShapPoints)
-      << "CPU QuadratureTreeSHAP currently uses a fixed quadrature size of "
+      << "CPU QuadratureTreeSHAP uses a quadrature batch size of "
       << kQuadratureTreeShapPoints << ".";
 
   MetaInfo const &info = p_fmat->Info();
@@ -595,7 +619,7 @@ void QuadratureTreeShapInteractionValues(Context const *ctx, DMatrix *p_fmat,
   contribs.resize(info.num_row_ * row_chunk);
   std::fill(contribs.begin(), contribs.end(), 0.0f);
 
-  auto const &rule = detail::GetQuadratureRule();
+  auto rules = MakeTreeRules(model, tree_end);
   auto const base_score = model.learner_model_state->BaseScore(DeviceOrd::CPU());
   auto model_data = MakeQuadratureTreeShapModelData(model, tree_end, tree_weights);
   std::vector<RegTree::FVec> feats_tloc(n_threads);
@@ -637,10 +661,12 @@ void QuadratureTreeShapInteractionValues(Context const *ctx, DMatrix *p_fmat,
               auto const *cover_ratios = model_data.cover_ratios[entry.tree_idx].data();
               std::visit(
                   [&](auto const &tree) {
-                    auto runner = QuadratureTreeShapRunner<std::decay_t<decltype(tree)>,
-                                                           InteractionContributionFormulation>{
-                        tree, cover_ratios, entry.target_idx, feats, rule, &path_prob, formulation};
-                    runner.Run();
+                    for (auto const &rule : rules[entry.tree_idx]) {
+                      auto runner = QuadratureTreeShapRunner<std::decay_t<decltype(tree)>,
+                                                             InteractionContributionFormulation>{
+                          tree, cover_ratios, entry.target_idx, feats, rule, &path_prob, formulation};
+                      runner.Run();
+                    }
                   },
                   model_data.trees[entry.tree_idx]);
             }

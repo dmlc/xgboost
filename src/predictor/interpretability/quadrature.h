@@ -84,17 +84,18 @@ inline double LegendreDerivative(std::size_t n, double x, double pn) {
 // Gauss-Legendre rule on [0, 1]. For one feature, the path integrand is a polynomial in t whose
 // degree is the number of other distinct features on the path. An n-point rule integrates degree
 // <= 2n - 1 exactly, so the 8-point rule is exact up to 16 distinct features per path.
-inline QuadratureRule MakeGaussLegendreQuadrature() {
-  constexpr std::size_t kN = kQuadratureTreeShapPoints;
+inline QuadratureRule MakeGaussLegendreQuadrature(std::size_t order = kQuadratureTreeShapPoints,
+                                                   std::size_t offset = 0) {
   constexpr double kConvergenceEps = 1e-15;
   QuadratureRule rule;
 
-  for (std::size_t i = 0; i < kN; ++i) {
-    double theta = kPi * (static_cast<double>(i) + 0.75) / (static_cast<double>(kN) + 0.5);
+  for (std::size_t lane = 0; lane < kQuadratureTreeShapPoints; ++lane) {
+    auto i = offset + lane;
+    double theta = kPi * (static_cast<double>(i) + 0.75) / (static_cast<double>(order) + 0.5);
     double x = std::cos(theta);
     for (std::size_t iter = 0; iter < 64; ++iter) {
-      auto pn = LegendrePolynomial(kN, x);
-      auto dpn = LegendreDerivative(kN, x, pn);
+      auto pn = LegendrePolynomial(order, x);
+      auto dpn = LegendreDerivative(order, x, pn);
       auto dx = pn / dpn;
       x -= dx;
       if (std::abs(dx) < kConvergenceEps) {
@@ -102,10 +103,10 @@ inline QuadratureRule MakeGaussLegendreQuadrature() {
       }
     }
 
-    auto pn = LegendrePolynomial(kN, x);
-    auto dpn = LegendreDerivative(kN, x, pn);
+    auto pn = LegendrePolynomial(order, x);
+    auto dpn = LegendreDerivative(order, x, pn);
     auto w = 2.0 / ((1.0 - x * x) * dpn * dpn);
-    auto out_idx = kN - 1 - i;
+    auto out_idx = kQuadratureTreeShapPoints - 1 - lane;
     rule.nodes[out_idx] = static_cast<float>(0.5 * (x + 1.0));
     rule.weights[out_idx] = static_cast<float>(0.5 * w);
   }

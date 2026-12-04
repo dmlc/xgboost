@@ -9,6 +9,24 @@ from xgboost import testing as tm
 
 
 class TestSHAP:
+    def test_deep_tree_additivity(self) -> None:
+        # Each split isolates one zero-label row. All features make equal
+        # contributions on the remaining all-ones row.
+        depth = 65
+        x = 1 - np.eye(depth + 1, depth)
+        y = np.r_[np.zeros(depth), 2.0**20]
+        weights = np.r_[3 * 4.0 ** np.arange(depth - 1, -1, -1), 1] / 4.0**15
+        train = xgb.DMatrix(x, label=y, weight=weights)
+        params = dict(max_depth=depth, base_score=0, eta=1, min_child_weight=0, reg_lambda=0)
+        model = xgb.train(params, train, num_boost_round=1)
+        row = xgb.DMatrix(x[-1:])
+        margin = model.predict(row, output_margin=True).item()
+        np.testing.assert_allclose(margin, y[-1])
+        contrib = model.predict(row, pred_contribs=True)[0]
+        np.testing.assert_allclose(contrib[:-1], (margin - contrib[-1]) / depth, rtol=1e-5)
+        interactions = model.predict(row, pred_interactions=True)[0]
+        np.testing.assert_allclose(interactions.sum(axis=1, dtype=np.float64), contrib, rtol=2e-5)
+
     def test_feature_importances(self) -> None:
         rng = np.random.RandomState(1994)
         data = rng.randn(100, 5)
