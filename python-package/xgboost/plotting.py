@@ -72,7 +72,8 @@ def plot_importance(
     height :
         Bar height, passed to ax.barh()
     xlim :
-        Tuple passed to axes.xlim()
+        Tuple passed to axes.xlim(). By default, the limits include zero and all
+        displayed values.
     ylim :
         Tuple passed to axes.ylim()
     title :
@@ -144,7 +145,7 @@ def plot_importance(
         if not isinstance(xlim, tuple) or len(xlim) != 2:
             raise ValueError("xlim must be a tuple of 2 elements")
     else:
-        xlim = (0, max(values) * 1.1)
+        xlim = (min(0, min(values)) * 1.1, max(0, max(values)) * 1.1)
     ax.set_xlim(xlim)
 
     if ylim is not None:

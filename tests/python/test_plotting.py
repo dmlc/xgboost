@@ -115,6 +115,15 @@ class TestPlotting:
             assert bar_bbox.x1 < text_bbox.x0  # text is positioned after the bar
             assert text_bbox.x1 <= ax.bbox.x1  # and before the axis ends
 
+    @pytest.mark.parametrize("second_weight", [2.0, -1.0])
+    def test_importance_plot_signed_limits(self, second_weight: float) -> None:
+        importance = {"load": -3.0, "speed": second_weight}
+        ax = xgb.plot_importance(importance)
+        left, right = ax.get_xlim()
+
+        assert left < min(importance.values())
+        assert right >= max(0.0, max(importance.values()))
+
     def test_importance_plot_max_num_features(self) -> None:
         importance = {"f0": 0.02, "f1": 0.05, "f2": 0.1}
 
