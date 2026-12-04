@@ -2,6 +2,7 @@
  * Copyright 2017-2026, XGBoost contributors
  */
 #pragma once
+#include <cstdint>  // for uint32_t
 #include <limits>   // for numeric_limits
 #include <ostream>  // for ostream
 
@@ -30,7 +31,8 @@ struct DeviceSplitCandidate {
   // split.
   bst_cat_t thresh{-1};
 
-  bool is_cat{false};
+  // A full-width flag avoids copying uninitialized padding before left_sum to the host.
+  std::uint32_t is_cat{false};
 
   GradientPairInt64 left_sum;
   GradientPairInt64 right_sum;

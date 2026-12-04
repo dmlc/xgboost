@@ -10,66 +10,62 @@
 #include <thrust/sort.h>       // for stable_sort
 #include <thrust/transform.h>  // for transform
 
-#include <cuda/std/tuple>  // for make_tuple, get
+#include <cuda/std/tuple>  // for make_tuple, get, tuple
+#include <memory>          // for make_unique
 
 #include "../../common/cuda_compat.cuh"   // for CUDA compatibility
 #include "../../common/cuda_context.cuh"  // for CUDAContext
 #include "../../common/device_helpers.cuh"
-#include "../../common/hist_util.h"  // common::HistogramCuts
 #include "evaluate_splits.cuh"
-#include "xgboost/data.h"
 
 namespace xgboost::tree {
-void GPUHistEvaluator::Reset(Context const *ctx, common::HistogramCuts const &cuts,
-                             common::Span<FeatureType const> ft, bst_feature_t n_features,
-                             TrainParam const &param) {
-  param_ = param;
-  tree_evaluator_ = TreeEvaluator{param, n_features, ctx->Device(), 1u};
-  has_categoricals_ = cuts.HasCategorical();
+void GPUHistEvaluator::Reset(Context const *ctx, common::Span<std::uint32_t const> feature_segments,
+                             bst_bin_t n_total_bins, common::Span<FeatureType const> feature_types,
+                             bool has_categorical, TrainParam const &param,
+                             bst_target_t n_targets) {
+  CHECK_GT(feature_segments.size(), 0);
+  CHECK_GT(n_targets, 0);
+  auto n_features = static_cast<bst_feature_t>(feature_segments.size() - 1);
+  this->tree_evaluator_ =
+      std::make_unique<TreeEvaluator>(param, n_features, ctx->Device(), n_targets);
   this->feature_idx_.clear();
-  if (cuts.HasCategorical()) {
-    auto feature_segments = cuts.cut_ptrs_.ConstDeviceSpan();
-    auto feature_it = dh::make_counting_iterator<bst_feature_t>(0);
-    auto max_cat_to_onehot = param.max_cat_to_onehot;
-    bool has_partition_splits = thrust::any_of(
-        ctx->CUDACtx()->CTP(), feature_it, feature_it + (feature_segments.size() - 1),
-        [=] XGBOOST_DEVICE(bst_feature_t fidx) {
-          if (!common::IsCat(ft, fidx)) {
-            return false;
-          }
-          auto n_cats = feature_segments[fidx + 1] - feature_segments[fidx];
-          return n_cats > 0 && !common::UseOneHot(n_cats, max_cat_to_onehot);
-        });
-    if (has_partition_splits) {
-      auto n_total_bins = cuts.TotalBins();
-      this->feature_idx_.resize(n_total_bins);
-      auto it = dh::make_counting_iterator<bst_bin_t>(0);
-      thrust::transform(ctx->CUDACtx()->CTP(), it, it + n_total_bins, this->feature_idx_.begin(),
-                        [=] XGBOOST_DEVICE(bst_bin_t bin) -> bst_feature_t {
-                          return dh::SegmentId(feature_segments, bin);
-                        });
-    }
-
-    node_categorical_storage_size_ =
-        common::CatBitField::ComputeStorageSize(cuts.MaxCategory() + 1);
-    CHECK_NE(node_categorical_storage_size_, 0);
-    split_cats_.resize(node_categorical_storage_size_);
-    h_split_cats_.resize(node_categorical_storage_size_);
-    dh::safe_cuda(cudaMemsetAsync(split_cats_.data().get(), '\0',
-                                  split_cats_.size() * sizeof(CatST), ctx->CUDACtx()->Stream()));
+  if (!has_categorical || feature_types.empty()) {
+    return;
   }
-  device_ = ctx->Device();
+
+  auto feature_it = dh::make_counting_iterator<bst_feature_t>(0);
+  auto max_cat_to_onehot = param.max_cat_to_onehot;
+  bool has_partition_splits =
+      thrust::any_of(ctx->CUDACtx()->CTP(), feature_it, feature_it + n_features,
+                     [=] XGBOOST_DEVICE(bst_feature_t fidx) {
+                       if (!common::IsCat(feature_types, fidx)) {
+                         return false;
+                       }
+                       auto n_cats = feature_segments[fidx + 1] - feature_segments[fidx];
+                       return n_cats > 0 && !common::UseOneHot(n_cats, max_cat_to_onehot);
+                     });
+  if (has_partition_splits) {
+    this->feature_idx_.resize(n_total_bins);
+    auto it = dh::make_counting_iterator<bst_bin_t>(0);
+    thrust::transform(ctx->CUDACtx()->CTP(), it, it + n_total_bins, this->feature_idx_.begin(),
+                      [=] XGBOOST_DEVICE(bst_bin_t bin) -> bst_feature_t {
+                        return dh::SegmentId(feature_segments, bin);
+                      });
+  }
 }
 
-// Sort partition-based features by category weight. The result is node-local bin indices.
+// Sort the bins of partition-based features by the projected score, see the CPU
+// implementation for details. The result is node-local bin indices.
 common::Span<bst_bin_t const> GPUHistEvaluator::SortHistogram(
     Context const *ctx, common::Span<EvaluateSplitInputs const> d_inputs,
     EvaluateSplitSharedInputs const &shared_inputs) {
   if (this->feature_idx_.empty()) {
     return {};
   }
-  std::size_t n_total_bins = shared_inputs.feature_values.size();
+  std::size_t n_total_bins = shared_inputs.n_total_bins_per_target;
   std::size_t n = d_inputs.size() * n_total_bins;
+  // Only partition bins are written, and each sort recomputes them.
+  this->sorted_idx_.clear();
   this->sorted_idx_.resize(n);
   auto shared = shared_inputs;
 
@@ -92,18 +88,16 @@ common::Span<bst_bin_t const> GPUHistEvaluator::SortHistogram(
     auto global_bin_idx = d_partition_bins[k];
     auto const &input = d_inputs[global_bin_idx / n_total_bins];
     auto bin_idx = global_bin_idx % n_total_bins;
-    common::Span<GradientQuantiser const, 1> roundings{&shared.rounding, 1};
-    common::Span<GradientPairInt64 const, 1> parent_sum{&input.parent_sum, 1};
     double score = 0;
-    auto n_split_targets = roundings.size();
+    auto n_split_targets = shared.Targets();
     for (bst_target_t t = 0; t < n_split_targets; ++t) {
-      auto rounding = roundings[t];
-      auto child = rounding.ToFloatingPoint(input.gradient_histogram[t * n_total_bins + bin_idx]);
+      auto rounding = shared.roundings[t];
+      auto child = rounding.ToFloatingPoint(input.histogram[t * n_total_bins + bin_idx]);
       if (n_split_targets == 1) {
         score = evaluator.CalcWeightCat(child);
       } else {
         // Project the child weight onto the parent weight.
-        auto parent = rounding.ToFloatingPoint(parent_sum[t]);
+        auto parent = rounding.ToFloatingPoint(input.parent_sum[t]);
         score += evaluator.CalcWeightCat(parent) * evaluator.CalcWeightCat(child);
       }
     }

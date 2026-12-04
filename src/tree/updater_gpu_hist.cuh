@@ -7,6 +7,7 @@
 #include <thrust/version.h>  // for THRUST_MAJOR_VERSION
 
 #include <algorithm>  // for copy_if, max, transform
+#include <limits>     // for numeric_limits
 #include <memory>     // for shared_ptr, unique_ptr
 #include <vector>     // for vector
 
@@ -18,6 +19,7 @@
 #include "../common/random.h"                  // for ColumnSampler
 #include "constraints.cuh"                     // for FeatureInteractionConstraintDevice
 #include "driver.h"                            // for Driver
+#include "gpu_hist/evaluate_splits.cuh"        // for GPUHistEvaluator
 #include "gpu_hist/feature_groups.cuh"         // for FeatureGroups
 #include "gpu_hist/histogram.cuh"              // for DeviceHistogramBuilder
 #include "gpu_hist/leaf_sum.cuh"               // for LeafGradSum
@@ -106,6 +108,68 @@ inline void CalcRootSum(Context const* ctx, linalg::MatrixView<GradientPairInt64
   auto rc = collective::GlobalSum(ctx, linalg::MakeVec(reinterpret_cast<ReduceT*>(root_sum.data()),
                                                        root_sum.size() * 2, ctx->Device()));
   collective::SafeColl(rc);
+}
+
+/**
+ * @brief Evaluate the root or the children of the candidates. Copy the results to the host
+ *        and synchronize the stream before returning.
+ */
+inline void EvaluateSplits(Context const* ctx, common::HistogramCuts const& cuts,
+                           common::Span<FeatureType const> feature_types,
+                           GradientQuantiserGroup const& quantiser, TrainParam const& param,
+                           common::ColumnSampler* column_sampler,
+                           FeatureInteractionConstraintDevice* interaction_constraints,
+                           DeviceHistogramBuilder* histogram, GPUHistEvaluator* evaluator,
+                           RegTree const& tree, std::vector<GPUExpandEntry> const& candidates,
+                           common::Span<GPUExpandEntry> h_out, bool is_dense) {
+  std::vector<EvaluateSplitInputs> h_inputs;
+  // Keep the feature sets alive until the kernel is finished.
+  std::vector<std::shared_ptr<HostDeviceVector<bst_feature_t>>> feature_sets;
+  bst_node_t min_nidx = std::numeric_limits<bst_node_t>::max(), max_nidx = 0;
+  auto push = [&](bst_node_t nidx, bst_node_t depth) {
+    feature_sets.emplace_back(column_sampler->GetFeatureSet(ctx, depth));
+    feature_sets.back()->SetDevice(ctx->Device());
+    auto feature_set = feature_sets.back()->ConstDeviceSpan();
+    // The node sum is calculated in the last apply tree split.
+    h_inputs.push_back(
+        {nidx, depth, evaluator->GetNodeSum(nidx), feature_set, histogram->GetNodeHistogram(nidx)});
+    min_nidx = std::min(min_nidx, nidx);
+    max_nidx = std::max(max_nidx, nidx);
+  };
+  if (candidates.empty()) {
+    push(RegTree::kRoot, 0);
+  }
+  for (auto const& c : candidates) {
+    push(tree.LeftChild(c.nidx), c.depth + 1);
+    push(tree.RightChild(c.nidx), c.depth + 1);
+  }
+  CHECK_EQ(h_inputs.size(), h_out.size());
+
+  dh::CachingDeviceUVector<EvaluateSplitInputs> d_inputs(h_inputs.size());
+  dh::CachingDeviceUVector<GPUExpandEntry> d_out(h_inputs.size());
+  auto stream = ctx->CUDACtx()->Stream();
+  auto max_active_feature =
+      interaction_constraints->Query(ctx, common::Span{h_inputs}, dh::ToSpan(d_inputs));
+  std::size_t cat_storage_size = 0;
+  if (cuts.HasCategorical()) {
+    cat_storage_size =
+        common::CatBitField::ComputeStorageSize(common::AsCat(cuts.MaxCategory()) + 1);
+  }
+  EvaluateSplitSharedInputs shared{quantiser.DeviceSpan(),
+                                   cuts.cut_ptrs_.ConstDeviceSpan(),
+                                   cuts.cut_values_.ConstDevicePointer(),
+                                   feature_types,
+                                   cat_storage_size,
+                                   static_cast<bst_bin_t>(cuts.TotalBins()),
+                                   max_active_feature,
+                                   EvalParam{param},
+                                   is_dense};
+  evaluator->EvaluateSplits(ctx, dh::ToSpan(d_inputs), shared, max_nidx, dh::ToSpan(d_out));
+  dh::safe_cuda(
+      cudaMemcpyAsync(h_out.data(), d_out.data(), h_out.size_bytes(), cudaMemcpyDefault, stream));
+  evaluator->CopyToHost(ctx, min_nidx, max_nidx);
+  // Synchronize before the input buffer goes out of scope.
+  stream.Sync();
 }
 
 /**
