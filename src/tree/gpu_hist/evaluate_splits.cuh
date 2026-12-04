@@ -1,5 +1,7 @@
 /**
  * Copyright 2020-2026, XGBoost Contributors
+ *
+ * @brief Split evaluation shared by the scalar and the vector leaf GPU trees.
  */
 #ifndef EVALUATE_SPLITS_CUH_
 #define EVALUATE_SPLITS_CUH_
@@ -26,17 +28,6 @@ namespace xgboost {
 class RegTree;
 
 namespace tree {
-// Butterfly all-reduce within a warp. Every lane receives the full sum.
-XGBOOST_DEV_INLINE
-GradientPairInt64 WarpSum(GradientPairInt64 v) {
-  for (std::int32_t offset = dh::WarpThreads() / 2; offset > 0; offset >>= 1) {
-    auto g = __shfl_xor_sync(dh::WarpFullMask(), v.GetQuantisedGrad(), offset);
-    auto h = __shfl_xor_sync(dh::WarpFullMask(), v.GetQuantisedHess(), offset);
-    v += GradientPairInt64{g, h};
-  }
-  return v;
-}
-
 // Input for evaluation kernel for each tree node.
 struct EvaluateSplitInputs {
   bst_node_t nidx;
@@ -44,7 +35,7 @@ struct EvaluateSplitInputs {
   // len == n_targets
   common::Span<GradientPairInt64 const> parent_sum;
   common::Span<bst_feature_t const> feature_set;
-  // Shape: [n_targets, n_total_bins_per_tar]
+  // Shape: [n_targets, n_total_bins_per_target]
   common::Span<GradientPairInt64 const> histogram;
 };
 
@@ -82,6 +73,7 @@ struct EvaluateSplitSharedInputs {
   }
 };
 
+/** @brief Evaluator for both scalar and vector leaves. */
 class GPUHistEvaluator {
  public:
   // Split applied to the tree, with the IDs of the new children.
@@ -126,6 +118,8 @@ class GPUHistEvaluator {
   dh::CachingDeviceUVector<NodeSplit> d_splits_;
   // Persistent buffer for node weights, indexed by node id.
   dh::DeviceUVector<float> node_weights_;
+  // Child sums of the best split for each (node, feature), also used as the scan carry.
+  dh::DeviceUVector<GradientPairInt64> scratch_;
   // Buffer for node gradient sums. Nodes stored in this buffer are valid nodes (exist in
   // the output tree) instead of candidates. Shape: [n_nodes, n_targets]
   dh::DeviceUVector<GradientPairInt64> node_sums_;
@@ -215,47 +209,6 @@ class GPUHistEvaluator {
   // Update the tree evaluator state and track child gradient sums after the tree expansion.
   void ApplyTreeSplit(Context const* ctx, RegTree const* p_tree,
                       common::Span<GPUExpandEntry const> h_candidates);
-};
-
-// Input for evaluation kernel for each tree node.
-struct MultiEvaluateSplitInputs {
-  bst_node_t nidx;
-  bst_node_t depth;
-  common::Span<GradientPairInt64 const> parent_sum;
-  common::Span<bst_feature_t const> feature_set;
-  common::Span<GradientPairInt64 const> histogram;
-};
-
-// Input for evaluation kernel that can be shared by multiple tree nodes.
-struct MultiEvaluateSplitSharedInputs {
-  // len == n_targets
-  common::Span<GradientQuantiser const> roundings;
-  // cut pointers
-  common::Span<std::uint32_t const> feature_segments;
-  // cut values
-  float const *feature_values;
-  common::Span<FeatureType const> feature_types;
-  // Number of bit-field storage elements required for one categorical split.
-  std::size_t cat_storage_size{0};
-  // Number of histogram bins for one target, across all features.
-  bst_bin_t n_total_bins_per_tar;
-  bst_feature_t max_active_feature;
-  EvalParam param;
-
-  // Used for testing
-  enum OnePass {
-    kNone,      // normal
-    kForward,   // only perform the forward pass
-    kBackward,  // only perform the backward pass
-  } one_pass{kNone};
-
-  [[nodiscard]] XGBOOST_DEVICE bst_target_t Targets() const { return roundings.size(); }
-  [[nodiscard]] XGBOOST_DEVICE bst_feature_t Features() const {
-    return this->feature_segments.size() - 1;
-  }
-  [[nodiscard]] XGBOOST_DEVICE bool IsCategorical(bst_feature_t fidx) const {
-    return common::IsCat(this->feature_types, fidx);
-  }
 };
 }  // namespace tree
 }  // namespace xgboost
