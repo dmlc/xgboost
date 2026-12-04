@@ -42,7 +42,7 @@ XGBOOST_DEV_INLINE bst_bin_t RevBinIdx(bst_bin_t begin, bst_bin_t end, bst_bin_t
 
 // Sum one target's histogram bins in [begin, end). Lane 0 receives the total.
 XGBOOST_DEV_INLINE GradientPairInt64 SumBins(GradientPairInt64 const *hist, bst_bin_t begin,
-                                             bst_bin_t end, SumT::TempStorage &storage,
+                                             bst_bin_t end, SumT::TempStorage *storage,
                                              bst_bin_t const *sorted_idx = nullptr) {
   GradientPairInt64 local;
   auto lane_idx = cuda::ptx::get_sreg_laneid();
@@ -50,7 +50,7 @@ XGBOOST_DEV_INLINE GradientPairInt64 SumBins(GradientPairInt64 const *hist, bst_
        i += dh::WarpThreads()) {
     local += LoadGpair(hist + (sorted_idx ? sorted_idx[i] : i));
   }
-  return SumT{storage}.Sum(local);
+  return SumT{*storage}.Sum(local);
 }
 
 /**
@@ -125,7 +125,7 @@ struct EvaluateSplitAgent {
   __device__ void SumCategories() {
     auto lane_idx = cuda::ptx::get_sreg_laneid();
     for (bst_target_t t = 0; t < this->Targets(); ++t) {
-      auto total = SumBins(this->Histogram(t), begin, end, storage->sum);
+      auto total = SumBins(this->Histogram(t), begin, end, &storage->sum);
       if (lane_idx == 0) {
         feature_sums[t] = total;
       }
@@ -262,7 +262,7 @@ __global__ __launch_bounds__(dh::WarpThreads()) void EvaluateSplitsKernel(
   __shared__ typename Enumerator::TempStorage storage;
   DeviceSplitCandidate best;
 
-  auto const lane = cuda::ptx::get_sreg_laneid();
+  auto const lane_idx = cuda::ptx::get_sreg_laneid();
   auto n_features = shared.max_active_feature;
   std::size_t nidx_in_set = blockIdx.x / n_features;
   auto const &node = nodes[nidx_in_set];
@@ -273,34 +273,36 @@ __global__ __launch_bounds__(dh::WarpThreads()) void EvaluateSplitsKernel(
   }
   // Features are sampled, some blocks may not have any feature to work on.
   auto fidx_in_set = blockIdx.x % n_features;
-  if (fidx_in_set < node.feature_set.size()) {
-    auto fidx = node.feature_set[fidx_in_set];
-    auto n_targets = kTargets == common::dynamic_extent ? shared.Targets() : kTargets;
-    auto feature_sums =
-        scan_sums.subspan(static_cast<std::size_t>(blockIdx.x) * n_targets, n_targets);
-
-    Enumerator enumerator{node,         shared,   evaluator, fidx, node_sorted_idx.data(),
-                          feature_sums, &storage, &best};
-    switch (shared.FeatSplitKind(fidx)) {
-      case SplitKind::kPartition: {
-        enumerator.Partition();
-        break;
-      }
-      case SplitKind::kOneHot: {
-        enumerator.OneHot();
-        break;
-      }
-      case SplitKind::kNumerical: {
-        enumerator.Numerical();
-        break;
-      }
+  if (fidx_in_set >= node.feature_set.size()) {
+    if (lane_idx == 0) {
+      out[blockIdx.x] = best;
     }
-    if (lane == 0) {
-      // Both scores are accumulated in double before their difference is stored in float.
-      best.loss_chg = ThresholdLossChange(best.loss_chg, enumerator.parent_gain, n_targets);
+    return;
+  }
+
+  auto fidx = node.feature_set[fidx_in_set];
+  auto n_targets = kTargets == common::dynamic_extent ? shared.Targets() : kTargets;
+  auto feature_sums =
+      scan_sums.subspan(static_cast<std::size_t>(blockIdx.x) * n_targets, n_targets);
+
+  Enumerator enumerator{node,         shared,   evaluator, fidx, node_sorted_idx.data(),
+                        feature_sums, &storage, &best};
+  switch (shared.FeatSplitKind(fidx)) {
+    case SplitKind::kPartition: {
+      enumerator.Partition();
+      break;
+    }
+    case SplitKind::kOneHot: {
+      enumerator.OneHot();
+      break;
+    }
+    case SplitKind::kNumerical: {
+      enumerator.Numerical();
+      break;
     }
   }
-  if (lane == 0) {
+  if (lane_idx == 0) {
+    best.loss_chg = ThresholdLossChange(best.loss_chg, enumerator.parent_gain, n_targets);
     out[blockIdx.x] = best;
   }
 }
@@ -328,7 +330,7 @@ __device__ void RestoreBest(EvaluateSplitInputs const &input, bst_bin_t n_bins_p
 
   for (std::size_t t = warp_idx; t < sums.size(); t += kWarps) {
     auto hist = input.histogram.data() + t * n_bins_per_targets;
-    auto sum = SumBins(hist, begin, end, storage[warp_idx], sorted_idx);
+    auto sum = SumBins(hist, begin, end, &storage[warp_idx], sorted_idx);
     if (lane_idx == 0) {
       if (split.kind == SplitKind::kOneHot && split.dir == kRightDir) {
         // The left child receives every observed category except the selected one.

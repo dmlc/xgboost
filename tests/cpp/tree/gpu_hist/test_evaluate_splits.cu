@@ -1,7 +1,6 @@
 /**
  * Copyright 2020-2026, XGBoost contributors
  */
-#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>  // for any_of, max_element
@@ -443,64 +442,45 @@ TrainParam MultiTargetParam(Args args = {}) {
   param.UpdateAllowUnknown(args);
   return param;
 }
-
-Node MultiTargetDenseNode() {
-  // Two targets for a single feature with 4 bins. The comments are the left/right sums for
-  // each split point.
-  return {0,
-          std::vector<GradientPairPrecise>{{56, 40}, {96, 128}},
-          {
-              // First target, 0/0, 56/40
-              {8, 4},    // 8/4, 48/36
-              {12, 8},   // 20/12, 36/28
-              {16, 12},  // 36/24, 20/16
-              {20, 16},  // 56/40, 0/0
-              // Second target, 0/0, 96/128
-              {11, 13},  // 11/13, 85/115
-              {19, 29},  // 30/42, 66/86
-              {27, 45},  // 57/87, 39/41
-              {39, 41},  // 96/128, 0/0
-          }};
-}
 }  // anonymous namespace
 
 TEST(GpuHist, MultiTargetDense) {
   auto ctx = MakeCUDACtx(0);
-  // The best one-hot split isolates category 3, which is the same partition as the best
-  // numerical split.
-  for (bool is_cat : {false, true}) {
-    auto param = MultiTargetParam(Args{{"max_cat_to_onehot", "100"}});
-    std::vector<FeatureType> ft;
-    std::vector<float> cut_values{.0f, .1f, .2f, .3f};
-    if (is_cat) {
-      ft = {kCat};
-      cut_values = {0.0f, 1.0f, 2.0f, 3.0f};
-    }
-    EvalHelper eval{&ctx, param, {0, 4}, cut_values, ft, 2};
-    auto r = eval.EvaluateOne(MultiTargetDenseNode(), {0});
-    ASSERT_EQ(r.entry.split.kind, is_cat ? SplitKind::kOneHot : SplitKind::kNumerical);
-    ASSERT_NEAR(r.entry.split.loss_chg, 3.04239, 1e-5);
-    // No missing value, only the forward pass is performed.
-    ASSERT_EQ(r.entry.split.dir, is_cat ? kLeftDir : kRightDir);
-    if (is_cat) {
-      ASSERT_TRUE(std::isnan(r.entry.fvalue));
-      ASSERT_EQ(r.entry.split.bin, 3);
-      ASSERT_EQ(r.cats, std::bitset<32>("00010000000000000000000000000000"));
+  constexpr bst_target_t kTargets = 2;
+  // Target gradients are [4, 0, -4] and [0, -4, 4]. Only bin 2 separates the positive
+  // and negative gradients for both targets when it is isolated.
+  Node node{0, {{0, 4}, {0, 4}}, {{4, 1}, {0, 1}, {-4, 2}, {0, 1}, {-4, 1}, {4, 2}}};
+  for (auto type : {FeatureType::kNumerical, kCat}) {
+    EvalHelper eval{&ctx, MultiTargetParam(), {0, 3}, {0, 1, 2}, {type}, kTargets};
+    auto r = eval.EvaluateOne(node, {0}, /*is_dense=*/true);
+    if (type == kCat) {
+      ASSERT_EQ(r.entry.split.kind, SplitKind::kOneHot);
+      EXPECT_EQ(r.entry.split.dir, kLeftDir);
+      EXPECT_EQ(r.entry.split.bin, 2);
+      EXPECT_EQ(r.cats, std::bitset<32>(0x80000000u >> 2));
+      EXPECT_TRUE(std::isnan(r.entry.fvalue));
     } else {
-      ASSERT_EQ(r.entry.fvalue, .2f);
+      ASSERT_EQ(r.entry.split.kind, SplitKind::kNumerical);
+      EXPECT_EQ(r.entry.split.dir, kRightDir);
+      EXPECT_EQ(r.entry.fvalue, 1);
     }
-    ASSERT_EQ(r.left_sum, eval.ToFixed({{36, 24}, {57, 87}}));
-    ASSERT_EQ(r.right_sum, eval.ToFixed({{20, 16}, {39, 41}}));
-    ASSERT_EQ(r.base_weight, (std::vector<float>{-1.4, -0.75}));
-    ASSERT_THAT(r.left_weight, ::testing::Pointwise(::testing::FloatNear(1e-5), {-1.5, -0.655172}));
-    ASSERT_THAT(r.right_weight,
-                ::testing::Pointwise(::testing::FloatNear(1e-5), {-1.25, -0.951219}));
+    EXPECT_EQ(r.left_sum, eval.ToFixed({{4, 2}, {-4, 2}}));
+    EXPECT_EQ(r.right_sum, eval.ToFixed({{-4, 2}, {4, 2}}));
+    // Weight = -G/H. The parent scores zero and each leaf scores G^2/H per target.
+    EXPECT_EQ(r.base_weight, (std::vector<float>{0, 0}));
+    EXPECT_EQ(r.left_weight, (std::vector<float>{-2, 2}));
+    EXPECT_EQ(r.right_weight, (std::vector<float>{2, -2}));
+    constexpr float leaf_score = 4.0f * 4.0f / 2.0f;
+    EXPECT_EQ(r.entry.split.loss_chg, 2 * kTargets * leaf_score);
   }
 
-  auto param = MultiTargetParam(Args{{"reg_alpha", "0.1"}, {"max_delta_step", "1.45"}});
-  EvalHelper eval{&ctx, param, {0, 4}, {.0f, .1f, .2f, .3f}, {}, 2};
-  auto r = eval.EvaluateOne(MultiTargetDenseNode(), {0});
-  ASSERT_NEAR(r.entry.split.loss_chg, 2.55177, 1e-5);
+  auto param = MultiTargetParam(Args{{"reg_alpha", "1"}, {"max_delta_step", "1"}});
+  EvalHelper eval{&ctx, param, {0, 3}, {0, 1, 2}, {}, kTargets};
+  auto r = eval.EvaluateOne(node, {0}, /*is_dense=*/true);
+  // L1 shrinks |w| from 2 to 1.5, then the step limit clips it to 1. Each leaf scores
+  // 2*|G| - H - 2*alpha per target at that weight.
+  float clipped_leaf_score = 2 * 4 - 2 - 2 * param.reg_alpha;
+  EXPECT_EQ(r.entry.split.loss_chg, 2 * kTargets * clipped_leaf_score);
 }
 
 TEST(GpuHist, MultiTargetPartition) {
