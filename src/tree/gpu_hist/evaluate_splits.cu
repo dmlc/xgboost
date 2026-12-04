@@ -14,7 +14,6 @@
 #include <cuda/std/cmath>              // for isfinite
 #include <cuda/std/functional>         // for plus
 #include <limits>                      // for numeric_limits
-#include <type_traits>                 // for integral_constant
 
 #include "../../common/categorical.h"     // for CatBitField, UseOneHot
 #include "../../common/cuda_context.cuh"  // for CUDAContext
@@ -256,7 +255,7 @@ struct EvaluateSplitAgent {
 
 // This kernel uses block_size == warp_size. Each thread has a large amount of work, and
 // with a single warp, synchronisation is performed with warp intrinsics.
-template <std::size_t kTargets, bool kHasCategorical>
+template <std::size_t kTargets>
 __global__ __launch_bounds__(dh::WarpThreads()) void EvaluateSplitsKernel(
     common::Span<EvaluateSplitInputs const> nodes, EvaluateSplitSharedInputs shared,
     common::Span<bst_bin_t const> sorted_idx, TreeEvaluator::SplitEvaluator<EvalParam> evaluator,
@@ -285,7 +284,7 @@ __global__ __launch_bounds__(dh::WarpThreads()) void EvaluateSplitsKernel(
     Enumerator enumerator{node,  shared,          evaluator, fidx, node_sorted_idx,
                           carry, feature_scratch, &storage,  &best};
 
-    if (kHasCategorical && shared.IsCategorical(fidx)) {
+    if (shared.IsCategorical(fidx)) {
       if (shared.IsPartition(fidx)) {
         enumerator.template Run<SplitKind::kPartition>();
       } else {
@@ -511,26 +510,13 @@ void GPUHistEvaluator::EvaluateSplits(Context const *ctx,
   dh::CachingDeviceUVector<DeviceSplitCandidate> d_splits(n_blocks);
   this->scratch_.clear();
   this->scratch_.resize(n_blocks * n_targets);
-  auto launch = [&](auto targets, auto has_cat) {
-    auto kernel = EvaluateSplitsKernel<decltype(targets)::value, decltype(has_cat)::value>;
-    CHECK_LE(n_blocks, std::numeric_limits<std::uint32_t>::max());
-    dh::LaunchKernel{static_cast<std::uint32_t>(n_blocks), dh::WarpThreads(), 0,  // NOLINT
-                     ctx->CUDACtx()->Stream()}(kernel, d_inputs, shared_inputs, d_sorted_idx,
-                                               evaluator, dh::ToSpan(this->scratch_),
-                                               dh::ToSpan(d_splits));
-  };
-  auto dispatch = [&](auto targets) {
-    if (shared_inputs.cat_storage_size > 0) {
-      launch(targets, std::true_type{});
-    } else {
-      launch(targets, std::false_type{});
-    }
-  };
-  if (n_targets == 1) {
-    dispatch(std::integral_constant<std::size_t, 1>{});
-  } else {
-    dispatch(std::integral_constant<std::size_t, common::dynamic_extent>{});
-  }
+  auto kernel =
+      n_targets == 1 ? EvaluateSplitsKernel<1> : EvaluateSplitsKernel<common::dynamic_extent>;
+  CHECK_LE(n_blocks, std::numeric_limits<std::uint32_t>::max());
+  dh::LaunchKernel{static_cast<std::uint32_t>(n_blocks), dh::WarpThreads(), 0,  // NOLINT
+                   ctx->CUDACtx()->Stream()}(kernel, d_inputs, shared_inputs, d_sorted_idx,
+                                             evaluator, dh::ToSpan(this->scratch_),
+                                             dh::ToSpan(d_splits));
 
   // Find the best split for each node, then calculate and persist weights and categories.
   constexpr std::int32_t kFinalizeThreads = 1024;
