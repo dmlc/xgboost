@@ -4,13 +4,15 @@
 #ifndef XGBOOST_TREE_HIST_EVALUATE_SPLITS_H_
 #define XGBOOST_TREE_HIST_EVALUATE_SPLITS_H_
 
-#include <algorithm>  // for copy
+#include <algorithm>  // for copy, equal
 #include <array>      // for array
+#include <cmath>      // for isinf
 #include <cstddef>    // for size_t
+#include <cstdint>    // for uint32_t
 #include <limits>     // for numeric_limits
 #include <memory>     // for shared_ptr
 #include <numeric>    // for iota
-#include <utility>    // for move
+#include <utility>    // for move, pair
 #include <vector>     // for vector
 
 #include "../../common/categorical.h"  // for CatBitField
@@ -43,6 +45,102 @@ class HistEvaluator {
   Context const *ctx_;
 
  private:
+  /**
+   * @brief The first and the one-past-last bin of a feature in scan order. Use int to allow for
+   *        the value -1.
+   */
+  template <bst_bin_t d_step>
+  static std::pair<bst_bin_t, bst_bin_t> ScanRange(std::vector<std::uint32_t> const &cut_ptr,
+                                                   bst_feature_t fidx) {
+    if (d_step > 0) {
+      return {static_cast<bst_bin_t>(cut_ptr[fidx]), static_cast<bst_bin_t>(cut_ptr[fidx + 1])};
+    }
+    return {static_cast<bst_bin_t>(cut_ptr[fidx + 1]) - 1,
+            static_cast<bst_bin_t>(cut_ptr[fidx]) - 1};
+  }
+
+  /**
+   * @brief Scan the numeric split values of one feature for a single target.
+   *
+   * Gives the same result as the multi-target scan in @ref EnumerateSplitImpl, but keeps the
+   * running sums and the best candidate in scalars and writes `p_best` at most once. The
+   * candidates are compared as in SplitEntryContainer::NeedReplace.
+   */
+  template <bst_bin_t d_step>
+  bool ScanSingleTarget(common::HistogramCuts const &cut, bst_feature_t fidx,
+                        common::ConstGHistRow hist, GradientPairPrecise const &parent_sum,
+                        double parent_gain, bst_node_t nidx,
+                        TreeEvaluator::SplitEvaluator<TrainParam> const &evaluator,
+                        SplitEntryT *p_best) const {
+    auto const &cut_ptr = cut.Ptrs();
+    auto const &cut_val = cut.Values();
+    auto const &param = *param_;
+    auto [ibegin, iend] = ScanRange<d_step>(cut_ptr, fidx);
+    // The best candidate so far.
+    float best_loss = p_best->loss_chg;
+    bst_feature_t best_index = p_best->SplitIndex();
+    bool replaced = false;
+    float best_split_value = 0.0f;
+    GradientPairPrecise best_left;
+    GradientPairPrecise best_right;
+    GradientPairPrecise left_sum;
+    GradientPairPrecise right_sum;
+    for (bst_bin_t i = ibegin; i != iend; i += d_step) {
+      auto const &bin = hist[i];
+      // Keep the first threshold. Later empty bins repeat the previous candidate's statistics,
+      // and equal gains retain the first threshold within this feature in either scan direction.
+      if (i != ibegin && bin.GetGrad() == 0.0 && bin.GetHess() == 0.0) {
+        continue;
+      }
+      left_sum += bin;
+      right_sum = parent_sum - left_sum;
+      // The scanned side is the left child of a forward scan and the right child of a backward
+      // scan.
+      auto const &l = d_step > 0 ? left_sum : right_sum;
+      auto const &r = d_step > 0 ? right_sum : left_sum;
+      // The vector SplitEvaluator::CalcSplitGain for one target.
+      double gain = 0.0;
+      gain += evaluator.CalcTargetSplitGain(param, nidx, fidx, 0, true, l, r);
+      if (!IsValidSplit(param, l.GetHess(), r.GetHess())) {
+        gain = -std::numeric_limits<double>::infinity();
+      }
+      auto const loss_chg = static_cast<float>(gain - parent_gain);
+      // SplitEntryContainer::NeedReplace
+      bool const better = !std::isinf(loss_chg) &&
+                          (best_index <= fidx ? loss_chg > best_loss : !(best_loss > loss_chg));
+      if (better) {
+        best_loss = loss_chg;
+        best_index = fidx;
+        replaced = true;
+        if (d_step > 0) {
+          // forward enumeration: split at right bound of each bin
+          best_split_value = cut_val[i];
+        } else {
+          // backward enumeration: split at left bound of each bin
+          best_split_value = common::HistogramCuts::NumericBinLowerBound(cut_ptr, cut_val, fidx, i);
+        }
+        best_left = l;
+        best_right = r;
+      }
+    }
+    if (replaced) {
+      // Every replacement passed NeedReplace, so this update succeeds.
+      bool const updated =
+          p_best->Update(best_loss, fidx, best_split_value, d_step == -1, false,
+                         linalg::MakeVec(&best_left, 1), linalg::MakeVec(&best_right, 1));
+      CHECK(updated);
+    }
+    if (!p_best->is_cat) {
+      p_best->cat_bits.clear();
+    }
+    // If the sum of the statistics of non-missing values in the node equals the sum of all
+    // values, there are no missing values. Doesn't handle floating-point error well.
+    if (d_step == +1) {
+      return !(left_sum == parent_sum);
+    }
+    return false;
+  }
+
   // Enumerate/Scan the split values of specific feature
   template <bst_bin_t d_step, bool kSingleTarget>
   bool EnumerateSplitImpl(common::HistogramCuts const &cut, bst_feature_t fidx,
@@ -53,41 +151,28 @@ class HistEvaluator {
                           SplitEntryT *p_best) const {
     static_assert(d_step == +1 || d_step == -1, "Invalid step.");
     auto const &cut_ptr = cut.Ptrs();
-    auto const &cut_val = cut.Values();
     CHECK_LE(cut_ptr[fidx], static_cast<uint32_t>(std::numeric_limits<bst_bin_t>::max()));
     CHECK_LE(cut_ptr[fidx + 1], static_cast<uint32_t>(std::numeric_limits<bst_bin_t>::max()));
 
-    auto scan = [&](auto &sums) {
-      // Construct views here to keep the one-target extent visible to the compiler.
-      auto [left_sum, right_sum] = [&] {
-        if constexpr (kSingleTarget) {
-          return std::make_pair(linalg::MakeVec(sums.data(), 1),
-                                linalg::MakeVec(sums.data() + 1, 1));
-        } else {
-          return std::make_pair(sums.Slice(0, linalg::All()), sums.Slice(1, linalg::All()));
-        }
-      }();
-      auto n_split_targets = kSingleTarget ? 1 : hist.size();
-      // ibegin, iend: smallest/largest cut points for feature fid use int to allow for
-      // value -1
-      bst_bin_t ibegin, iend;
-      if (d_step > 0) {
-        ibegin = static_cast<bst_bin_t>(cut_ptr[fidx]);
-        iend = static_cast<bst_bin_t>(cut_ptr[fidx + 1]);
-      } else {
-        ibegin = static_cast<bst_bin_t>(cut_ptr[fidx + 1]) - 1;
-        iend = static_cast<bst_bin_t>(cut_ptr[fidx]) - 1;
-      }
+    if constexpr (kSingleTarget) {
+      return this->ScanSingleTarget<d_step>(cut, fidx, hist[0], parent_sum(0), parent_gain, nidx,
+                                            evaluator, p_best);
+    } else {
+      auto const &cut_val = cut.Values();
+      // Keep hot writes off cache lines shared with neighboring allocations, which can hold
+      // another worker's candidate gradients. Pad both ends so alignment and target count
+      // don't affect isolation.
+      constexpr std::size_t kCacheLine = 64;
+      auto const kPadding = common::DivRoundUp(kCacheLine, sizeof(GradientPairPrecise));
+      std::vector<GradientPairPrecise> storage(2 * hist.size() + 2 * kPadding);
+      auto sums = linalg::MakeTensorView(
+          ctx_, common::Span<GradientPairPrecise>{storage.data() + kPadding, 2 * hist.size()}, 2,
+          hist.size());
+      auto left_sum = sums.Slice(0, linalg::All());
+      auto right_sum = sums.Slice(1, linalg::All());
+      auto n_split_targets = hist.size();
+      auto [ibegin, iend] = ScanRange<d_step>(cut_ptr, fidx);
       for (bst_bin_t i = ibegin; i != iend; i += d_step) {
-        if constexpr (kSingleTarget) {
-          auto const &bin = hist[0][i];
-          // Keep the first threshold. Later empty bins repeat the previous candidate's
-          // statistics, and equal gains retain the first threshold within this feature
-          // in either scan direction.
-          if (i != ibegin && bin.GetGrad() == 0.0 && bin.GetHess() == 0.0) {
-            continue;
-          }
-        }
         for (bst_target_t t = 0; t < n_split_targets; ++t) {
           auto t_hist = hist[t];
           auto t_p = parent_sum(t);
@@ -122,22 +207,6 @@ class HistEvaluator {
                            linalg::cbegin(parent_sum));
       }
       return false;
-    };
-
-    if constexpr (kSingleTarget) {
-      std::array<GradientPairPrecise, 2> sums{};
-      return scan(sums);
-    } else {
-      // Keep hot writes off cache lines shared with neighboring allocations, which can hold
-      // another worker's candidate gradients. Pad both ends so alignment and target count
-      // don't affect isolation.
-      constexpr std::size_t kCacheLine = 64;
-      auto const kPadding = common::DivRoundUp(kCacheLine, sizeof(GradientPairPrecise));
-      std::vector<GradientPairPrecise> storage(2 * hist.size() + 2 * kPadding);
-      auto sums = linalg::MakeTensorView(
-          ctx_, common::Span<GradientPairPrecise>{storage.data() + kPadding, 2 * hist.size()}, 2,
-          hist.size());
-      return scan(sums);
     }
   }
 

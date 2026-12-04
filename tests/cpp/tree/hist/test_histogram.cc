@@ -11,7 +11,7 @@
 #include <xgboost/span.h>                // for Span, operator!=
 #include <xgboost/tree_model.h>          // for RegTree
 
-#include <algorithm>  // for max
+#include <algorithm>  // for max, fill, shuffle
 #include <cmath>      // for nextafter
 #include <cstddef>    // for size_t
 #include <cstdint>    // for int32_t, uint32_t
@@ -19,9 +19,14 @@
 #include <limits>     // for numeric_limits
 #include <memory>     // for shared_ptr, allocator, unique_ptr
 #include <numeric>    // for iota, accumulate
+#include <optional>   // for optional, nullopt
+#include <random>     // for mt19937
+#include <string>     // for to_string
+#include <utility>    // for as_const
 #include <vector>     // for vector
 
 #include "../../../../src/collective/communicator-inl.h"  // for GetRank, GetWorldSize
+#include "../../../../src/common/cache_manager.h"         // for CacheManager
 #include "../../../../src/common/hist_util.h"             // for GHistRow, HistogramCuts, Sketch...
 #include "../../../../src/common/ref_resource_view.h"     // for RefResourceView
 #include "../../../../src/common/row_set.h"               // for RowSetCollection
@@ -625,6 +630,351 @@ TEST(CPUHistogram, ExternalMemory) {
   sparse_thresh = std::numeric_limits<float>::quiet_NaN();
   TestHistogramExternalMemory(&ctx, {kBins, sparse_thresh}, false, false);
   TestHistogramExternalMemory(&ctx, {kBins, sparse_thresh}, false, true);
+}
+
+namespace {
+using NodeHists = std::vector<std::vector<GradientPairPrecise>>;
+
+// Copy rows [begin, end) of `src` into a page; drop some entries to make it sparse.
+SparsePage SlicePage(HostSparsePageView const &src, bst_idx_t begin, bst_idx_t end, bool sparse) {
+  SparsePage page;
+  auto &offset = page.offset.HostVector();
+  auto &data = page.data.HostVector();
+  for (auto i = begin; i < end; ++i) {
+    auto row = src[i];
+    for (std::size_t j = 0; j < row.size(); ++j) {
+      if (!sparse || j % 3 != 1) {
+        data.push_back(row[j]);
+      }
+    }
+    offset.push_back(data.size());
+  }
+  page.SetBaseRowId(begin);
+  return page;
+}
+
+// Sum the gradients of each node's rows into its bins, one row at a time.
+NodeHists NaiveHist(std::vector<std::unique_ptr<GHistIndexMatrix>> const &pages,
+                    std::vector<common::RowSetCollection> const &rows,
+                    std::vector<bst_node_t> const &nodes, std::vector<GradientPair> const &gpair) {
+  NodeHists out(nodes.size(), std::vector<GradientPairPrecise>(pages.front()->cut.TotalBins()));
+  for (std::size_t p = 0; p < pages.size(); ++p) {
+    auto const &page = *pages[p];
+    for (std::size_t k = 0; k < nodes.size(); ++k) {
+      for (auto ridx : rows[p][nodes[k]]) {
+        auto r = ridx - page.base_rowid;
+        for (auto i = page.row_ptr[r]; i < page.row_ptr[r + 1]; ++i) {
+          out[k][page.index[i]] += GradientPairPrecise{gpair[ridx]};
+        }
+      }
+    }
+  }
+  return out;
+}
+
+NodeHists BuildNodeHists(Context const *ctx, std::optional<bool> by_feature,
+                         std::vector<std::unique_ptr<GHistIndexMatrix>> const &pages,
+                         std::vector<common::RowSetCollection> const &rows,
+                         std::vector<bst_node_t> const &nodes,
+                         std::vector<GradientPair> const &gpair, bool is_distributed = false) {
+  HistogramBuilder builder;
+  HistMakerTrainParam hist_param;
+  builder.Reset(ctx, pages.front()->cut.TotalBins(), BatchParam{}, is_distributed, &hist_param);
+  builder.ForceFeatureRanges(by_feature);
+  RegTree tree;
+  auto nodes_to_build = nodes;
+  std::vector<bst_node_t> nodes_to_sub;
+  builder.AddHistRows(tree.HostScView(), &nodes_to_build, &nodes_to_sub, false);
+  // Stale values that the build must overwrite.
+  for (auto nidx : nodes) {
+    auto hist = builder.Histogram()[nidx];
+    std::fill(hist.begin(), hist.end(), GradientPairPrecise{1e3, 1e3});
+  }
+
+  std::vector<std::size_t> max_rows(nodes.size(), 0);
+  for (auto const &page_rows : rows) {
+    for (std::size_t k = 0; k < nodes.size(); ++k) {
+      max_rows[k] = std::max(max_rows[k], page_rows[nodes[k]].Size());
+    }
+  }
+  // Small row blocks, so that the row mode uses several threads per node.
+  common::BlockedSpace2d space{nodes.size(), [&](std::size_t k) { return max_rows[k]; }, 8};
+  for (std::size_t p = 0; p < pages.size(); ++p) {
+    builder.BuildHist(p, space, *pages[p], rows[p], nodes,
+                      linalg::MakeTensorView(ctx, gpair, gpair.size()), false);
+  }
+  builder.SyncHistogram(ctx, tree.HostScView(), nodes, {});
+
+  NodeHists out;
+  for (auto nidx : nodes) {
+    auto hist = builder.Histogram()[nidx];
+    out.emplace_back(hist.cbegin(), hist.cend());
+  }
+  return out;
+}
+
+void CheckNodeHists(NodeHists const &expected, NodeHists const &actual) {
+  ASSERT_EQ(expected.size(), actual.size());
+  for (std::size_t k = 0; k < expected.size(); ++k) {
+    ASSERT_EQ(expected[k].size(), actual[k].size());
+    for (std::size_t i = 0; i < expected[k].size(); ++i) {
+      ASSERT_NEAR(expected[k][i].GetGrad(), actual[k][i].GetGrad(), 1e-6) << k << " " << i;
+      ASSERT_NEAR(expected[k][i].GetHess(), actual[k][i].GetHess(), 1e-6) << k << " " << i;
+    }
+  }
+}
+
+// One page per element of `dense_pages`; a sparse page drops a third of its entries.
+void TestFeatureRanges(bst_bin_t max_bin, std::vector<bool> const &dense_pages) {
+  bst_idx_t constexpr kRowsPerPage = 700;
+  bst_feature_t constexpr kCols = 8;
+  bst_idx_t const n_rows = kRowsPerPage * dense_pages.size();
+  Context ctx;
+  ctx.Init(Args{{"nthread", "16"}});
+
+  auto p_fmat = RandomDataGenerator{n_rows, kCols, 0.0}.Seed(5).GenerateDMatrix();
+  auto cuts = common::SketchOnDMatrix(&ctx, p_fmat.get(), max_bin);
+  auto const &src = *p_fmat->GetBatches<SparsePage>().begin();
+  auto src_view = src.GetView();
+
+  std::vector<std::unique_ptr<GHistIndexMatrix>> pages;
+  std::vector<common::RowSetCollection> rows(dense_pages.size());
+  std::mt19937 rng{3};
+  for (std::size_t p = 0; p < dense_pages.size(); ++p) {
+    auto begin = p * kRowsPerPage;
+    auto page = SlicePage(src_view, begin, begin + kRowsPerPage, !dense_pages[p]);
+    pages.emplace_back(std::make_unique<GHistIndexMatrix>(
+        &ctx, page, common::Span<FeatureType const>{}, cuts, max_bin, dense_pages[p],
+        std::numeric_limits<double>::quiet_NaN()));
+    ASSERT_EQ(pages.back()->IsDense(), dense_pages[p]);
+    if (dense_pages[p]) {
+      ASSERT_EQ(pages.back()->index.GetBinTypeSize(),
+                max_bin > 256 ? common::kUint16BinsTypeSize : common::kUint8BinsTypeSize);
+    }
+
+    // Node 3 has a few rows (none on page 1), node 4 many, node 5 none.
+    auto &page_rows = rows[p];
+    auto &ridx = *page_rows.Data();
+    ridx.resize(kRowsPerPage);
+    std::iota(ridx.begin(), ridx.end(), begin);
+    std::shuffle(ridx.begin(), ridx.end(), rng);
+    page_rows.Init();
+    bst_idx_t n_left = kRowsPerPage / 2, n_small = p == 1 ? 0 : 5;
+    page_rows.AddSplit(0, 1, 2, n_left, kRowsPerPage - n_left);
+    page_rows.AddSplit(1, 3, 4, n_small, n_left - n_small);
+    page_rows.AddSplit(2, 5, 6, 0, kRowsPerPage - n_left);
+  }
+  std::vector<bst_node_t> nodes{3, 4, 5, 6};
+
+  auto h_gpair = GenerateRandomGradients(n_rows, -1.0f, 1.0f).HostVector();
+
+  // Partial ranges of `BuildHist` add up to the full build and leave the other bins alone.
+  for (std::size_t p = 0; p < pages.size(); ++p) {
+    auto const &page = *pages[p];
+    auto const &cut_ptrs = page.cut.Ptrs();
+    auto const &page_rows = *rows[p].Data();
+    std::vector<GradientPairPrecise> full(page.cut.TotalBins());
+    for (auto ridx : page_rows) {
+      auto r = ridx - page.base_rowid;
+      for (auto i = page.row_ptr[r]; i < page.row_ptr[r + 1]; ++i) {
+        full[page.index[i]] += GradientPairPrecise{h_gpair[ridx]};
+      }
+    }
+    for (auto range :
+         {common::FeatureRange{0, 3}, common::FeatureRange{3, 5}, common::FeatureRange{5, kCols}}) {
+      std::vector<GradientPairPrecise> part(full.size());
+      common::GHistRow hist{part.data(), part.size()};
+      common::Span<bst_idx_t const> span_rows{page_rows};
+      common::Span<GradientPair const> span_gpair{h_gpair};
+      if (page.IsDense()) {
+        common::BuildHist<false>(span_gpair, span_rows, page, hist, false, 1, range);
+      } else {
+        common::BuildHist<true>(span_gpair, span_rows, page, hist, false, 1, range);
+      }
+      for (std::size_t i = 0; i < full.size(); ++i) {
+        bool in_range = i >= cut_ptrs[range.begin] && i < cut_ptrs[range.end];
+        auto expected = in_range ? full[i] : GradientPairPrecise{};
+        ASSERT_NEAR(expected.GetGrad(), part[i].GetGrad(), 1e-6) << p << " " << i;
+        ASSERT_NEAR(expected.GetHess(), part[i].GetHess(), 1e-6) << p << " " << i;
+      }
+    }
+  }
+
+  auto expected = NaiveHist(pages, rows, nodes, h_gpair);
+  for (auto by_feature :
+       {std::optional<bool>{true}, std::optional<bool>{false}, std::optional<bool>{std::nullopt}}) {
+    CheckNodeHists(expected, BuildNodeHists(&ctx, by_feature, pages, rows, nodes, h_gpair));
+  }
+  // Allreduce of one worker.
+  CheckNodeHists(expected, BuildNodeHists(&ctx, true, pages, rows, nodes, h_gpair, true));
+  Context ctx1;
+  ctx1.Init(Args{{"nthread", "1"}});
+  CheckNodeHists(expected, BuildNodeHists(&ctx1, true, pages, rows, nodes, h_gpair));
+}
+}  // anonymous namespace
+
+TEST(CPUHistogram, FeatureRanges) {
+  for (bst_bin_t max_bin : {16, 512}) {
+    TestFeatureRanges(max_bin, {true});
+    TestFeatureRanges(max_bin, {false});
+    TestFeatureRanges(max_bin, {true, true, true});
+    // The mode is chosen on the first page and kept for the others.
+    TestFeatureRanges(max_bin, {true, false, true});
+    TestFeatureRanges(max_bin, {false, true});
+  }
+}
+
+TEST(CPUHistogram, UseFeatureRanges) {
+  bst_feature_t constexpr kCols = 8;
+  bst_bin_t constexpr kBins = 16;
+  Context ctx;
+  ctx.Init(Args{{"nthread", "16"}});
+  if (ctx.Threads() < 2) {
+    GTEST_SKIP() << "Needs more than one thread.";
+  }
+  HistMakerTrainParam hist_param;
+  std::size_t constexpr kL2 = 1 << 20;
+  auto use_feature_ranges = [&](Context const *ctx, bst_idx_t n_rows, float sparsity,
+                                bst_feature_t n_cols = kCols, std::size_t l2_size = kL2) {
+    auto p_fmat = RandomDataGenerator{n_rows, n_cols, sparsity}.GenerateDMatrix();
+    auto const &gidx = *p_fmat->GetBatches<GHistIndexMatrix>(ctx, BatchParam{kBins, 0.5}).begin();
+    common::BlockedSpace2d space{1, [&](std::size_t) { return n_rows; }, 256};
+    HistogramBuilder builder;
+    builder.Reset(ctx, gidx.cut.TotalBins(), BatchParam{kBins, 0.5}, false, &hist_param);
+    return builder.UseFeatureRanges(space, gidx, 1, l2_size);
+  };
+  // A node within one row block would use one thread.
+  ASSERT_TRUE(use_feature_ranges(&ctx, 16, 0.0));
+  // A node with a block per thread already uses every thread.
+  ASSERT_FALSE(use_feature_ranges(&ctx, 4096, 0.0));
+  ASSERT_FALSE(use_feature_ranges(&ctx, 16, 0.3));
+  ASSERT_FALSE(use_feature_ranges(&ctx, 16, 0.0, 1));
+  // The rows of the node (8 bin indices, a gradient and a row index each) must fit in L2.
+  std::size_t constexpr kRowBytes = kCols + sizeof(GradientPair) + sizeof(bst_idx_t);
+  ASSERT_TRUE(use_feature_ranges(&ctx, 16, 0.0, kCols, 16 * kRowBytes));
+  ASSERT_FALSE(use_feature_ranges(&ctx, 16, 0.0, kCols, 16 * kRowBytes - 1));
+  Context ctx1;
+  ctx1.Init(Args{{"nthread", "1"}});
+  ASSERT_FALSE(use_feature_ranges(&ctx1, 16, 0.0));
+}
+
+TEST(CPUHistogram, DistributedFeatureRanges) {
+  collective::TestDistributedGlobal(2, [] {
+    bst_idx_t constexpr kRows = 600;
+    bst_feature_t constexpr kCols = 8;
+    bst_bin_t constexpr kBins = 16;
+    Context ctx;
+    ctx.Init(Args{{"nthread", "4"}});
+    auto p_fmat = RandomDataGenerator{kRows, kCols, 0.0}.Seed(5).GenerateDMatrix();
+    auto cuts = common::SketchOnDMatrix(&ctx, p_fmat.get(), kBins);
+    auto const &src = *p_fmat->GetBatches<SparsePage>().begin();
+    std::vector<std::unique_ptr<GHistIndexMatrix>> pages;
+    pages.emplace_back(std::make_unique<GHistIndexMatrix>(
+        &ctx, SlicePage(src.GetView(), 0, kRows, false), common::Span<FeatureType const>{}, cuts,
+        kBins, true, std::numeric_limits<double>::quiet_NaN()));
+
+    // Each worker holds every other row.
+    auto worker_rows = [&](std::int32_t rank) {
+      std::vector<common::RowSetCollection> rows(1);
+      auto &ridx = *rows.front().Data();
+      for (bst_idx_t i = rank; i < kRows; i += 2) {
+        ridx.push_back(i);
+      }
+      rows.front().Init();
+      bst_idx_t n_left = ridx.size() / 3;
+      rows.front().AddSplit(0, 1, 2, n_left, ridx.size() - n_left);
+      return rows;
+    };
+    std::vector<bst_node_t> nodes{1, 2};
+    auto h_gpair = GenerateRandomGradients(kRows, -1.0f, 1.0f).HostVector();
+    auto expected = NaiveHist(pages, worker_rows(0), nodes, h_gpair);
+    auto other = NaiveHist(pages, worker_rows(1), nodes, h_gpair);
+    for (std::size_t k = 0; k < expected.size(); ++k) {
+      for (std::size_t i = 0; i < expected[k].size(); ++i) {
+        expected[k][i] += other[k][i];
+      }
+    }
+    // The workers build in different modes before the allreduce.
+    auto rank = collective::GetRank();
+    auto rows = worker_rows(rank);
+    CheckNodeHists(expected, BuildNodeHists(&ctx, rank == 0, pages, rows, nodes, h_gpair, true));
+    CheckNodeHists(expected, BuildNodeHists(&ctx, rank != 0, pages, rows, nodes, h_gpair, true));
+  });
+}
+
+TEST(CPUHistogram, FeatureRangesMultiTarget) {
+  bst_idx_t constexpr kRows = 64;
+  bst_feature_t constexpr kCols = 10;
+  bst_target_t constexpr kTargets = 2;
+  bst_bin_t constexpr kBins = 16;
+  for (std::int32_t n_threads : {1, 16}) {
+    Context ctx;
+    ctx.Init(Args{{"nthread", std::to_string(n_threads)}});
+    auto p_fmat = RandomDataGenerator{kRows, kCols, 0.0}.Seed(7).GenerateDMatrix();
+    BatchParam batch{kBins, TrainParam::DftSparseThreshold()};
+    auto const &gidx = *p_fmat->GetBatches<GHistIndexMatrix>(&ctx, batch).begin();
+    ASSERT_TRUE(gidx.IsDense());
+    auto h_gpair = GenerateRandomGradients(kRows * kTargets, -1.0f, 1.0f).HostVector();
+    // Column-major, as the updater passes it.
+    linalg::Matrix<GradientPair> gpair_mat{
+        {kRows, static_cast<bst_idx_t>(kTargets)}, ctx.Device(), linalg::Order::kF};
+    auto h_gpair_mat = gpair_mat.HostView();
+    for (bst_idx_t r = 0; r < kRows; ++r) {
+      for (bst_target_t t = 0; t < kTargets; ++t) {
+        h_gpair_mat(r, t) = h_gpair[r * kTargets + t];
+      }
+    }
+    auto gpair = std::as_const(gpair_mat).HostView();
+
+    RegTree tree;
+    MultiHistogramBuilder builder;
+    HistMakerTrainParam hist_param;
+    builder.Reset(&ctx, gidx.cut.TotalBins(), kTargets, batch, false, &hist_param);
+    std::vector<CommonRowPartitioner> partitioners;
+    partitioners.emplace_back(&ctx, kRows, /*base_rowid=*/0);
+
+    CPUExpandEntry best;
+    if (ctx.Threads() > 1) {
+      // Small enough to be built by feature range.
+      HistogramBuilder single;
+      single.Reset(&ctx, gidx.cut.TotalBins(), batch, false, &hist_param);
+      auto space = ConstructHistSpace(partitioners, {best.nid}, gidx,
+                                      common::CacheManager{}.L1Size(), kBins, false);
+      ASSERT_TRUE(single.UseFeatureRanges(space, gidx, 1, common::CacheManager{}.L2Size()));
+    }
+
+    auto check = [&](bst_node_t nidx) {
+      for (bst_target_t t = 0; t < kTargets; ++t) {
+        std::vector<GradientPairPrecise> expected(gidx.cut.TotalBins());
+        for (auto ridx : partitioners.front()[nidx]) {
+          for (auto i = gidx.row_ptr[ridx]; i < gidx.row_ptr[ridx + 1]; ++i) {
+            expected[gidx.index[i]] += GradientPairPrecise{h_gpair[ridx * kTargets + t]};
+          }
+        }
+        auto hist = builder.Histogram(t)[nidx];
+        CheckNodeHists({expected}, {std::vector<GradientPairPrecise>(hist.cbegin(), hist.cend())});
+      }
+    };
+
+    builder.BuildRootHist(p_fmat.get(), tree.HostScView(), partitioners, gpair, best, batch);
+    check(best.nid);
+
+    auto split_cond = gidx.cut.Values()[gidx.cut.Ptrs()[1] + kBins / 2];
+    GradientPairPrecise sum{1.0, 1.0};
+    best.split.Update(1.0f, 1, split_cond, false, false, linalg::MakeVec(&sum, 1),
+                      linalg::MakeVec(&sum, 1));
+    tree.Expand({{best.nid, best.split.SplitIndex(), best.split.split_value, false},
+                 {2.0f, 2.0f},
+                 {1.0f, best.split.left_sum[0].GetHess()},
+                 {1.0f, best.split.right_sum[0].GetHess()},
+                 best.GetLossChange()});
+    std::vector<CPUExpandEntry> valid_candidates{best};
+    partitioners.front().UpdatePosition(&ctx, gidx, valid_candidates, tree.HostScView());
+    builder.BuildHistLeftRight(&ctx, p_fmat.get(), tree.HostScView(), partitioners,
+                               valid_candidates, gpair, batch);
+    check(tree.LeftChild(best.nid));
+    check(tree.RightChild(best.nid));
+  }
 }
 
 namespace {
