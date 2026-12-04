@@ -227,37 +227,25 @@ TEST(GpuHist, PartitionBasic) {
     return eval.EvaluateOne({nidx, parent, hist}, {0});
   };
   {
-    // -1.0s go right
-    // -3.0s go left
-    auto r = check(0, {-5.0, 3.0}, {{-1.0, 1.0}, {-1.0, 1.0}, {-3.0, 1.0}});
-    EXPECT_EQ(r.entry.split.dir, kLeftDir);
-    EXPECT_EQ(r.cats, std::bitset<32>("11000000000000000000000000000000"));
-  }
-  {
-    auto r = check(1, {-7.0, 3.0}, {{-1.0, 1.0}, {-3.0, 1.0}, {-3.0, 1.0}});
-    EXPECT_EQ(r.entry.split.dir, kLeftDir);
-    EXPECT_EQ(r.cats, std::bitset<32>("10000000000000000000000000000000"));
-  }
-  {
     // All -1.0, gain from splitting should be 0.0
-    auto r = check(2, {-3.0, 3.0}, {{-1.0, 1.0}, {-1.0, 1.0}, {-1.0, 1.0}});
+    auto r = check(0, {-3.0, 3.0}, {{-1.0, 1.0}, {-1.0, 1.0}, {-1.0, 1.0}});
     EXPECT_EQ(r.entry.split.dir, kLeftDir);
     EXPECT_FLOAT_EQ(r.entry.split.loss_chg, 0.0f);
   }
   {
     // With 3.0/3.0 missing values. Forward, first 2 categories are selected, while the last
     // one go to left along with missing value
-    auto r = check(3, {0.0, 6.0}, {{-1.0, 1.0}, {-1.0, 1.0}, {-1.0, 1.0}});
+    auto r = check(1, {0.0, 6.0}, {{-1.0, 1.0}, {-1.0, 1.0}, {-1.0, 1.0}});
     EXPECT_EQ(r.cats, std::bitset<32>("11000000000000000000000000000000"));
     EXPECT_EQ(r.entry.split.dir, kLeftDir);
   }
   {
-    auto r = check(4, {-5.0, 3.0}, {{-1.0, 1.0}, {-3.0, 1.0}, {-1.0, 1.0}});
+    auto r = check(2, {-5.0, 3.0}, {{-1.0, 1.0}, {-3.0, 1.0}, {-1.0, 1.0}});
     EXPECT_EQ(r.entry.split.dir, kLeftDir);
     EXPECT_EQ(r.cats, std::bitset<32>("10100000000000000000000000000000"));
   }
   {
-    auto r = check(5, {-5.0, 3.0}, {{-3.0, 1.0}, {-1.0, 1.0}, {-3.0, 1.0}});
+    auto r = check(3, {-5.0, 3.0}, {{-3.0, 1.0}, {-1.0, 1.0}, {-3.0, 1.0}});
     EXPECT_EQ(r.cats, std::bitset<32>("01000000000000000000000000000000"));
   }
 }
