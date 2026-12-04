@@ -513,7 +513,7 @@ TEST(GpuHist, MultiTargetPartition) {
   auto check = [&](GradientPairPrecise missing, DefaultDirection dir, GradientPairPrecise left,
                    GradientPairPrecise right, float expected_gain) {
     SCOPED_TRACE(::testing::Message() << "missing (gradient, Hessian) = " << missing);
-    auto parent = GradientPairPrecise{2, 4} + missing;
+    auto parent = GradientPairPrecise{2, 4} + missing;  // NOLINT
     auto r = eval.EvaluateOne({0, parent, {{0, 0}, {1, 1}, {0, 1}, {0, 1}, {1, 1}}}, {1});
     ASSERT_EQ(r.entry.split.kind, SplitKind::kPartition);
     ASSERT_EQ(r.entry.split.dir, dir);

@@ -110,14 +110,14 @@ struct EvaluateSplitAgent {
 
   // Sum the observed categories once for the one-hot passes.
   __device__ void SumCategories() {
-    auto lane = static_cast<bst_bin_t>(cuda::ptx::get_sreg_laneid());
+    auto lane_idx = static_cast<bst_bin_t>(cuda::ptx::get_sreg_laneid());
     for (bst_target_t t = 0; t < this->Targets(); ++t) {
       GradientPairInt64 local;
-      for (auto i = begin + lane; i < end; i += dh::WarpThreads()) {
+      for (auto i = begin + lane_idx; i < end; i += dh::WarpThreads()) {
         local += LoadGpair(this->Histogram(t) + i);
       }
       auto total = SumT(storage->sum).Sum(local);
-      if (lane == 0) {
+      if (lane_idx == 0) {
         feature_sums[t] = total;
       }
       __syncwarp();
@@ -132,6 +132,21 @@ struct EvaluateSplitAgent {
       }
     }
     return false;
+  }
+
+  // Lane 0 seeds the scan with the preceding tiles' sum and saves the updated sum.
+  [[nodiscard]] __device__ GradientPairInt64 ScanTile(GradientPairInt64 bin, bst_target_t t,
+                                                      bst_bin_t lane_idx) {
+    if (lane_idx == 0) {
+      bin += feature_sums[t];
+    }
+    GradientPairInt64 aggregate;
+    ScanT(storage->scan).InclusiveScan(bin, bin, cuda::std::plus{}, aggregate);
+    __syncwarp();
+    if (lane_idx == 0) {
+      feature_sums[t] = aggregate;
+    }
+    return bin;
   }
 
   /**
@@ -166,23 +181,10 @@ struct EvaluateSplitAgent {
       for (bst_target_t t = 0; t < n_targets; ++t) {
         auto bin =
             bin_idx < limit ? LoadGpair(this->Histogram(t) + bin_offset) : GradientPairInt64{};
-        if constexpr (kKind == SplitKind::kOneHot) {
-          if constexpr (kDir == kRightDir) {
-            auto const observed_sum = feature_sums[t];
-            bin = observed_sum - bin;
-          }
-        } else {
-          auto &prefix = feature_sums[t];
-          // The first lane provides the initial value for the scan
-          if (lane_idx == 0) {
-            bin += prefix;
-          }
-          GradientPairInt64 aggregate;
-          ScanT(storage->scan).InclusiveScan(bin, bin, cuda::std::plus{}, aggregate);
-          __syncwarp();
-          if (lane_idx == 0) {
-            prefix = aggregate;
-          }
+        if constexpr (kKind != SplitKind::kOneHot) {
+          bin = this->ScanTile(bin, t, lane_idx);
+        } else if constexpr (kDir == kRightDir) {
+          bin = feature_sums[t] - bin;
         }
         auto rounding = shared.roundings[t];
         auto child = rounding.ToFloatingPoint(bin);
