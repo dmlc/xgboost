@@ -277,7 +277,7 @@ test_that("early stopping prints the complete evaluation at the best iteration",
         result <- cb$f_after_training(cb$env, list(), NULL, NULL, iteration, metrics[i, ], NULL)
         expect_equal(which(stopped), best + 2L)
         expect_equal(result$best_iteration, begin_iteration + best - 1L)
-        expect_equal(unname(result$best_score), metrics[best, if (maximize) 1L else 2L])
+        expect_equal(result$best_score, metrics[best, if (maximize) 1L else 2L])
         expect_true(result$stopped_by_max_rounds)
         if (verbose) {
           best_line <- output[match("Stopping. Best iteration:", output) + 1L]
@@ -305,9 +305,6 @@ test_that("early stopping prints the stored best state when the metric never imp
       for (i in seq_len(3L)) {
         iteration <- begin_iteration + i - 1L
         metrics <- c("train-rmse" = i, "test-rmse" = Inf)
-        if (i == 3L) {
-          expect_null(cb$env$best_msg)
-        }
         stopped[i] <- cb$f_after_iter(cb$env, list(), NULL, NULL, iteration, metrics)
       }
     })
@@ -316,8 +313,10 @@ test_that("early stopping prints the stored best state when the metric never imp
     expect_equal(result$best_iteration, begin_iteration)
     expect_equal(result$best_score, Inf)
     expect_true(result$stopped_by_max_rounds)
-    expect_equal(cb$env$best_msg, sprintf("[%d]\ttest-rmse:Inf", begin_iteration))
-    expect_equal(output[match("Stopping. Best iteration:", output) + 1L], cb$env$best_msg)
+    expect_equal(
+      output[match("Stopping. Best iteration:", output) + 1L],
+      sprintf("[%d]\ttrain-rmse:1.000000\ttest-rmse:Inf", begin_iteration)
+    )
   }
 })
 
@@ -327,7 +326,7 @@ test_that("early stopping prints standard deviations from the best CV iteration"
   output <- capture.output({
     for (i in seq_len(4L)) {
       values <- c(2, 1, 3, 4)[i]
-      metrics <- rbind("train-rmse" = c(values, values + 0.2), "test-rmse" = c(values, values + 0.4))
+      metrics <- rbind("train-rmse" = c(values, values + i / 10), "test-rmse" = c(values, values + i / 5))
       stopped <- cb$f_after_iter(cb$env, list(), NULL, NULL, i, metrics)
     }
   })
@@ -388,7 +387,7 @@ test_that("verbose AUC early stopping preserves attributes and save_best", {
 
 test_that("verbose early stopping uses the previous best evaluation when resuming", {
   p <- list(
-    objective = "binary:logistic", eval_metric = "auc", eval_metric = "error",
+    objective = "binary:logistic", eval_metric = "auc", eval_metric = "logloss",
     eta = 0, base_score = 0.5, nthread = n_threads
   )
   bst <- xgb.train(
@@ -404,16 +403,17 @@ test_that("verbose early stopping uses the previous best evaluation when resumin
     output <- capture.output({
       resumed <- xgb.train(
         p, dtrain, nrounds = 5, evals = list(test = dtest), xgb_model = previous_model,
-        callbacks = list(xgb.cb.early.stop(3, maximize = TRUE, metric_name = "test-auc"))
+        callbacks = list(xgb.cb.early.stop(3, maximize = FALSE, metric_name = "test-logloss"))
       )
     })
     expect_equal(xgb.attr(resumed, "best_iteration"), 0L)
     expect_equal(xgb.attr(resumed, "best_score"), log$test_auc[1L])
     expect_equal(attributes(resumed)$early_stop$best_iteration, 1L)
     expect_equal(xgb.get.num.boosted.rounds(resumed), 4L)
-    expected <- sprintf("[1]\ttest-auc:%f", log$test_auc[1L])
-    if (keep_history) {
-      expected <- paste0(expected, sprintf("\ttest-error:%f", log$test_error[1L]))
+    expected <- if (keep_history) {
+      sprintf("[1]\ttest-auc:%f\ttest-logloss:%f", log$test_auc[1L], log$test_logloss[1L])
+    } else {
+      sprintf("[1]\tbest_score:%f", log$test_auc[1L])
     }
     expect_equal(output[match("Stopping. Best iteration:", output) + 1L], expected)
   }
@@ -450,8 +450,10 @@ test_that("early stopping replaces the previous best message after a new best wh
     expect_equal(attributes(resumed)$early_stop$best_iteration, 4L)
     expect_true(attributes(resumed)$early_stop$stopped_by_max_rounds)
     expect_equal(xgb.get.num.boosted.rounds(resumed), 6L)
-    expect_equal(cb$env$best_msg, "[4]\ttrain-rmse:1.000000\ttest-rmse:0.800000")
-    expect_equal(output[match("Stopping. Best iteration:", output) + 1L], cb$env$best_msg)
+    expect_equal(
+      output[match("Stopping. Best iteration:", output) + 1L],
+      "[4]\ttrain-rmse:1.000000\ttest-rmse:0.800000"
+    )
   }
 })
 
