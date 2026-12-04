@@ -422,8 +422,8 @@ __global__ __launch_bounds__(kBlockThreads) void FinalizeSplitsKernel(
       cats.Set(split.thresh);
     } else {
       auto f_begin = shared.feature_segments[fidx];
-      auto f_sorted_idx = d_sorted_idx.subspan(nidx_in_set * shared.n_total_bins_per_target + f_begin,
-                                               shared.FeatureBins(fidx));
+      auto f_sorted_idx = d_sorted_idx.subspan(
+          nidx_in_set * shared.n_total_bins_per_target + f_begin, shared.FeatureBins(fidx));
       // Categories at the beginning of the sorted order go to the right.
       auto partition = split.dir == kLeftDir ? split.thresh + 1 : split.thresh;
       for (bst_bin_t i = 0; i < partition; ++i) {
