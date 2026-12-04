@@ -378,15 +378,12 @@ __global__ __launch_bounds__(kBlockThreads) void FinalizeSplitsKernel(
     return;
   }
 
-  auto const &param = shared.param;
-  auto roundings = shared.roundings;
-
   // The base weight is required even when no valid split is found.
   auto base_weight = d_weights.Base(nidx);
   double parent_hess = 0;
   for (bst_target_t t = 0; t < n_targets; ++t) {
-    auto g = roundings[t].ToFloatingPoint(input.parent_sum[t]);
-    base_weight[t] = evaluator.CalcWeight(nidx, t, param, g);
+    auto g = shared.roundings[t].ToFloatingPoint(input.parent_sum[t]);
+    base_weight[t] = evaluator.CalcWeight(nidx, t, shared.param, g);
     parent_hess += g.GetHess();
   }
   GPUExpandEntry entry{nidx, input.depth};
@@ -430,11 +427,11 @@ __global__ __launch_bounds__(kBlockThreads) void FinalizeSplitsKernel(
   auto left_weight = d_weights.Left(nidx);
   auto right_weight = d_weights.Right(nidx);
   for (bst_target_t t = 0; t < n_targets; ++t) {
-    auto child = roundings[t].ToFloatingPoint(split_sum[t]);
-    auto sibling = roundings[t].ToFloatingPoint(input.parent_sum[t] - split_sum[t]);
+    auto child = shared.roundings[t].ToFloatingPoint(split_sum[t]);
+    auto sibling = shared.roundings[t].ToFloatingPoint(input.parent_sum[t] - split_sum[t]);
     auto const &left = split.dir == kRightDir ? child : sibling;
     auto const &right = split.dir == kRightDir ? sibling : child;
-    auto [lw, rw] = evaluator.CalcSplitWeights(param, nidx, fidx, t, left, right);
+    auto [lw, rw] = evaluator.CalcSplitWeights(shared.param, nidx, fidx, t, left, right);
     left_weight[t] = lw;
     right_weight[t] = rw;
     entry.left_hess += left.GetHess();
