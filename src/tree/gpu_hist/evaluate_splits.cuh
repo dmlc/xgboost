@@ -1,5 +1,7 @@
 /**
  * Copyright 2020-2026, XGBoost Contributors
+ *
+ * @brief Split evaluation shared by the scalar and the vector leaf GPU trees.
  */
 #ifndef EVALUATE_SPLITS_CUH_
 #define EVALUATE_SPLITS_CUH_
@@ -44,7 +46,7 @@ struct EvaluateSplitInputs {
   // len == n_targets
   common::Span<GradientPairInt64 const> parent_sum;
   common::Span<bst_feature_t const> feature_set;
-  // Shape: [n_targets, n_total_bins_per_tar]
+  // Shape: [n_targets, n_total_bins_per_target]
   common::Span<GradientPairInt64 const> histogram;
 };
 
@@ -82,6 +84,7 @@ struct EvaluateSplitSharedInputs {
   }
 };
 
+/** @brief Evaluator for both scalar and vector leaves. */
 class GPUHistEvaluator {
  public:
   // Split applied to the tree, with the IDs of the new children.
@@ -126,6 +129,8 @@ class GPUHistEvaluator {
   dh::CachingDeviceUVector<NodeSplit> d_splits_;
   // Persistent buffer for node weights, indexed by node id.
   dh::DeviceUVector<float> node_weights_;
+  // Child sums of the best split for each (node, feature), also used as the scan carry.
+  dh::DeviceUVector<GradientPairInt64> scratch_;
   // Buffer for node gradient sums. Nodes stored in this buffer are valid nodes (exist in
   // the output tree) instead of candidates. Shape: [n_nodes, n_targets]
   dh::DeviceUVector<GradientPairInt64> node_sums_;
