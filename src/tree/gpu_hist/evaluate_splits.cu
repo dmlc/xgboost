@@ -329,6 +329,31 @@ __device__ void RestoreBest(EvaluateSplitInputs const &input, bst_bin_t n_bins_p
   }
 }
 
+// Store the categories routed to the right child of the winning split.
+__device__ void SetCategoricalSplit(EvaluateSplitSharedInputs const &shared,
+                                    GPUExpandEntry const &entry, std::size_t nidx_in_set,
+                                    common::Span<bst_bin_t const> d_sorted_idx,
+                                    common::Span<CatWordT> d_split_cats) {
+  auto size = shared.cat_storage_size;
+  auto node_cats = d_split_cats.subspan(entry.nidx * size, size);
+  thrust::fill_n(thrust::seq, node_cats.data(), node_cats.size(), CatWordT{0});
+  common::CatBitField cats{node_cats};
+  auto const &split = entry.split;
+  if (split.kind == SplitKind::kOneHot) {
+    cats.Set(common::AsCat(shared.feature_values[split.bin]));
+    return;
+  }
+
+  // The sorted prefix includes the winning bin when missing values go left.
+  auto begin = static_cast<bst_bin_t>(shared.feature_segments[entry.findex]);
+  auto n_right = split.bin - begin + (split.dir == kLeftDir);
+  auto right_bins =
+      d_sorted_idx.subspan(nidx_in_set * shared.n_total_bins_per_target + begin, n_right);
+  for (auto bin : right_bins) {
+    cats.Set(common::AsCat(shared.feature_values[bin]));
+  }
+}
+
 // One block for each node. Wide datasets have many candidates per node, a single warp
 // cannot saturate the memory bandwidth.
 template <std::int32_t kBlockThreads>
@@ -337,7 +362,7 @@ __global__ __launch_bounds__(kBlockThreads) void FinalizeSplitsKernel(
     common::Span<bst_bin_t const> d_sorted_idx, TreeEvaluator::SplitEvaluator<EvalParam> evaluator,
     common::Span<DeviceSplitCandidate const> d_splits, GPUHistEvaluator::NodeWeightBuffer d_weights,
     common::Span<GradientPairInt64> d_split_sums, common::Span<CatWordT> d_split_cats,
-    std::size_t cat_storage_size, common::Span<GPUExpandEntry> out_splits) {
+    common::Span<GPUExpandEntry> out_splits) {
   using Key = cub::KeyValuePair<bst_feature_t, float>;
   using SplitMaxT = cub::BlockReduce<Key, kBlockThreads>;
   __shared__ typename SplitMaxT::TempStorage storage;
@@ -401,21 +426,7 @@ __global__ __launch_bounds__(kBlockThreads) void FinalizeSplitsKernel(
   entry.child_sum = split_sum;
   if (split.IsCategorical()) {
     entry.fvalue = std::numeric_limits<float>::quiet_NaN();
-    auto node_cats = d_split_cats.subspan(nidx * cat_storage_size, cat_storage_size);
-    thrust::fill_n(thrust::seq, node_cats.data(), node_cats.size(), CatWordT{0});
-    common::CatBitField cats{node_cats};
-    if (split.kind == SplitKind::kOneHot) {
-      cats.Set(common::AsCat(shared.feature_values[split.bin]));
-    } else {
-      auto f_begin = shared.feature_segments[fidx];
-      auto f_sorted_idx = d_sorted_idx.subspan(
-          nidx_in_set * shared.n_total_bins_per_target + f_begin, shared.FeatureBins(fidx));
-      // Categories at the beginning of the sorted order go to the right.
-      auto partition = split.bin - static_cast<bst_bin_t>(f_begin) + (split.dir == kLeftDir);
-      for (bst_bin_t i = 0; i < partition; ++i) {
-        cats.Set(common::AsCat(shared.feature_values[f_sorted_idx[i]]));
-      }
-    }
+    SetCategoricalSplit(shared, entry, nidx_in_set, d_sorted_idx, d_split_cats);
   } else if (split.dir == kRightDir) {
     entry.fvalue = shared.feature_values[split.bin];
   } else {
@@ -501,7 +512,7 @@ void GPUHistEvaluator::EvaluateSplits(Context const *ctx,
   dh::LaunchKernel{n_nodes, kFinalizeThreads, 0, ctx->CUDACtx()->Stream()}(  // NOLINT
       FinalizeSplitsKernel<kFinalizeThreads>, d_inputs, shared_inputs, d_sorted_idx, evaluator,
       dh::ToSpan(d_splits), this->GetNodeWeights(), dh::ToSpan(this->split_sums_),
-      dh::ToSpan(this->split_cats_), this->node_cat_storage_size_, out_splits);
+      dh::ToSpan(this->split_cats_), out_splits);
 }
 
 void GPUHistEvaluator::CopyToHost(Context const *ctx, bst_node_t first_nidx, bst_node_t last_nidx) {
