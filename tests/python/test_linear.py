@@ -1,4 +1,4 @@
-from typing import Dict
+from typing import Any, Dict
 
 from hypothesis import given, note, settings, strategies
 
@@ -48,7 +48,13 @@ class TestLinear:
         coord_strategy,
     )
     @settings(deadline=None, max_examples=20, print_blob=True)
-    def test_coordinate(self, param, num_rounds, dataset, coord_param):
+    def test_coordinate(
+        self,
+        param: Dict[str, Any],
+        num_rounds: int,
+        dataset: tm.TestDataset,
+        coord_param: Dict[str, Any],
+    ) -> None:
         param["updater"] = "coord_descent"
         param.update(coord_param)
         param = dataset.set_params(param)
@@ -71,8 +77,14 @@ class TestLinear:
     )
     @settings(deadline=None, max_examples=20, print_blob=True)
     def test_coordinate_regularised(
-        self, param, num_rounds, dataset, coord_param, alpha, lambd
-    ):
+        self,
+        param: Dict[str, Any],
+        num_rounds: int,
+        dataset: tm.TestDataset,
+        coord_param: Dict[str, Any],
+        alpha: float,
+        lambd: float,
+    ) -> None:
         param["updater"] = "coord_descent"
         param["alpha"] = alpha
         param["lambda"] = lambd
@@ -86,7 +98,9 @@ class TestLinear:
 
     @given(parameter_strategy, strategies.integers(10, 50), tm.make_dataset_strategy())
     @settings(deadline=None, max_examples=20, print_blob=True)
-    def test_shotgun(self, param, num_rounds, dataset):
+    def test_shotgun(
+        self, param: Dict[str, Any], num_rounds: int, dataset: tm.TestDataset
+    ) -> None:
         param["updater"] = "shotgun"
         param = dataset.set_params(param)
         result = train_result(param, dataset.get_dmat(), num_rounds)["train"][
@@ -109,7 +123,14 @@ class TestLinear:
         strategies.floats(1e-5, 1.0),
     )
     @settings(deadline=None, max_examples=20, print_blob=True)
-    def test_shotgun_regularised(self, param, num_rounds, dataset, alpha, lambd):
+    def test_shotgun_regularised(
+        self,
+        param: Dict[str, Any],
+        num_rounds: int,
+        dataset: tm.TestDataset,
+        alpha: float,
+        lambd: float,
+    ) -> None:
         param["updater"] = "shotgun"
         param["alpha"] = alpha
         param["lambda"] = lambd

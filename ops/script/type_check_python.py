@@ -42,6 +42,7 @@ class TypeCheckPaths:
         "tests/python/test_shap.py",
         "tests/python/test_eval_metrics.py",
         "tests/python/test_updaters.py",
+        "tests/python/test_linear.py",
         "tests/python-gpu/",
         "tests/test_distributed/test_with_dask/",
         "tests/test_distributed/test_with_spark/test_data.py",
