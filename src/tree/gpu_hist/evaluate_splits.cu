@@ -40,6 +40,19 @@ XGBOOST_DEV_INLINE bst_bin_t RevBinIdx(bst_bin_t begin, bst_bin_t end, bst_bin_t
   return begin + (end - bin - 1);
 }
 
+// Sum one target's histogram bins in [begin, end). Lane 0 receives the total.
+XGBOOST_DEV_INLINE GradientPairInt64 SumBins(GradientPairInt64 const *hist, bst_bin_t begin,
+                                             bst_bin_t end, SumT::TempStorage &storage,
+                                             bst_bin_t const *sorted_idx = nullptr) {
+  GradientPairInt64 local;
+  auto lane_idx = cuda::ptx::get_sreg_laneid();
+  for (std::int64_t i = static_cast<std::int64_t>(begin) + lane_idx; i < end;
+       i += dh::WarpThreads()) {
+    local += LoadGpair(hist + (sorted_idx ? sorted_idx[i] : i));
+  }
+  return SumT{storage}.Sum(local);
+}
+
 /**
  * @brief Find the best split of one feature for one node, using a warp.
  *
@@ -110,13 +123,9 @@ struct EvaluateSplitAgent {
 
   // Sum the observed categories once for the one-hot passes.
   __device__ void SumCategories() {
-    auto lane_idx = static_cast<bst_bin_t>(cuda::ptx::get_sreg_laneid());
+    auto lane_idx = cuda::ptx::get_sreg_laneid();
     for (bst_target_t t = 0; t < this->Targets(); ++t) {
-      GradientPairInt64 local;
-      for (auto i = begin + lane_idx; i < end; i += dh::WarpThreads()) {
-        local += LoadGpair(this->Histogram(t) + i);
-      }
-      auto total = SumT(storage->sum).Sum(local);
+      auto total = SumBins(this->Histogram(t), begin, end, storage->sum);
       if (lane_idx == 0) {
         feature_sums[t] = total;
       }
@@ -306,13 +315,10 @@ __device__ void RestoreBest(EvaluateSplitInputs const &input, bst_bin_t n_bins_p
   auto warp_idx = threadIdx.x / dh::WarpThreads();
   auto lane_idx = cuda::ptx::get_sreg_laneid();
 
-  bst_bin_t excluded = -1;
   if (split.kind == SplitKind::kOneHot) {
     if (split.dir == kLeftDir) {
       begin = split.bin;
       end = split.bin + 1;
-    } else {
-      excluded = split.bin;  // All other observed categories go to the left child.
     }
   } else if (IsBackward(split.kind, split.dir)) {
     begin = split.bin;
@@ -322,15 +328,12 @@ __device__ void RestoreBest(EvaluateSplitInputs const &input, bst_bin_t n_bins_p
 
   for (std::size_t t = warp_idx; t < sums.size(); t += kWarps) {
     auto hist = input.histogram.data() + t * n_bins_per_targets;
-    GradientPairInt64 local;
-    for (std::int64_t i = static_cast<std::int64_t>(begin) + lane_idx; i < end;
-         i += dh::WarpThreads()) {
-      if (i != excluded) {
-        local += LoadGpair(hist + (sorted_idx ? sorted_idx[i] : i));
-      }
-    }
-    auto sum = SumT{storage[warp_idx]}.Sum(local);
+    auto sum = SumBins(hist, begin, end, storage[warp_idx], sorted_idx);
     if (lane_idx == 0) {
+      if (split.kind == SplitKind::kOneHot && split.dir == kRightDir) {
+        // The left child receives every observed category except the selected one.
+        sum -= LoadGpair(hist + split.bin);
+      }
       sums[t] = sum;
     }
     __syncwarp();
