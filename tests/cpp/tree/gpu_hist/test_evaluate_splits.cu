@@ -183,6 +183,7 @@ class EvalHelper {
       r.right_weight = to_vec(weights.Right(nidx));
       std::vector<GradientPairInt64> child(split.child_sum.size());
       dh::CopyDeviceSpanToVector(&child, split.child_sum);
+      ctx_->CUDACtx()->Stream().Sync();
       auto parent = this->ToFixed(nodes[i].parent_sum);
       for (bst_target_t t = 0; t < n_targets_; ++t) {
         auto left = split.dir == kRightDir ? child[t] : parent[t] - child[t];
