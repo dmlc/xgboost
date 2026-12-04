@@ -129,7 +129,7 @@ class GPUHistEvaluator {
   dh::CachingDeviceUVector<NodeSplit> d_splits_;
   // Persistent buffer for node weights, indexed by node id.
   dh::DeviceUVector<float> node_weights_;
-  // Child sums of the best split for each (node, feature), also used as the scan carry.
+  // Per (node, feature), the winning scalar child sum or the multi-target scan carry.
   dh::DeviceUVector<GradientPairInt64> scratch_;
   // Buffer for node gradient sums. Nodes stored in this buffer are valid nodes (exist in
   // the output tree) instead of candidates. Shape: [n_nodes, n_targets]

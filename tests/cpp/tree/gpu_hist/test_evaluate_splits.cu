@@ -9,6 +9,7 @@
 #include <cmath>      // for isnan
 #include <cstdint>    // for uint32_t
 #include <string>     // for to_string
+#include <utility>    // for move
 #include <vector>     // for vector
 
 #include "../../../../src/tree/driver.h"  // for IsValidExpandEntry
@@ -176,13 +177,13 @@ class EvalHelper {
       auto const& split = r.entry.split;
       auto nidx = nodes[i].nidx;
       r.base_weight = to_vec(weights.Base(nidx));
-      if (split.child_sum.empty()) {
+      if (r.entry.child_sum.empty()) {
         continue;
       }
       r.left_weight = to_vec(weights.Left(nidx));
       r.right_weight = to_vec(weights.Right(nidx));
-      std::vector<GradientPairInt64> child(split.child_sum.size());
-      dh::CopyDeviceSpanToVector(&child, split.child_sum);
+      std::vector<GradientPairInt64> child(r.entry.child_sum.size());
+      dh::CopyDeviceSpanToVector(&child, r.entry.child_sum);
       ctx_->CUDACtx()->Stream().Sync();
       auto parent = this->ToFixed(nodes[i].parent_sum);
       for (bst_target_t t = 0; t < n_targets_; ++t) {
@@ -190,7 +191,7 @@ class EvalHelper {
         r.left_sum.push_back(left);
         r.right_sum.push_back(parent[t] - left);
       }
-      if (split.is_cat) {
+      if (split.IsCategorical()) {
         r.cats = std::bitset<32>(evaluator.GetHostNodeCats(nidx)[0]);
       }
     }
@@ -210,9 +211,9 @@ TEST_F(TestCategoricalSplitWithMissing, GPUHistEvaluator) {
   auto ctx = MakeCUDACtx(0);
   EvalHelper eval{&ctx, param_, cuts_, {kCat}};
   auto r = eval.EvaluateOne({1, parent_sum_, feature_histogram_}, {0});
-  ASSERT_EQ(r.entry.split.thresh, 1);
-  this->CheckResult(r.entry.split.loss_chg, r.entry.split.findex, r.entry.split.fvalue,
-                    r.entry.split.is_cat, r.entry.split.dir == kLeftDir,
+  ASSERT_EQ(r.entry.split.bin, 1);
+  this->CheckResult(r.entry.split.loss_chg, r.entry.findex, r.entry.fvalue,
+                    r.entry.split.IsCategorical(), r.entry.split.dir == kLeftDir,
                     eval.quantiser.ToFloatingPoint(r.left_sum[0]),
                     eval.quantiser.ToFloatingPoint(r.right_sum[0]));
 }
@@ -272,8 +273,8 @@ TEST(GpuHist, PartitionInterleavedFeatures) {
       {-3.0, 1.0}, {-3.0, 2.0}, {-2.0, 1.0}, {-2.0, 1.0}, {-2.0, 1.0}};
   auto results =
       eval.Evaluate({{1, parent, best_split_feature_4}, {3, parent, best_split_feature_0}}, fset);
-  EXPECT_EQ(results[0].entry.split.findex, 4);
-  EXPECT_EQ(results[1].entry.split.findex, 0);
+  EXPECT_EQ(results[0].entry.findex, 4);
+  EXPECT_EQ(results[1].entry.findex, 0);
   EXPECT_EQ(results[0].cats, std::bitset<32>("10000000000000000000000000000000"));
   EXPECT_EQ(results[1].cats, std::bitset<32>("11000000000000000000000000000000"));
 
@@ -333,8 +334,10 @@ TEST_P(GpuHistEvaluatorTargets, OneHotDense) {
     auto r = eval.EvaluateOne({1, {0.0, 1.0}, {{-0.5, 0.5}, {0.5, 0.5}, {-1.0, 0.5}, {1.0, 0.5}}},
                               {0, 1}, is_dense);
 
-    EXPECT_EQ(r.entry.split.findex, 1);
-    EXPECT_TRUE(std::isnan(r.entry.split.fvalue));
+    EXPECT_EQ(r.entry.findex, 1);
+    EXPECT_EQ(r.entry.split.bin, 2);  // Bin 2 holds category 11.
+    EXPECT_EQ(r.cats, std::bitset<32>(0x80000000u >> 11));
+    EXPECT_TRUE(std::isnan(r.entry.fvalue));
     EXPECT_EQ(r.entry.split.dir, kLeftDir);
   }
 }
@@ -343,8 +346,8 @@ TEST_P(GpuHistEvaluatorTargets, EvaluateSingleSplitMissing) {
   auto eval = this->MakeEval({0, 2}, {1.0, 2.0});
   auto r = eval.EvaluateOne({1, {1.0, 1.5}, {{-0.5, 0.5}, {0.5, 0.5}}}, {0});
 
-  EXPECT_EQ(r.entry.split.findex, 0);
-  EXPECT_EQ(r.entry.split.fvalue, 1.0);
+  EXPECT_EQ(r.entry.findex, 0);
+  EXPECT_EQ(r.entry.fvalue, 1.0);
   EXPECT_EQ(r.entry.split.dir, kRightDir);
   EXPECT_EQ(r.left_sum, eval.ToFixed({-0.5, 0.5}));
   EXPECT_EQ(r.right_sum, eval.ToFixed({1.5, 1.0}));
@@ -355,7 +358,7 @@ TEST_P(GpuHistEvaluatorTargets, EvaluateSingleSplitEmpty) {
   auto r = eval.EvaluateOne({0, {-4.0, 2.0}, {}}, {});
   EXPECT_EQ(r.base_weight, this->Replicate(2.0f));
   EXPECT_EQ(r.entry.left_hess + r.entry.right_hess, 2.0 * n_targets_);
-  EXPECT_EQ(r.entry.split.findex, -1);
+  EXPECT_EQ(r.entry.findex, -1);
   EXPECT_LT(r.entry.split.loss_chg, 0.0f);
 }
 
@@ -363,7 +366,7 @@ TEST_P(GpuHistEvaluatorTargets, OneHotMissingRight) {
   auto eval = this->MakeEval({0, 3}, {0.0, 1.0, 2.0}, {kCat});
   // The missing row and category 0 both have gradient +1.
   auto r = eval.EvaluateOne({0, {0, 4}, {{1, 1}, {-1, 1}, {-1, 1}}}, {0});
-  EXPECT_EQ(r.entry.split.thresh, 0);
+  EXPECT_EQ(r.entry.split.bin, 0);
   EXPECT_EQ(r.entry.split.dir, kRightDir);
   EXPECT_EQ(r.left_sum, eval.ToFixed({-2, 2}));
   EXPECT_EQ(r.right_sum, eval.ToFixed({2, 2}));
@@ -375,8 +378,9 @@ TEST_P(GpuHistEvaluatorTargets, EvaluateSingleSplitFeatureSampling) {
   auto r = eval.EvaluateOne({1, {0.0, 1.0}, {{-10.0, 0.5}, {10.0, 0.5}, {-0.5, 0.5}, {0.5, 0.5}}},
                             /*fset=*/{1});
 
-  EXPECT_EQ(r.entry.split.findex, 1);
-  EXPECT_EQ(r.entry.split.fvalue, 11.0);
+  EXPECT_EQ(r.entry.findex, 1);
+  EXPECT_EQ(r.entry.split.bin, 2);
+  EXPECT_EQ(r.entry.fvalue, 11.0);
   EXPECT_EQ(r.left_sum, eval.ToFixed({-0.5, 0.5}));
   EXPECT_EQ(r.right_sum, eval.ToFixed({0.5, 0.5}));
 }
@@ -387,8 +391,8 @@ TEST_P(GpuHistEvaluatorTargets, EvaluateSingleSplitBreakTies) {
   auto r =
       eval.EvaluateOne({1, {0.0, 1.0}, {{-0.5, 0.5}, {0.5, 0.5}, {-0.5, 0.5}, {0.5, 0.5}}}, {0, 1});
 
-  EXPECT_EQ(r.entry.split.findex, 0);
-  EXPECT_EQ(r.entry.split.fvalue, 1.0);
+  EXPECT_EQ(r.entry.findex, 0);
+  EXPECT_EQ(r.entry.fvalue, 1.0);
 }
 
 // Without missing values, only the forward pass is run and missing values go right.
@@ -403,8 +407,8 @@ TEST_P(GpuHistEvaluatorTargets, EvaluateSingleSplitDense) {
         {0, 1}, is_dense);
 
     EXPECT_EQ(r.entry.split.dir, kRightDir);
-    EXPECT_EQ(r.entry.split.findex, 0);
-    EXPECT_EQ(r.entry.split.fvalue, 1.0);
+    EXPECT_EQ(r.entry.findex, 0);
+    EXPECT_EQ(r.entry.fvalue, 1.0);
     EXPECT_FLOAT_EQ(r.entry.split.loss_chg, 3.0f * n_targets_);
     EXPECT_EQ(r.left_sum, eval.ToFixed({-1.0, 0.5}));
     EXPECT_EQ(r.right_sum, eval.ToFixed({1.0, 1.0}));
@@ -422,10 +426,10 @@ TEST_P(GpuHistEvaluatorTargets, EvaluateMultipleSplits) {
                                 {2, parent, {{-1.0, 0.5}, {1.0, 0.5}, {-0.5, 0.5}, {0.5, 0.5}}}},
                                {0, 1});
 
-  EXPECT_EQ(results[0].entry.split.findex, 1);
-  EXPECT_EQ(results[0].entry.split.fvalue, 11.0);
-  EXPECT_EQ(results[1].entry.split.findex, 0);
-  EXPECT_EQ(results[1].entry.split.fvalue, 1.0);
+  EXPECT_EQ(results[0].entry.findex, 1);
+  EXPECT_EQ(results[0].entry.fvalue, 11.0);
+  EXPECT_EQ(results[1].entry.findex, 0);
+  EXPECT_EQ(results[1].entry.fvalue, 1.0);
 }
 
 INSTANTIATE_TEST_SUITE_P(GpuHist, GpuHistEvaluatorTargets, ::testing::Values(1, 3),
@@ -474,16 +478,16 @@ TEST(GpuHist, MultiTargetDense) {
     }
     EvalHelper eval{&ctx, param, {0, 4}, cut_values, ft, 2};
     auto r = eval.EvaluateOne(MultiTargetDenseNode(), {0});
-    ASSERT_EQ(r.entry.split.is_cat, is_cat);
+    ASSERT_EQ(r.entry.split.kind, is_cat ? SplitKind::kOneHot : SplitKind::kNumerical);
     ASSERT_NEAR(r.entry.split.loss_chg, 3.04239, 1e-5);
     // No missing value, only the forward pass is performed.
     ASSERT_EQ(r.entry.split.dir, is_cat ? kLeftDir : kRightDir);
     if (is_cat) {
-      ASSERT_TRUE(std::isnan(r.entry.split.fvalue));
-      ASSERT_EQ(r.entry.split.thresh, 3);
+      ASSERT_TRUE(std::isnan(r.entry.fvalue));
+      ASSERT_EQ(r.entry.split.bin, 3);
       ASSERT_EQ(r.cats, std::bitset<32>("00010000000000000000000000000000"));
     } else {
-      ASSERT_EQ(r.entry.split.fvalue, .2f);
+      ASSERT_EQ(r.entry.fvalue, .2f);
     }
     ASSERT_EQ(r.left_sum, eval.ToFixed({{36, 24}, {57, 87}}));
     ASSERT_EQ(r.right_sum, eval.ToFixed({{20, 16}, {39, 41}}));
@@ -501,50 +505,73 @@ TEST(GpuHist, MultiTargetDense) {
 
 TEST(GpuHist, MultiTargetPartition) {
   auto ctx = MakeCUDACtx(0);
-  // The optimal split groups categories {2, 3} together. No one-hot split can represent this
-  // 2-vs-2 partition.
-  Node node{0,
-            std::vector<GradientPairPrecise>{{-9, 4}, {-7, 4}},
-            {
-                {-4, 1},
-                {-3, 1},
-                {-1, 1},
-                {-1, 1},  // target 0
-                {-3, 1},
-                {-2, 1},
-                {-1, 1},
-                {-1, 1},  // target 1
-            }};
-  std::vector<float> cut_values{0.0f, 1.0f, 2.0f, 3.0f};
   auto param = MultiTargetParam(Args{{"max_cat_to_onehot", "1"}});
-  EvalHelper eval{&ctx, param, {0, 4}, cut_values, {kCat}, 2};
+  EvalHelper eval{&ctx, param, {0, 1, 5}, {0, 0, 1, 2, 3}, {FeatureType::kNumerical, kCat}, 2};
+
+  // Each target has one row per category. Their gradients are [1, 0, 0, 1],
+  // so the four observed rows sum to (2, 4).
+  auto check = [&](GradientPairPrecise missing, DefaultDirection dir, GradientPairPrecise left,
+                   GradientPairPrecise right, float expected_gain) {
+    SCOPED_TRACE(::testing::Message() << "missing (gradient, Hessian) = " << missing);
+    auto parent = GradientPairPrecise{2, 4} + missing;
+    auto r = eval.EvaluateOne({0, parent, {{0, 0}, {1, 1}, {0, 1}, {0, 1}, {1, 1}}}, {1});
+    ASSERT_EQ(r.entry.split.kind, SplitKind::kPartition);
+    ASSERT_EQ(r.entry.split.dir, dir);
+    ASSERT_EQ(r.entry.findex, 1);
+    ASSERT_TRUE(std::isnan(r.entry.fvalue));
+    // Feature 1 starts at bin 1. The same two categories go right in both directions.
+    ASSERT_EQ(r.entry.split.bin, dir == kLeftDir ? 2 : 3);
+    ASSERT_EQ(r.cats, std::bitset<32>("01100000000000000000000000000000"));
+    ASSERT_FLOAT_EQ(r.entry.split.loss_chg, expected_gain);
+    ASSERT_EQ(r.left_sum, eval.ToFixed(left));
+    ASSERT_EQ(r.right_sum, eval.ToFixed(right));
+    ASSERT_EQ(r.entry.left_hess, 2 * left.GetHess());
+    ASSERT_EQ(r.entry.right_hess, 2 * right.GetHess());
+    ASSERT_EQ(r.base_weight, std::vector<float>(2, -parent.GetGrad() / parent.GetHess()));
+    ASSERT_EQ(r.left_weight, (std::vector<float>{-1, -1}));
+    ASSERT_EQ(r.right_weight, (std::vector<float>{0, 0}));
+  };
+  // With unit Hessians, gain per target is left_rows * right_rows / total_rows
+  // because the child mean gradients differ by one.
+  check({0, 0}, kLeftDir, {2, 2}, {0, 2}, 2.0f);   // No missing row; directions tie.
+  check({1, 1}, kLeftDir, {3, 3}, {0, 2}, 2.4f);   // Missing row matches categories 0 and 3.
+  check({0, 1}, kRightDir, {2, 2}, {0, 3}, 2.4f);  // Missing row matches categories 1 and 2.
+}
+
+TEST(GpuHist, RestorePartitionSumsAcrossWarps) {
+  auto ctx = MakeCUDACtx(0);
+  auto param = MultiTargetParam(Args{{"max_cat_to_onehot", "1"}});
+  constexpr bst_target_t kTargets = 33;  // Warp 0 also restores target 32.
+  EvalHelper eval{&ctx, param, {0, 4}, {0, 1, 2, 3}, {kCat}, kTargets};
+  Node node{0, std::vector<GradientPairPrecise>{}, {}};
+  std::vector<GradientPairPrecise> left;
+  double expected_gain = 0;
+  for (bst_target_t t = 0; t < kTargets; ++t) {
+    // Two rows with a nonzero gradient go left. The other three, including missing, go right.
+    float grad = t + 1;
+    node.histogram.insert(node.histogram.end(), {{grad, 1}, {0, 1}, {0, 1}, {grad, 1}});
+    node.parent_sum.emplace_back(2 * grad, 5);
+    left.emplace_back(2 * grad, 2);
+    expected_gain += (2.0 * 3.0 / 5.0) * grad * grad;
+  }
   auto r = eval.EvaluateOne(node, {0});
+  ASSERT_EQ(r.left_sum, eval.ToFixed(left));
+  ASSERT_EQ(r.right_sum, eval.ToFixed({0, 3}));
+  ASSERT_FLOAT_EQ(r.entry.split.loss_chg, expected_gain);
+  ASSERT_EQ(r.left_weight.back(), -33.0f);
+}
 
-  ASSERT_TRUE(r.entry.split.is_cat);
-  ASSERT_NEAR(r.entry.split.loss_chg, 8.5, 1e-5);
-  ASSERT_EQ(r.entry.split.dir, kLeftDir);
-  ASSERT_EQ(r.entry.split.findex, 0);
-  ASSERT_TRUE(std::isnan(r.entry.split.fvalue));
-  ASSERT_EQ(r.entry.split.thresh, 1);
-  // Categories {2, 3} form the right child.
-  ASSERT_EQ(r.cats, std::bitset<32>("00110000000000000000000000000000"));
-  ASSERT_EQ(r.right_sum, eval.ToFixed({{-2, 2}, {-2, 2}}));
-  ASSERT_EQ(r.base_weight, (std::vector<float>{2.25f, 1.75f}));
-  ASSERT_EQ(r.left_weight, (std::vector<float>{3.5f, 2.5f}));
-  ASSERT_EQ(r.right_weight, (std::vector<float>{1.0f, 1.0f}));
-  ASSERT_EQ(r.entry.left_hess, 4.0);
-  ASSERT_EQ(r.entry.right_hess, 4.0);
-
-  // max_cat_threshold=1 does not enumerate a partition. The resulting root-only tree must
-  // still retain its base weight and Hessian.
-  auto no_split_param =
-      MultiTargetParam(Args{{"max_cat_to_onehot", "1"}, {"max_cat_threshold", "1"}});
-  EvalHelper no_split_eval{&ctx, no_split_param, {0, 4}, cut_values, {kCat}, 2};
-  auto no_split = no_split_eval.EvaluateOne(node, {0});
-  ASSERT_TRUE(no_split.entry.split.child_sum.empty());
-  ASSERT_FALSE(IsValidExpandEntry(no_split.entry, no_split_param, 100));
-  ASSERT_EQ(no_split.base_weight, (std::vector<float>{2.25f, 1.75f}));
-  ASSERT_EQ(no_split.entry.left_hess + no_split.entry.right_hess, 8.0);
+TEST(GpuHist, MultiTargetPartitionNoSplit) {
+  auto ctx = MakeCUDACtx(0);
+  auto param = MultiTargetParam(Args{{"max_cat_to_onehot", "1"}, {"max_cat_threshold", "1"}});
+  EvalHelper eval{&ctx, param, {0, 2}, {0, 1}, {kCat}, 2};
+  // No partition is allowed. Both targets keep their root weight (-gradient / Hessian).
+  auto r = eval.EvaluateOne(
+      {0, std::vector<GradientPairPrecise>{{2, 2}, {4, 2}}, {{0, 1}, {2, 1}, {1, 1}, {3, 1}}}, {0});
+  ASSERT_TRUE(r.entry.child_sum.empty());
+  ASSERT_FALSE(IsValidExpandEntry(r.entry, param, 100));
+  ASSERT_EQ(r.base_weight, (std::vector<float>{-1, -2}));
+  ASSERT_EQ(r.entry.left_hess + r.entry.right_hess, 4);
 }
 
 TEST_F(TestPartitionBasedSplit, GpuHist) {

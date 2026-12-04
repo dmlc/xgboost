@@ -22,40 +22,31 @@ enum DefaultDirection {
   kRightDir
 };
 
-/**
- * @brief Best split found for a node, shared by the single-target and the multi-target
- *        evaluation.
- */
+enum class SplitKind : std::uint32_t { kNumerical, kOneHot, kPartition };
+
+// Best split for one feature of one node.
 struct DeviceSplitCandidate {
   float loss_chg{-std::numeric_limits<float>::max()};
+  // Winning bin, including the feature offset. Partition splits use sorted bin order.
+  bst_bin_t bin{-1};
   DefaultDirection dir{kLeftDir};
-  int findex{-1};
-  // Split value for numerical splits, NaN for categorical splits.
-  float fvalue{0};
-  // categorical split, either it's the split category for OHE or the threshold for partition-based
-  // split.
-  bst_cat_t thresh{-1};
+  SplitKind kind{SplitKind::kNumerical};
 
-  // A full-width flag avoids copying uninitialized padding before child_sum to the host.
-  std::uint32_t is_cat{false};
-  // Gradient sum of the child without missing values for each target. It's the left child
-  // when missing values go right, and vice versa.
-  common::Span<GradientPairInt64 const> child_sum;
-
-  [[nodiscard]] XGBOOST_DEV_INLINE bool Update(float new_loss_chg, bst_feature_t fidx,
-                                               DefaultDirection direction, bool is_categorical,
-                                               common::Span<GradientPairInt64 const> sum) {
+  [[nodiscard]] XGBOOST_DEV_INLINE bool Update(float new_loss_chg, bst_bin_t bin,
+                                               DefaultDirection dir, SplitKind kind) {
     if (new_loss_chg > this->loss_chg) {
       this->loss_chg = new_loss_chg;
-      this->dir = direction;
-      this->findex = fidx;
-      this->child_sum = sum;
-      this->is_cat = is_categorical;
+      this->bin = bin;
+      this->dir = dir;
+      this->kind = kind;
       return true;
     }
     return false;
   }
+
+  [[nodiscard]] XGBOOST_DEVICE bool IsCategorical() const { return kind != SplitKind::kNumerical; }
 };
+static_assert(sizeof(DeviceSplitCandidate) == 16);
 
 struct MultiSplitCandidate {
   float loss_chg{-std::numeric_limits<float>::max()};
