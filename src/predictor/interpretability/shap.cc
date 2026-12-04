@@ -97,28 +97,40 @@ void CalculateApproxContributions(tree::ScalarTreeView const &tree, RegTree::FVe
 
 // Process quadrature nodes in fixed-size batches so the basis updates can be unrolled.
 constexpr std::size_t kQuadratureTreeShapPoints = detail::kQuadratureTreeShapPoints;
-constexpr float kQuadratureTreeShapUnseen = detail::kQuadratureTreeShapUnseen;
 
 using QuadratureRule = detail::QuadratureRule;
 using QuadratureBuffer = std::array<float, kQuadratureTreeShapPoints>;
 
+// Endpoints of a feature's path polynomial. Keeping the cover itself avoids
+// an unbounded reciprocal when many splits on the same feature are satisfied.
+struct PathWeight {
+  float cover{1.0f};
+  bool matches{true};
+  bool seen{false};
+
+  [[nodiscard]] float Basis(float t) const {
+    return matches ? cover + (1.0f - cover) * t : cover * (1.0f - t);
+  }
+
+  [[nodiscard]] float EdgeFactor(float t) const {
+    // For an unmatched path the cover cancels, even if it underflows to zero.
+    return matches ? (1.0f - cover) / this->Basis(t) : -1.0f / (1.0f - t);
+  }
+};
+
 // Per-point terms of the return-edge extraction. Their sum, weighted by the quadrature weights, is
 // the edge's delta; pairwise interactions also weight them by each partner's cached factor.
 QuadratureBuffer ExtractQuadratureEdgeTerms(QuadratureRule const &rule,
-                                            QuadratureBuffer const &h_vals, float p_enter,
-                                            float p_exit) {
+                                            QuadratureBuffer const &h_vals, PathWeight enter,
+                                            PathWeight exit) {
   QuadratureBuffer terms;
-  auto const alpha_enter = p_enter - 1.0f;
-  if (p_exit == 1.0f) {
-    for (std::size_t i = 0; i < kQuadratureTreeShapPoints; ++i) {
-      terms[i] = h_vals[i] * (alpha_enter / (1.0f + alpha_enter * rule.nodes[i]));
+  for (std::size_t i = 0; i < kQuadratureTreeShapPoints; ++i) {
+    auto t = rule.nodes[i];
+    auto delta = enter.EdgeFactor(t);
+    if (exit.seen) {
+      delta -= exit.EdgeFactor(t);
     }
-  } else {
-    auto const alpha_exit = p_exit - 1.0f;
-    for (std::size_t i = 0; i < kQuadratureTreeShapPoints; ++i) {
-      terms[i] = h_vals[i] * (alpha_enter / (1.0f + alpha_enter * rule.nodes[i]) -
-                              alpha_exit / (1.0f + alpha_exit * rule.nodes[i]));
-    }
+    terms[i] = h_vals[i] * delta;
   }
   return terms;
 }
@@ -170,11 +182,11 @@ struct QuadraturePathFeature {
 struct AdditiveContributionFormulation {
   ContributionVectorView<float> phi;
 
-  void EnterFeature(QuadratureRule const &, bst_feature_t, float, bool) const {}
-  void LeaveFeature(QuadratureRule const &, bst_feature_t, float, bool) const {}
+  void EnterFeature(QuadratureRule const &, bst_feature_t, PathWeight, bool) const {}
+  void LeaveFeature(QuadratureRule const &, bst_feature_t, PathWeight, bool) const {}
 
   void HandleReturn(QuadratureRule const &rule, bst_feature_t split_index,
-                    QuadratureBuffer const &h_vals, float p_enter, float p_exit) const {
+                    QuadratureBuffer const &h_vals, PathWeight p_enter, PathWeight p_exit) const {
     auto const edge_terms = ExtractQuadratureEdgeTerms(rule, h_vals, p_enter, p_exit);
     float edge_delta = 0.0f;
     for (std::size_t i = 0; i < kQuadratureTreeShapPoints; ++i) {
@@ -194,19 +206,18 @@ struct InteractionContributionFormulation {
   std::size_t n_path_features{0};
 
   // Update the cached partner factor for a feature on the path to alpha / (1 + alpha t)
-  void SetPartnerFactor(QuadratureRule const &rule, bst_feature_t split_index, float q) {
+  void SetPartnerFactor(QuadratureRule const &rule, bst_feature_t split_index, PathWeight weight) {
     auto p = n_path_features;
     while (path_features[--p].split_index != split_index) {
       // Search the p of the current feature on the path.
     }
     auto &partner_factor = path_features[p].partner_factor;
-    auto const alpha = q - 1.0f;
     for (std::size_t i = 0; i < kQuadratureTreeShapPoints; ++i) {
-      partner_factor[i] = alpha / (1.0f + alpha * rule.nodes[i]);
+      partner_factor[i] = weight.EdgeFactor(rule.nodes[i]);
     }
   }
 
-  void EnterFeature(QuadratureRule const &rule, bst_feature_t split_index, float p_enter,
+  void EnterFeature(QuadratureRule const &rule, bst_feature_t split_index, PathWeight p_enter,
                     bool first_on_path) {
     if (first_on_path) {
       path_features[n_path_features++].split_index = split_index;
@@ -214,7 +225,7 @@ struct InteractionContributionFormulation {
     this->SetPartnerFactor(rule, split_index, p_enter);
   }
 
-  void LeaveFeature(QuadratureRule const &rule, bst_feature_t split_index, float p_old,
+  void LeaveFeature(QuadratureRule const &rule, bst_feature_t split_index, PathWeight p_old,
                     bool first_on_path) {
     if (first_on_path) {
       --n_path_features;
@@ -224,7 +235,7 @@ struct InteractionContributionFormulation {
   }
 
   void HandleReturn(QuadratureRule const &rule, bst_feature_t split_index,
-                    QuadratureBuffer const &h_vals, float p_enter, float p_exit) const {
+                    QuadratureBuffer const &h_vals, PathWeight p_enter, PathWeight p_exit) const {
     auto edge_terms = ExtractQuadratureEdgeTerms(rule, h_vals, p_enter, p_exit);
     float edge_delta = 0.0f;
     for (std::size_t i = 0; i < kQuadratureTreeShapPoints; ++i) {
@@ -256,7 +267,7 @@ struct QuadratureTreeShapRunner {
   bst_target_t target_idx;
   RegTree::FVec const &feat;
   QuadratureRule const &rule;
-  std::vector<float> *path_prob;
+  std::vector<PathWeight> *path_prob;
   ContributionFormulation formulation;
 
   [[nodiscard]] bool EvaluateGoesLeft(bst_node_t nidx) const {
@@ -271,32 +282,29 @@ struct QuadratureTreeShapRunner {
     auto split_index = tree.SplitIndex(split_node);
     auto p_old = (*path_prob)[split_index];
 
-    float p_e = 0.0f;
-    if (p_old == kQuadratureTreeShapUnseen) {
-      p_e = satisfies ? 1.0f / child_weight : 0.0f;
-    } else {
-      p_e = satisfies ? p_old / child_weight : 0.0f;
-    }
-
-    // Include the branch probability in the basis on descent. Delaying the
-    // product until the leaf can overflow the basis even when its scaled value is small.
+    PathWeight p_e{p_old.cover * child_weight, p_old.matches && satisfies, true};
     auto c_child = c_vals;
-    bool const first_on_path = p_old == kQuadratureTreeShapUnseen;
-    auto const previous = first_on_path ? 1.0f : p_old;
-    auto const delta = (satisfies ? previous : 0.0f) - child_weight;
-    for (std::size_t i = 0; i < kQuadratureTreeShapPoints; ++i) {
-      c_child[i] *= child_weight + delta * rule.nodes[i];
-    }
-    if (!first_on_path && previous != 1.0f) {
+    if (!p_old.matches) {
+      // Both bases have a factor of (1 - t); their ratio is the child weight.
+      for (auto &value : c_child) {
+        value *= child_weight;
+      }
+    } else {
       for (std::size_t i = 0; i < kQuadratureTreeShapPoints; ++i) {
-        c_child[i] /= 1.0f + (previous - 1.0f) * rule.nodes[i];
+        c_child[i] *= p_e.Basis(rule.nodes[i]);
+      }
+      if (p_old.seen) {
+        for (std::size_t i = 0; i < kQuadratureTreeShapPoints; ++i) {
+          c_child[i] /= p_old.Basis(rule.nodes[i]);
+        }
       }
     }
 
+    bool const first_on_path = !p_old.seen;
     (*path_prob)[split_index] = p_e;
     formulation.EnterFeature(rule, split_index, p_e, first_on_path);
     this->RunNode(child_node, c_child, out_h);
-    formulation.HandleReturn(rule, split_index, *out_h, p_e, first_on_path ? 1.0f : p_old);
+    formulation.HandleReturn(rule, split_index, *out_h, p_e, p_old);
     formulation.LeaveFeature(rule, split_index, p_old, first_on_path);
     (*path_prob)[split_index] = p_old;
   }
@@ -534,8 +542,8 @@ void QuadratureTreeShapValues(Context const *ctx, DMatrix *p_fmat,
   }
   std::vector<RegTree::FVec> feats_tloc(n_threads);
   std::vector<std::vector<float>> contribs_tloc(n_threads, std::vector<float>(ncolumns));
-  std::vector<std::vector<float>> path_prob_tloc(
-      n_threads, std::vector<float>(n_features, kQuadratureTreeShapUnseen));
+  std::vector<std::vector<PathWeight>> path_prob_tloc(
+      n_threads, std::vector<PathWeight>(n_features));
 
   auto device = ctx->Device().IsSycl() ? DeviceOrd::CPU() : ctx->Device();
   auto base_margin = info.base_margin_.View(device);
@@ -625,8 +633,8 @@ void QuadratureTreeShapInteractionValues(Context const *ctx, DMatrix *p_fmat,
   std::vector<RegTree::FVec> feats_tloc(n_threads);
   std::vector<std::vector<QuadraturePathFeature>> path_features_tloc(
       n_threads, std::vector<QuadraturePathFeature>(n_features));
-  std::vector<std::vector<float>> path_prob_tloc(
-      n_threads, std::vector<float>(n_features, kQuadratureTreeShapUnseen));
+  std::vector<std::vector<PathWeight>> path_prob_tloc(
+      n_threads, std::vector<PathWeight>(n_features));
   std::vector<std::vector<float>> diag_tloc(n_threads, std::vector<float>(ncolumns));
 
   auto device = ctx->Device().IsSycl() ? DeviceOrd::CPU() : ctx->Device();

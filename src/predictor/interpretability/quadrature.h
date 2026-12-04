@@ -83,7 +83,7 @@ inline double LegendreDerivative(std::size_t n, double x, double pn) {
 
 // Gauss-Legendre rule on [0, 1]. For one feature, the path integrand is a polynomial in t whose
 // degree is the number of other distinct features on the path. An n-point rule integrates degree
-// <= 2n - 1 exactly, so the 8-point rule is exact up to 16 distinct features per path.
+// <= 2n - 1 exactly. For larger orders, accumulate all fixed-width batches of nodes.
 inline QuadratureRule MakeGaussLegendreQuadrature(std::size_t order = kQuadratureTreeShapPoints,
                                                    std::size_t offset = 0) {
   constexpr double kConvergenceEps = 1e-15;

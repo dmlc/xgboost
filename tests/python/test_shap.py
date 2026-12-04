@@ -27,6 +27,20 @@ class TestSHAP:
         interactions = model.predict(row, pred_interactions=True)[0]
         np.testing.assert_allclose(interactions.sum(axis=1, dtype=np.float64), contrib, rtol=2e-5)
 
+    def test_deep_tree_repeated_feature(self) -> None:
+        x = np.arange(160, dtype=np.float32).reshape(-1, 1)
+        weights = np.exp2(90 - x[:, 0])
+        train = xgb.DMatrix(x, label=x[:, 0], weight=weights)
+        model = xgb.train(
+            dict(max_depth=100, eta=1, min_child_weight=0, reg_lambda=0), train, 1
+        )
+        row = xgb.DMatrix(x[-1:])
+        margin = model.predict(row, output_margin=True).item()
+        contrib = model.predict(row, pred_contribs=True)[0]
+        np.testing.assert_allclose(contrib.sum(), margin, rtol=1e-5)
+        interactions = model.predict(row, pred_interactions=True)[0]
+        np.testing.assert_allclose(interactions.sum(axis=1), contrib, rtol=1e-5)
+
     def test_feature_importances(self) -> None:
         rng = np.random.RandomState(1994)
         data = rng.randn(100, 5)
