@@ -372,8 +372,8 @@ TEST_P(GpuHistEvaluatorTargets, OneHotMissingRight) {
 // Feature 0 has a better split, but the algorithm must select feature 1
 TEST_P(GpuHistEvaluatorTargets, EvaluateSingleSplitFeatureSampling) {
   auto eval = this->MakeEval({0, 2, 4}, {1.0, 2.0, 11.0, 12.0});
-  auto r =
-      eval.EvaluateOne({1, {0.0, 1.0}, {{-10.0, 0.5}, {10.0, 0.5}, {-0.5, 0.5}, {0.5, 0.5}}}, {1});
+  auto r = eval.EvaluateOne({1, {0.0, 1.0}, {{-10.0, 0.5}, {10.0, 0.5}, {-0.5, 0.5}, {0.5, 0.5}}},
+                            /*fset=*/{1});
 
   EXPECT_EQ(r.entry.split.findex, 1);
   EXPECT_EQ(r.entry.split.fvalue, 11.0);
@@ -415,7 +415,7 @@ TEST_P(GpuHistEvaluatorTargets, EvaluateSingleSplitDense) {
   }
 }
 
-TEST_P(GpuHistEvaluatorTargets, EvaluateSplits) {
+TEST_P(GpuHistEvaluatorTargets, EvaluateMultipleSplits) {
   auto eval = this->MakeEval({0, 2, 4}, {1.0, 2.0, 11.0, 12.0});
   GradientPairPrecise parent{0.0, 1.0};
   auto results = eval.Evaluate({{1, parent, {{-0.5, 0.5}, {0.5, 0.5}, {-1.0, 0.5}, {1.0, 0.5}}},
