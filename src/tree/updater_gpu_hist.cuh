@@ -6,10 +6,11 @@
 #include <thrust/reduce.h>   // for reduce_by_key
 #include <thrust/version.h>  // for THRUST_MAJOR_VERSION
 
-#include <algorithm>  // for copy_if, max, min, transform
-#include <limits>     // for numeric_limits
-#include <memory>     // for shared_ptr, unique_ptr
-#include <vector>     // for vector
+#include <algorithm>    // for copy_if, max, min, transform
+#include <limits>       // for numeric_limits
+#include <memory>       // for shared_ptr, unique_ptr
+#include <type_traits>  // for is_trivially_copyable_v
+#include <vector>       // for vector
 
 #include "../collective/aggregator.h"        // for GlobalSum
 #include "../collective/communicator-inl.h"  // for IsDistributed
@@ -27,7 +28,6 @@
 #include "gpu_hist/sampler.cuh"              // for GradientBasedSampler
 #include "hist/hist_param.h"                 // for HistMakerTrainParam
 #include "sample_position.h"                 // for SamplePosition
-#include "tree_view.h"                       // for MultiTargetTreeView
 #include "xgboost/base.h"                    // for bst_idx_t
 #include "xgboost/collective/result.h"       // for SafeColl
 #include "xgboost/context.h"                 // for Context
@@ -427,9 +427,15 @@ class MultiTargetHistMaker {
                            this->param_.learning_rate);
   }
 
+  // The accepted split of a node, taken from the expand entry instead of the tree.
   struct NodeSplitData {
-    bst_node_t nidx;
+    bst_feature_t fidx;
+    float fvalue;
+    bool default_left;
+    bool is_cat;
+    common::KCatBitField cats;
   };
+  static_assert(std::is_trivially_copyable_v<NodeSplitData>);
 
   struct PartitionNodes {
     std::vector<bst_node_t> nidx;
@@ -453,38 +459,32 @@ class MultiTargetHistMaker {
       nodes.nidx.at(i) = e.nidx;
       nodes.left_nidx[i] = p_tree->LeftChild(e.nidx);
       nodes.right_nidx[i] = p_tree->RightChild(e.nidx);
-      nodes.split_data[i] = NodeSplitData{e.nidx};
+      // Look up the categories by node ID, as the entry may have waited in the loss-guide
+      // queue.
+      nodes.split_data[i] =
+          NodeSplitData{static_cast<bst_feature_t>(e.split.findex), e.split.fvalue,
+                        e.split.dir == kLeftDir, e.split.is_cat != 0,
+                        common::KCatBitField{this->evaluator_.GetNodeCats(e.nidx)}};
 
       CHECK_EQ(split_types[e.nidx] == FeatureType::kCategorical, e.split.is_cat);
     }
     return nodes;
   }
 
-  // TODO(jiamingy): Merge this with the single target version. Make sure copying tree
-  // data doesn't block external memory execution.
-  //
-  // Pulling in the device view has negative performance impact as we need to resize the
-  // tree internal buffers repeatedly, which invokes many small data copies and memory
-  // allocations.
+  // TODO(jiamingy): Merge this with the single target version.
   template <typename Accessor>
   struct GoLeftOp {
     Accessor d_matrix;
-    MultiTargetTreeView tree;
     __device__ bool operator()(RowIndexT ridx, NodeSplitData const& data) const {
-      // Given a global row index, returns the node id it belongs to
-      float cut_value = d_matrix.GetFvalue(ridx, tree.SplitIndex(data.nidx));
+      float cut_value = d_matrix.GetFvalue(ridx, data.fidx);
       // Missing value
-      bool go_left = true;
       if (isnan(cut_value)) {
-        go_left = tree.DefaultLeft(data.nidx);
-      } else {
-        if (tree.SplitType(data.nidx) == FeatureType::kCategorical) {
-          go_left = common::Decision(tree.NodeCats(data.nidx), cut_value);
-        } else {
-          go_left = cut_value <= tree.SplitCond(data.nidx);
-        }
+        return data.default_left;
       }
-      return go_left;
+      if (data.is_cat) {
+        return common::Decision(data.cats.Bits(), cut_value);
+      }
+      return cut_value <= data.fvalue;
     }
   };
 
@@ -542,16 +542,13 @@ class MultiTargetHistMaker {
 
     histogram_.AllocateHistograms(this->ctx_, build_nidx, subtraction_nidx);
 
-    // Pull to device (stats not needed for partitioning)
-    auto mt_tree = MultiTargetTreeView{this->ctx_->Device(), false, p_tree};
-
     std::int32_t k{0};
     for (auto const& page :
          p_fmat->GetBatches<EllpackPage>(this->ctx_, StaticBatch(prefetch_copy))) {
       page.Impl()->Visit(this->ctx_, {}, [&](auto&& d_acc) {
         using Acc = std::remove_reference_t<decltype(d_acc)>;
         using GoLeft = GoLeftOp<Acc>;
-        auto go_left = GoLeft{d_acc, mt_tree};
+        auto go_left = GoLeft{d_acc};
 
         // Partition rows.
         partitioners_.UpdatePositionBatch(this->ctx_, k, nodes.nidx, nodes.left_nidx,
