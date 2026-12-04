@@ -75,7 +75,8 @@ common::Span<bst_bin_t const> GPUHistEvaluator::SortHistogram(
   auto partition_end = thrust::copy_if(ctx->CUDACtx()->CTP(), it, it + n, partition_bins.data(),
                                        [=] XGBOOST_DEVICE(std::size_t i) {
                                          // The % maps index back to node-local
-                                         return shared.IsPartition(d_feature_idx[i % n_total_bins]);
+                                         auto fidx = d_feature_idx[i % n_total_bins];
+                                         return shared.FeatSplitKind(fidx) == SplitKind::kPartition;
                                        });
   auto partition_n = std::distance(partition_bins.data(), partition_end);
   auto d_partition_bins = dh::ToSpan(partition_bins).subspan(0, partition_n);

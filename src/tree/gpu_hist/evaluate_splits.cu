@@ -213,30 +213,29 @@ struct EvaluateSplitAgent {
     }
   }
 
-  template <SplitKind kKind>
-  __device__ void Run() {
-    if constexpr (kKind == SplitKind::kOneHot) {
-      bool has_missing = false;
-      if (!shared.is_dense) {
-        this->SumCategories();
-        has_missing = this->HasMissing();
-      }
-      this->Enumerate<kKind, kLeftDir>();
-      if (has_missing) {
-        this->Enumerate<kKind, kRightDir>();
-      }
-    } else if constexpr (kKind == SplitKind::kPartition) {
-      this->Enumerate<kKind, kLeftDir>();
-      this->Enumerate<kKind, kRightDir>();
-    } else {
-      this->Enumerate<kKind, kRightDir>();
-      // Without missing values, the backward pass enumerates the same splits.
-      auto has_missing = !shared.is_dense && this->HasMissing();
-      // Finish reading the observed sums before the backward pass resets the prefixes.
-      __syncwarp();
-      if (has_missing) {
-        this->Enumerate<kKind, kLeftDir>();
-      }
+  __device__ void OneHot() {
+    bool has_missing = false;
+    if (!shared.is_dense) {
+      this->SumCategories();
+      has_missing = this->HasMissing();
+    }
+    this->Enumerate<SplitKind::kOneHot, kLeftDir>();
+    if (has_missing) {
+      this->Enumerate<SplitKind::kOneHot, kRightDir>();
+    }
+  }
+  __device__ void Partition() {
+    this->Enumerate<SplitKind::kPartition, kLeftDir>();
+    this->Enumerate<SplitKind::kPartition, kRightDir>();
+  }
+  __device__ void Numerical() {
+    this->Enumerate<SplitKind::kNumerical, kRightDir>();
+    // Without missing values, the backward pass enumerates the same splits.
+    auto has_missing = !shared.is_dense && this->HasMissing();
+    // Finish reading the observed sums before the backward pass resets the prefixes.
+    __syncwarp();
+    if (has_missing) {
+      this->Enumerate<SplitKind::kNumerical, kLeftDir>();
     }
   }
 };
@@ -256,6 +255,11 @@ __global__ __launch_bounds__(dh::WarpThreads()) void EvaluateSplitsKernel(
   auto n_features = shared.max_active_feature;
   std::size_t nidx_in_set = blockIdx.x / n_features;
   auto const &node = nodes[nidx_in_set];
+  decltype(sorted_idx) node_sorted_idx;
+  if (!sorted_idx.empty()) {
+    node_sorted_idx = sorted_idx.subspan(nidx_in_set * shared.n_total_bins_per_target,
+                                         shared.n_total_bins_per_target);
+  }
   // Features are sampled, some blocks may not have any feature to work on.
   auto fidx_in_set = blockIdx.x % n_features;
   if (fidx_in_set < node.feature_set.size()) {
@@ -263,20 +267,22 @@ __global__ __launch_bounds__(dh::WarpThreads()) void EvaluateSplitsKernel(
     auto n_targets = kTargets == common::dynamic_extent ? shared.Targets() : kTargets;
     auto feature_sums =
         scan_sums.subspan(static_cast<std::size_t>(blockIdx.x) * n_targets, n_targets);
-    auto node_sorted_idx = sorted_idx.empty()
-                               ? nullptr
-                               : sorted_idx.data() + nidx_in_set * shared.n_total_bins_per_target;
-    Enumerator enumerator{node,         shared,   evaluator, fidx, node_sorted_idx,
-                          feature_sums, &storage, &best};
 
-    if (shared.IsCategorical(fidx)) {
-      if (shared.IsPartition(fidx)) {
-        enumerator.template Run<SplitKind::kPartition>();
-      } else {
-        enumerator.template Run<SplitKind::kOneHot>();
+    Enumerator enumerator{node,         shared,   evaluator, fidx, node_sorted_idx.data(),
+                          feature_sums, &storage, &best};
+    switch (shared.FeatSplitKind(fidx)) {
+      case SplitKind::kPartition: {
+        enumerator.Partition();
+        break;
       }
-    } else {
-      enumerator.template Run<SplitKind::kNumerical>();
+      case SplitKind::kOneHot: {
+        enumerator.OneHot();
+        break;
+      }
+      case SplitKind::kNumerical: {
+        enumerator.Numerical();
+        break;
+      }
     }
     if (lane == 0) {
       // Both scores are accumulated in double before their difference is stored in float.

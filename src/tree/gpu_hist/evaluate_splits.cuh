@@ -77,10 +77,13 @@ struct EvaluateSplitSharedInputs {
   [[nodiscard]] XGBOOST_DEVICE bst_bin_t FeatureBins(bst_feature_t fidx) const {
     return this->feature_segments[fidx + 1] - this->feature_segments[fidx];
   }
-  // Whether the feature uses a sort-based partition split.
-  [[nodiscard]] XGBOOST_DEVICE bool IsPartition(bst_feature_t fidx) const {
-    return this->IsCategorical(fidx) &&
-           !common::UseOneHot(this->FeatureBins(fidx), this->param.max_cat_to_onehot);
+  [[nodiscard]] XGBOOST_DEVICE SplitKind FeatSplitKind(bst_feature_t fidx) const {
+    if (!this->IsCategorical(fidx)) {
+      return SplitKind::kNumerical;
+    }
+    return common::UseOneHot(this->FeatureBins(fidx), this->param.max_cat_to_onehot)
+               ? SplitKind::kOneHot
+               : SplitKind::kPartition;
   }
 };
 
