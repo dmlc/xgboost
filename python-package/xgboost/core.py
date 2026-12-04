@@ -37,7 +37,6 @@ from typing import (
 )
 
 import numpy as np
-import scipy.sparse
 
 from ._c_api import (
     _LIB,
@@ -84,14 +83,15 @@ from .compat import (
     _is_cupy_alike,
     import_polars,
     import_pyarrow,
+    import_scipy_sparse,
     is_pandas_available,
     is_pyarrow_available,
     py_str,
 )
 
 if TYPE_CHECKING:
+    import scipy.sparse
     from pandas import DataFrame as PdDataFrame
-
 
 XGBoostError = _XGBoostError
 
@@ -652,6 +652,14 @@ def _is_iter(data: DataType) -> TypeGuard[DataIter]:
     return isinstance(data, DataIter)
 
 
+def _check_data_iter_meta(*meta: object) -> None:
+    if any(info is not None for info in meta):
+        raise ValueError(
+            "If data iterator is used as input, data like label should be "
+            "specified as batch argument."
+        )
+
+
 class SingleBatchInternalIter(DataIter):  # pylint: disable=R0902
     """An iterator for single batch data to help creating device DMatrix.
     Transforming input directly to histogram with normal single batch data API
@@ -833,6 +841,18 @@ class DMatrix:  # pylint: disable=too-many-instance-attributes,too-many-public-m
         from .data import dispatch_data_backend
 
         if _is_iter(data):
+            _check_data_iter_meta(
+                label,
+                weight,
+                base_margin,
+                feature_names,
+                feature_types,
+                group,
+                qid,
+                label_lower_bound,
+                label_upper_bound,
+                feature_weights,
+            )
             self._init_from_iter(data, enable_categorical)
             assert self.handle is not None
             return
@@ -1113,7 +1133,7 @@ class DMatrix:  # pylint: disable=too-many-instance-attributes,too-many-public-m
         group_ptr = self._get_info("group_ptr")
         return np.diff(group_ptr)
 
-    def get_data(self) -> scipy.sparse.csr_matrix:
+    def get_data(self) -> "scipy.sparse.csr_matrix":
         """Get the predictors from DMatrix as a CSR matrix. This getter is mostly for
         testing purposes. If this is a quantized DMatrix then quantized values are
         returned instead of input values.
@@ -1121,6 +1141,8 @@ class DMatrix:  # pylint: disable=too-many-instance-attributes,too-many-public-m
         .. versionadded:: 1.7.0
 
         """
+        ss = import_scipy_sparse(required=True)
+
         indptr = np.empty(self.num_row() + 1, dtype=np.uint64)
         indices = np.empty(self.num_nonmissing(), dtype=np.uint32)
         data = np.empty(self.num_nonmissing(), dtype=np.float32)
@@ -1133,7 +1155,7 @@ class DMatrix:  # pylint: disable=too-many-instance-attributes,too-many-public-m
         _check_call(
             _LIB.XGDMatrixGetDataAsCSR(self.handle, config, c_indptr, c_indices, c_data)
         )
-        ret = scipy.sparse.csr_matrix(
+        ret = ss.csr_matrix(
             (data, indices, indptr), shape=(self.num_row(), self.num_col())
         )
         return ret
@@ -1424,7 +1446,7 @@ class _ProxyDMatrix(DMatrix):
             _LIB.XGProxyDMatrixSetDataColumnar(self.handle, data.array_interface())
         )
 
-    def _ref_data_from_csr(self, csr: scipy.sparse.csr_matrix) -> None:
+    def _ref_data_from_csr(self, csr: "scipy.sparse.csr_matrix") -> None:
         """Reference data from scipy csr."""
         _LIB.XGProxyDMatrixSetDataCSR(
             self.handle,
@@ -1549,27 +1571,6 @@ class QuantileDMatrix(DMatrix, _RefMixIn):
                 "Only one of the eval_qid or eval_group for each evaluation "
                 "dataset should be provided."
             )
-        if isinstance(data, DataIter):
-            if any(
-                info is not None
-                for info in (
-                    label,
-                    weight,
-                    base_margin,
-                    feature_names,
-                    feature_types,
-                    group,
-                    qid,
-                    label_lower_bound,
-                    label_upper_bound,
-                    feature_weights,
-                )
-            ):
-                raise ValueError(
-                    "If data iterator is used as input, data like label should be "
-                    "specified as batch argument."
-                )
-
         self._init(
             data,
             ref=ref,
@@ -1602,6 +1603,7 @@ class QuantileDMatrix(DMatrix, _RefMixIn):
             # it can't be transformed twice.
             data = _transform_dlpack(data)
         if _is_iter(data):
+            _check_data_iter_meta(*meta.values())
             it = data
         else:
             it = SingleBatchInternalIter(data=data, **meta)
@@ -2479,8 +2481,12 @@ class Booster:
 
         approx_contribs :
             Approximate the contributions of each feature.  Used when ``pred_contribs``
-            or ``pred_interactions`` is set to True.  Changing the default of this
-            parameter (False) is not recommended.
+            is set to True.  Changing the default of this parameter (False) is not
+            recommended.
+
+            .. deprecated:: 3.5.0
+
+                Using ``approx_contribs`` with ``pred_interactions`` raises an error.
 
         pred_interactions :
             When this is True the output will be a matrix of size (nsample,
@@ -2674,6 +2680,8 @@ class Booster:
             _transform_arrow_table,
             _transform_pandas_df,
             _transform_polars_df,
+            is_scipy_csr,
+            transform_scipy_sparse,
         )
 
         if _is_cudf_pandas(data):
@@ -2741,9 +2749,7 @@ class Booster:
                 )
             )
             return _prediction_output(shape, dims, preds, False)
-        if isinstance(data, scipy.sparse.csr_matrix):
-            from .data import transform_scipy_sparse
-
+        if is_scipy_csr(data):
             data = transform_scipy_sparse(data, True)
             _check_call(
                 _LIB.XGBoosterPredictFromCSR(

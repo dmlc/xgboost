@@ -464,6 +464,10 @@ test_that("xgb.cv works with stratified folds", {
   )
   # Stratified folds should result in a different evaluation logs
   expect_true(all(cv$evaluation_log[, test_logloss_mean] != cv2$evaluation_log[, test_logloss_mean]))
+  for (label in unique(train$label)) {
+    counts <- vapply(cv2$folds, function(idx) sum(train$label[idx] == label), integer(1))
+    expect_lte(diff(range(counts)), 1L)
+  }
 })
 
 test_that("train and predict with non-strict classes", {

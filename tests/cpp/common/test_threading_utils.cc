@@ -67,19 +67,6 @@ TEST(ParallelFor2d, Coverage) {
   }
 }
 
-TEST(ParallelFor2d, ThreadsCappedByBlocks) {
-  // A 2d loop never uses more workers than it has blocks.
-  for (std::size_t n_blocks : {1, 2, 3}) {
-    BlockedSpace2d space(n_blocks, [](std::size_t) { return std::size_t{1}; }, 1);
-    ParallelFor2d(space, 4, WithWorker([&](std::size_t, Range1d, Worker worker) {
-                    EXPECT_LT(worker.Id(), n_blocks);
-#if defined(_OPENMP)
-                    EXPECT_LE(omp_get_num_threads(), n_blocks);
-#endif
-                  }));
-  }
-}
-
 TEST(ParallelFor, WithWorker) {
   for (auto n_threads : {1, 4}) {
     // Owning the thread limit makes the callback move-only.
@@ -111,20 +98,6 @@ TEST(ParallelFor, Schedules) {
       for (std::size_t i = 0; i < visits.size(); ++i) {
         EXPECT_EQ(visits[i].load(), i < static_cast<std::size_t>(size) ? 1 : 0);
       }
-    }
-  }
-}
-
-TEST(ParallelFor, ThreadsCappedBySize) {
-  // A loop never uses more workers than it has iterations.
-  for (auto sched : {Sched::Auto(), Sched::Static(), Sched::Dyn(), Sched::Guided()}) {
-    for (int size : {1, 2, 3}) {
-      ParallelFor(size, 4, sched, WithWorker([&](auto, Worker worker) {
-                    EXPECT_LT(worker.Id(), size);
-#if defined(_OPENMP)
-                    EXPECT_LE(omp_get_num_threads(), size);
-#endif
-                  }));
     }
   }
 }

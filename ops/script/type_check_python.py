@@ -33,6 +33,15 @@ class TypeCheckPaths:
         "tests/python/test_with_shap.py",
         "tests/python/test_with_polars.py",
         "tests/python/test_with_modin.py",
+        "tests/python/test_early_stopping.py",
+        "tests/python/test_training_continuation.py",
+        "tests/python/test_interpret.py",
+        "tests/python/test_monotone_constraints.py",
+        "tests/python/test_plotting.py",
+        "tests/python/test_tracker.py",
+        "tests/python/test_shap.py",
+        "tests/python/test_eval_metrics.py",
+        "tests/python/test_updaters.py",
         "tests/python-gpu/",
         "tests/test_distributed/test_with_dask/",
         "tests/test_distributed/test_with_spark/test_data.py",
@@ -40,7 +49,8 @@ class TypeCheckPaths:
         # demo
         "demo/dask/",
         "demo/guide-python/",
-        "demo/aft_survival/aft_survival_viz_demo.py",
+        "demo/aft_survival/",
+        "demo/multiclass_classification/train.py",
         # CI
         "ops/",
     )
