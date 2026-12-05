@@ -17,7 +17,6 @@
 #include "../../common/device_helpers.cuh"       // for PinnedMemory
 #include "../../common/device_vector.cuh"        // for DeviceUVector, CachingDeviceUVector
 #include "../split_evaluator.h"                  // for TreeEvaluator, EvalParam
-#include "../updater_gpu_common.cuh"             // for DeviceSplitCandidate
 #include "expand_entry.cuh"                      // for GPUExpandEntry
 #include "quantiser.cuh"                         // for GradientQuantiser
 #include "xgboost/base.h"                        // for GradientPairInt64

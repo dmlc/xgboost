@@ -37,7 +37,6 @@
 #include "hist/hist_param.h"             // for HistMakerTrainParam
 #include "param.h"                       // for TrainParam
 #include "tree_view.h"                   // for ScalarTreeView
-#include "updater_gpu_common.cuh"        // for HistBatch
 #include "updater_gpu_hist.cuh"          // for MultiTargetHistMaker
 #include "xgboost/base.h"                // for bst_idx_t
 #include "xgboost/context.h"             // for Context

@@ -18,6 +18,7 @@
 #include "../common/device_helpers.cuh"      // for MakeTransformIterator
 #include "../common/nvtx_utils.h"            // for xgboost_NVTX_FN_RANGE
 #include "../common/random.h"                // for ColumnSampler
+#include "../data/batch_utils.h"             // for DftPrefetchBatches, StaticBatch
 #include "constraints.cuh"                   // for FeatureInteractionConstraintDevice
 #include "driver.h"                          // for Driver
 #include "gpu_hist/evaluate_splits.cuh"      // for GPUHistEvaluator
@@ -27,18 +28,37 @@
 #include "gpu_hist/row_partitioner.cuh"      // for RowPartitioner
 #include "gpu_hist/sampler.cuh"              // for GradientBasedSampler
 #include "hist/hist_param.h"                 // for HistMakerTrainParam
+#include "param.h"                           // for TrainParam
 #include "sample_position.h"                 // for SamplePosition
 #include "xgboost/base.h"                    // for bst_idx_t
 #include "xgboost/collective/result.h"       // for SafeColl
 #include "xgboost/context.h"                 // for Context
+#include "xgboost/data.h"                    // for BatchParam, DMatrix
 #include "xgboost/gradient.h"                // for GradientContainer
 #include "xgboost/host_device_vector.h"      // for HostDeviceVector
+#include "xgboost/span.h"                    // for Span
+#include "xgboost/task.h"                    // for ObjInfo
 #include "xgboost/tree_model.h"              // for RegTree
 
 namespace xgboost::tree::cuda_impl {
 // Use a large number to handle external memory with deep trees.
 inline constexpr std::size_t kMaxNodeBatchSize = 1024;
 using xgboost::cuda_impl::StaticBatch;
+
+inline BatchParam HistBatch(TrainParam const& param) {
+  auto p = BatchParam{param.max_bin, TrainParam::DftSparseThreshold()};
+  p.prefetch_copy = true;
+  p.n_prefetch_batches = ::xgboost::cuda_impl::DftPrefetchBatches();
+  return p;
+}
+
+inline BatchParam ApproxBatch(TrainParam const& p, common::Span<float const> hess,
+                              ObjInfo const& task) {
+  auto batch = BatchParam{p.max_bin, hess, !task.const_hess};
+  batch.prefetch_copy = true;
+  batch.n_prefetch_batches = ::xgboost::cuda_impl::DftPrefetchBatches();
+  return batch;
+}
 
 template <typename GoLeftOp>
 struct GoLeftWrapperOp {
