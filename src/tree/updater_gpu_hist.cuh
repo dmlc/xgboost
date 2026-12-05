@@ -237,12 +237,14 @@ class MultiTargetHistMaker {
                                     h_hists);
   }
 
-  void EvaluateSplits(RegTree const& tree, std::vector<GPUExpandEntry> const& candidates,
+  void EvaluateSplits(DMatrix const* p_fmat, RegTree const& tree,
+                      std::vector<GPUExpandEntry> const& candidates,
                       common::Span<GPUExpandEntry> h_out) {
     cuda_impl::EvaluateSplits(this->ctx_, *this->cuts_, this->feature_types_,
                               *this->split_quantizer_, this->param_, this->column_sampler_.get(),
                               this->interaction_constraints_.get(), &this->histogram_,
-                              &this->evaluator_, tree, candidates, h_out, false);
+                              &this->evaluator_, tree, candidates, h_out,
+                              p_fmat->IsDense() && !collective::IsDistributed());
   }
 
  public:
@@ -317,7 +319,7 @@ class MultiTargetHistMaker {
     this->histogram_.AllReduceHist(ctx_, RegTree::kRoot, 1);
 
     auto entry = this->pinned_.GetSpan<GPUExpandEntry>(1);
-    this->EvaluateSplits(*p_tree, {}, entry);
+    this->EvaluateSplits(p_fmat, *p_tree, {}, entry);
     // Root's sum_hess is the sum of left and right child hessians
     float root_sum_hess = static_cast<float>(entry[0].left_hess + entry[0].right_hess);
     auto base_weight = this->evaluator_.GetNodeWeights().Base(RegTree::kRoot);
@@ -633,7 +635,7 @@ class MultiTargetHistMaker {
 
       if (!valid_candidates.empty()) {
         // The evaluation synchronizes the stream.
-        this->EvaluateSplits(*p_tree, valid_candidates, new_candidates);
+        this->EvaluateSplits(p_fmat, *p_tree, valid_candidates, new_candidates);
       } else {
         this->ctx_->CUDACtx()->Stream().Sync();
       }
