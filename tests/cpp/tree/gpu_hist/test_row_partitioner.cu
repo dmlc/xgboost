@@ -175,8 +175,8 @@ void GetSplit(RegTree* tree, float split_value, std::vector<GPUExpandEntry>* can
       {{RegTree::kRoot, 0, split_value, true}, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, 0.0f});
   candidates->front().nidx = 0;
   candidates->front().depth = 0;
-  candidates->front().split.fvalue = split_value;
-  candidates->front().split.findex = 0;
+  candidates->front().fvalue = split_value;
+  candidates->front().findex = 0;
 }
 
 namespace {

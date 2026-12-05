@@ -1,383 +1,472 @@
 /**
  * Copyright 2020-2026, XGBoost Contributors
  */
-#include <thrust/fill.h>  // for fill_n
+#include <thrust/execution_policy.h>  // for seq
+#include <thrust/fill.h>              // for fill_n
 
-#include <algorithm>                               // for :max
-#include <cub/device/device_segmented_reduce.cuh>  // for DeviceSegmentedReduce
-#include <cuda/std/functional>                     // for plus
-#include <limits>                                  // for numeric_limits
+#include <algorithm>                   // for max, min
+#include <cstdint>                     // for int32_t
+#include <cub/block/block_reduce.cuh>  // for BlockReduce
+#include <cub/util_type.cuh>           // for KeyValuePair
+#include <cub/warp/warp_reduce.cuh>    // for WarpReduce
+#include <cub/warp/warp_scan.cuh>      // for WarpScan
+#include <cuda/ptx>                    // for get_sreg_laneid
+#include <cuda/std/cmath>              // for isfinite
+#include <cuda/std/functional>         // for plus
+#include <limits>                      // for numeric_limits
 
-#include "../../common/categorical.h"
-#include "../../common/cuda_compat.cuh"   // for CUDA compatibility
+#include "../../common/categorical.h"     // for CatBitField, UseOneHot
 #include "../../common/cuda_context.cuh"  // for CUDAContext
 #include "../../common/nvtx_utils.h"      // for xgboost_NVTX_FN_RANGE
+#include "../hist/scan_bins.h"            // for ReverseBin, PartitionScanSize, PartitionRightSize
 #include "../split_gain.h"                // for ThresholdLossChange
 #include "evaluate_splits.cuh"
-#include "expand_entry.cuh"
-#include "histogram.cuh"  // for LoadGpair
+#include "histogram.cuh"         // for LoadGpair
+#include "xgboost/tree_model.h"  // for RegTree
 
 namespace xgboost::tree {
-// With constraints
-XGBOOST_DEVICE float LossChangeMissing(const GradientPairInt64 &scan,
-                                       const GradientPairInt64 &missing,
-                                       const GradientPairInt64 &parent_sum, const EvalParam &param,
-                                       bst_node_t nidx, bst_feature_t fidx,
-                                       TreeEvaluator::SplitEvaluator<EvalParam> evaluator,
-                                       bool &missing_left_out,  // NOLINT
-                                       GradientQuantiser const &quantiser) {
-  float missing_right_gain =
-      evaluator.CalcSplitGain(param, nidx, fidx, quantiser.ToFloatingPoint(scan),
-                              quantiser.ToFloatingPoint(parent_sum - scan));
-  if (missing.GetQuantisedGrad() == 0 && missing.GetQuantisedHess() == 0) {
-    // Without missing values both directions have the same gain, and a tie goes right. Skip the
-    // second gain, the floating point evaluation is expensive.
-    missing_left_out = false;
-    return missing_right_gain;
-  }
-  const auto left_sum = scan + missing;
-  float missing_left_gain =
-      evaluator.CalcSplitGain(param, nidx, fidx, quantiser.ToFloatingPoint(left_sum),
-                              quantiser.ToFloatingPoint(parent_sum - left_sum));
+namespace {
+using ScanT = cub::WarpScan<GradientPairInt64>;
+using ArgMaxT = cub::KeyValuePair<std::int32_t, float>;
+using MaxT = cub::WarpReduce<ArgMaxT>;
+using SumT = cub::WarpReduce<GradientPairInt64>;
 
-  missing_left_out = missing_left_gain > missing_right_gain;
-  return missing_left_out ? missing_left_gain : missing_right_gain;
+XGBOOST_DEV_INLINE bool IsBackward(SplitKind kind, DefaultDirection dir) {
+  return (kind == SplitKind::kPartition && dir == kRightDir) ||
+         (kind == SplitKind::kNumerical && dir == kLeftDir);
 }
 
-// This kernel uses block_size == warp_size. This is an unusually small block size for a cuda kernel
-// - normally a larger block size is preferred to increase the number of resident warps on each SM
-// (occupancy). In the below case each thread has a very large amount of work per thread relative to
-// typical cuda kernels. Thus the SM can be highly utilised by a small number of threads. It was
-// discovered by experiments that a small block size here is significantly faster. Furthermore,
-// using only a single warp, synchronisation barriers are eliminated and broadcasts can be performed
-// using warp intrinsics instead of slower shared memory.
-template <int kBlockSize>
-class EvaluateSplitAgent {
- public:
-  using ArgMaxT = cub::KeyValuePair<std::uint32_t, float>;
-  using BlockScanT = cub::BlockScan<GradientPairInt64, kBlockSize>;
-  using MaxReduceT = cub::WarpReduce<ArgMaxT>;
+// Sum one target's histogram bins in [begin, end). Lane 0 receives the total.
+XGBOOST_DEV_INLINE GradientPairInt64 SumBins(GradientPairInt64 const *hist, bst_bin_t begin,
+                                             bst_bin_t end, SumT::TempStorage *storage,
+                                             bst_bin_t const *sorted_idx = nullptr) {
+  GradientPairInt64 local;
+  auto lane_idx = cuda::ptx::get_sreg_laneid();
+  for (std::int64_t i = static_cast<std::int64_t>(begin) + lane_idx; i < end;
+       i += dh::WarpThreads()) {
+    local += LoadGpair(hist + (sorted_idx ? sorted_idx[i] : i));
+  }
+  return SumT{*storage}.Sum(local);
+}
 
+/**
+ * @brief Find the best split of one feature for one node, using a warp.
+ *
+ * Each pass uses one gradient sum per target. The finalizer restores the child sums
+ * from the histogram of the winning feature.
+ */
+template <std::size_t kTargets>
+struct EvaluateSplitAgent {
   struct TempStorage {
-    typename BlockScanT::TempStorage scan;
-    typename MaxReduceT::TempStorage max_reduce;
+    ScanT::TempStorage scan;
+    MaxT::TempStorage max;
+    SumT::TempStorage sum;
   };
 
-  const int fidx;
-  const int nidx;
-  const uint32_t gidx_begin;  // beginning bin
-  const uint32_t gidx_end;    // end bin for i^th feature
-  const dh::LDGIterator<float> feature_values;
-  const GradientPairInt64 *node_histogram;
-  TempStorage *temp_storage;
-  const GradientQuantiser &rounding;
-  const GradientPairInt64 parent_sum;
-  const GradientPairInt64 missing;
-  const EvalParam &param;
-  const TreeEvaluator::SplitEvaluator<EvalParam> &evaluator;
-  SumCallbackOp<GradientPairInt64> prefix_op;
-  static float constexpr kNullGain = -std::numeric_limits<bst_float>::infinity();
+  EvaluateSplitInputs const &node;
+  EvaluateSplitSharedInputs const &shared;
+  TreeEvaluator::SplitEvaluator<EvalParam> const &evaluator;
+  bst_feature_t fidx;
+  bst_bin_t begin;
+  bst_bin_t end;
+  bst_bin_t const *sorted_idx;
+  // Per-target scan prefixes, or observed totals for one-hot splits.
+  common::Span<GradientPairInt64> feature_sums;
+  TempStorage *storage;
+  DeviceSplitCandidate *best;
+  double parent_gain{0};
 
-  __device__ EvaluateSplitAgent(TempStorage *temp_storage, int fidx,
-                                const EvaluateSplitInputs &inputs,
-                                const EvaluateSplitSharedInputs &shared_inputs,
-                                const TreeEvaluator::SplitEvaluator<EvalParam> &evaluator)
-      : fidx(fidx),
-        nidx(inputs.nidx),
-        gidx_begin(__ldg(shared_inputs.feature_segments.data() + fidx)),
-        gidx_end(__ldg(shared_inputs.feature_segments.data() + fidx + 1)),
-        feature_values(shared_inputs.feature_values),
-        node_histogram(inputs.histogram.data()),
-        temp_storage(temp_storage),
-        rounding(shared_inputs.roundings[0]),
-        parent_sum(dh::LDGIterator<GradientPairInt64>(inputs.parent_sum.data())[0]),
-        // A dense matrix has no missing value, skip the reduction over the feature.
-        missing(shared_inputs.is_dense ? GradientPairInt64{} : parent_sum - ReduceFeature()),
-        param(shared_inputs.param),
-        evaluator(evaluator) {
-    static_assert(kBlockSize == 32, "This kernel relies on the assumption block_size == warp_size");
-  }
-  __device__ GradientPairInt64 ReduceFeature() {
-    GradientPairInt64 local_sum;
-    for (auto idx = gidx_begin + threadIdx.x; idx < gidx_end; idx += kBlockSize) {
-      local_sum += LoadGpair(node_histogram + idx);
+  [[nodiscard]] __device__ bst_target_t Targets() const {
+    if constexpr (kTargets == common::dynamic_extent) {
+      return shared.Targets();
+    } else {
+      return kTargets;
     }
-    return WarpSum(local_sum);
   }
 
-  __device__ __forceinline__ void Numerical(DeviceSplitCandidate *best_split) {
-    for (auto scan_begin = gidx_begin; scan_begin < gidx_end; scan_begin += kBlockSize) {
-      bool thread_active = (scan_begin + threadIdx.x) < gidx_end;
-      GradientPairInt64 bin = thread_active ? LoadGpair(node_histogram + scan_begin + threadIdx.x)
-                                            : GradientPairInt64();
-#if CUB_VERSION >= 200800
-      BlockScanT(temp_storage->scan).ExclusiveScan(bin, bin, cuda::std::plus{}, prefix_op);
-#else
-      BlockScanT(temp_storage->scan).ExclusiveScan(bin, bin, cub::Sum{}, prefix_op);
-#endif
-      // Whether the gradient of missing values is put to the left side.
-      bool missing_left = true;
-      float gain = thread_active ? LossChangeMissing(bin, missing, parent_sum, param, nidx, fidx,
-                                                     evaluator, missing_left, rounding)
-                                 : kNullGain;
-      // Find thread with best gain
-      auto best = MaxReduceT(temp_storage->max_reduce).Reduce({threadIdx.x, gain}, cub::ArgMax());
-      // This reduce result is only valid in thread 0
-      // broadcast to the rest of the warp
-      auto best_thread = __shfl_sync(dh::WarpFullMask(), best.key, 0);
+  __device__ EvaluateSplitAgent(EvaluateSplitInputs const &node,
+                                EvaluateSplitSharedInputs const &shared,
+                                TreeEvaluator::SplitEvaluator<EvalParam> const &evaluator,
+                                bst_feature_t fidx, bst_bin_t const *sorted_idx,
+                                common::Span<GradientPairInt64> feature_sums, TempStorage *storage,
+                                DeviceSplitCandidate *best)
+      : node{node},
+        shared{shared},
+        evaluator{evaluator},
+        fidx{fidx},
+        begin{static_cast<bst_bin_t>(shared.feature_segments[fidx])},
+        end{static_cast<bst_bin_t>(shared.feature_segments[fidx + 1])},
+        sorted_idx{sorted_idx},
+        feature_sums{feature_sums},
+        storage{storage},
+        best{best} {
+    common::Span<GradientQuantiser const, kTargets> roundings{shared.roundings.data(),
+                                                              this->Targets()};
+    QuantizedGradientSum<kTargets> parent{node.parent_sum.data(), roundings};
+    parent_gain = evaluator.CalcGain(node.nidx, shared.param, parent);
+  }
 
-      // Best thread updates the split
-      if (threadIdx.x == best_thread) {
-        // Use pointer from cut to indicate begin and end of bins for each feature.
-        int split_gidx = (scan_begin + threadIdx.x) - 1;
-        float fvalue = split_gidx < static_cast<int>(gidx_begin)
-                           ? -std::numeric_limits<float>::infinity()
-                           : feature_values[split_gidx];
-        GradientPairInt64 left = missing_left ? bin + missing : bin;
-        GradientPairInt64 right = parent_sum - left;
-        best_split->Update(gain, missing_left ? kLeftDir : kRightDir, fvalue, fidx, left, right,
-                           false);
+  template <SplitKind kKind, DefaultDirection kDir>
+  [[nodiscard]] __device__ bst_bin_t OrderedBin(bst_bin_t bin) const {
+    if (IsBackward(kKind, kDir)) {
+      return RevBinIdx(begin, end, bin);
+    }
+    return bin;
+  }
+  [[nodiscard]] __device__ GradientPairInt64 const *Histogram(bst_target_t t) const {
+    return node.histogram.data() + static_cast<std::size_t>(t) * shared.n_total_bins_per_target;
+  }
+
+  // Sum the observed categories once for the one-hot passes.
+  __device__ void SumCategories() {
+    auto lane_idx = cuda::ptx::get_sreg_laneid();
+    for (bst_target_t t = 0; t < this->Targets(); ++t) {
+      auto total = SumBins(this->Histogram(t), begin, end, &storage->sum);
+      if (lane_idx == 0) {
+        feature_sums[t] = total;
       }
-
       __syncwarp();
     }
   }
 
-  __device__ __forceinline__ void OneHot(DeviceSplitCandidate *best_split) {
-    for (auto scan_begin = gidx_begin; scan_begin < gidx_end; scan_begin += kBlockSize) {
-      bool thread_active = (scan_begin + threadIdx.x) < gidx_end;
-
-      auto rest = thread_active ? LoadGpair(node_histogram + scan_begin + threadIdx.x)
-                                : GradientPairInt64();
-      GradientPairInt64 bin = parent_sum - rest - missing;
-      // Whether the gradient of missing values is put to the left side.
-      bool missing_left = true;
-      float gain = thread_active ? LossChangeMissing(bin, missing, parent_sum, param, nidx, fidx,
-                                                     evaluator, missing_left, rounding)
-                                 : kNullGain;
-
-      // Find thread with best gain
-      auto best = MaxReduceT(temp_storage->max_reduce).Reduce({threadIdx.x, gain}, cub::ArgMax());
-      // This reduce result is only valid in thread 0
-      // broadcast to the rest of the warp
-      auto best_thread = __shfl_sync(dh::WarpFullMask(), best.key, 0);
-      // Best thread updates the split
-      if (threadIdx.x == best_thread) {
-        auto split_gidx = scan_begin + threadIdx.x;
-        float fvalue = feature_values[split_gidx];
-        GradientPairInt64 left = missing_left ? bin + missing : bin;
-        GradientPairInt64 right = parent_sum - left;
-        best_split->UpdateCat(gain, missing_left ? kLeftDir : kRightDir,
-                              static_cast<bst_cat_t>(fvalue), fidx, left, right);
+  // After summing the observed bins, compare each target with its node total.
+  [[nodiscard]] __device__ bool HasMissing() const {
+    for (bst_target_t t = 0, n_targets = this->Targets(); t < n_targets; ++t) {
+      if (!(feature_sums[t] == node.parent_sum[t])) {
+        return true;
       }
-
-      __syncwarp();
     }
+    return false;
   }
-  /**
-   * \brief Gather and update the best split.
-   */
-  __device__ __forceinline__ void PartitionUpdate(bst_bin_t scan_begin, bool thread_active,
-                                                  bool missing_left, bst_bin_t it,
-                                                  GradientPairInt64 const &left_sum,
-                                                  GradientPairInt64 const &right_sum,
-                                                  DeviceSplitCandidate *best_split) {
-    auto gain = thread_active
-                    ? evaluator.CalcSplitGain(param, nidx, fidx, rounding.ToFloatingPoint(left_sum),
-                                              rounding.ToFloatingPoint(right_sum))
-                    : kNullGain;
 
-    // Find thread with best gain
-    auto best = MaxReduceT(temp_storage->max_reduce).Reduce({threadIdx.x, gain}, cub::ArgMax());
-    // This reduce result is only valid in thread 0
-    // broadcast to the rest of the warp
-    auto best_thread = __shfl_sync(0xffffffff, best.key, 0);
-    // Best thread updates the split
-    if (threadIdx.x == best_thread) {
-      assert(thread_active);
-      // index of best threshold inside a feature.
-      auto best_thresh = it - gidx_begin;
-      best_split->UpdateCat(gain, missing_left ? kLeftDir : kRightDir, best_thresh, fidx, left_sum,
-                            right_sum);
+  // Lane 0 seeds the scan with the preceding tiles' sum and saves the updated sum.
+  [[nodiscard]] __device__ GradientPairInt64 ScanTile(GradientPairInt64 bin, bst_target_t t,
+                                                      bst_bin_t lane_idx) {
+    if (lane_idx == 0) {
+      bin += feature_sums[t];
     }
-
+    GradientPairInt64 aggregate;
+    ScanT(storage->scan).InclusiveScan(bin, bin, cuda::std::plus{}, aggregate);
     __syncwarp();
-  }
-  /**
-   * \brief Partition-based split for categorical feature.
-   */
-  __device__ __forceinline__ void Partition(DeviceSplitCandidate *best_split,
-                                            common::Span<bst_bin_t const> sorted_idx,
-                                            EvalParam const &param) {
-    bst_bin_t n_bins_feature = gidx_end - gidx_begin;
-    auto n_bins = std::min(param.max_cat_threshold, n_bins_feature);
-
-    bst_bin_t it_begin = gidx_begin;
-    bst_bin_t it_end = it_begin + n_bins - 1;
-
-    // forward
-    for (bst_bin_t scan_begin = it_begin; scan_begin < it_end; scan_begin += kBlockSize) {
-      auto it = scan_begin + static_cast<bst_bin_t>(threadIdx.x);
-      bool thread_active = it < it_end;
-
-      auto right_sum =
-          thread_active ? LoadGpair(node_histogram + sorted_idx[it]) : GradientPairInt64();
-      // No min value for cat feature, use inclusive scan.
-      BlockScanT(temp_storage->scan).InclusiveSum(right_sum, right_sum, prefix_op);
-      GradientPairInt64 left_sum = parent_sum - right_sum;
-
-      PartitionUpdate(scan_begin, thread_active, true, it, left_sum, right_sum, best_split);
+    if (lane_idx == 0) {
+      feature_sums[t] = aggregate;
     }
+    return bin;
+  }
 
-    // backward
-    it_begin = gidx_end - 1;
-    it_end = it_begin - n_bins + 1;
-    prefix_op = SumCallbackOp<GradientPairInt64>{};  // reset
+  /**
+   * @brief Enumerate split points for a feature.
+   *
+   * @tparam kDir The default direction for missing values. One-hot starts with kLeftDir
+   *              and evaluates both directions if there are missing values.
+   */
+  template <SplitKind kKind, DefaultDirection kDir>
+  __device__ void Enumerate() {
+    auto const lane_idx = static_cast<bst_bin_t>(cuda::ptx::get_sreg_laneid());
+    auto n_targets = this->Targets();
+    auto limit = this->end;
+    if constexpr (kKind == SplitKind::kPartition) {
+      limit = begin + PartitionScanSize(end - begin, shared.param.max_cat_threshold);
+    }
+    if constexpr (kKind != SplitKind::kOneHot) {
+      for (bst_target_t t = lane_idx; t < n_targets; t += dh::WarpThreads()) {
+        feature_sums[t] = GradientPairInt64{};
+      }
+      __syncwarp();
+    }
+    // A tile has the same size of a CUDA warp.
+    for (std::int64_t tile = begin; tile < limit; tile += dh::WarpThreads()) {
+      auto bin_idx = tile + lane_idx;
+      auto pos = static_cast<bst_bin_t>(std::min<std::int64_t>(bin_idx, limit - 1));
+      auto bin_offset = this->OrderedBin<kKind, kDir>(pos);
+      if constexpr (kKind == SplitKind::kPartition) {
+        bin_offset = sorted_idx[bin_offset];
+      }
+      double gain = 0, left_hess = 0, right_hess = 0;
+      for (bst_target_t t = 0; t < n_targets; ++t) {
+        auto bin =
+            bin_idx < limit ? LoadGpair(this->Histogram(t) + bin_offset) : GradientPairInt64{};
+        if constexpr (kKind != SplitKind::kOneHot) {
+          bin = this->ScanTile(bin, t, lane_idx);
+        } else if constexpr (kDir == kRightDir) {
+          bin = feature_sums[t] - bin;
+        }
+        auto rounding = shared.roundings[t];
+        auto child = rounding.ToFloatingPoint(bin);
+        auto sibling = rounding.ToFloatingPoint(node.parent_sum[t] - bin);
+        auto const &left = kDir == kRightDir ? child : sibling;
+        auto const &right = kDir == kRightDir ? sibling : child;
+        left_hess += left.GetHess();
+        right_hess += right.GetHess();
+        gain += evaluator.CalcTargetSplitGain(shared.param, node.nidx, fidx, t, n_targets == 1,
+                                              left, right);
+      }
+      float loss_chg = -std::numeric_limits<float>::infinity();
+      if (bin_idx < limit && IsValidSplit(shared.param, left_hess, right_hess, n_targets)) {
+        // Subtract the parent gain in double before narrowing, as the CPU implementation does.
+        auto candidate_gain = static_cast<float>(gain - parent_gain);
+        // Discard overflow before ArgMax so it cannot hide a finite candidate in this tile.
+        if (cuda::std::isfinite(candidate_gain)) {
+          loss_chg = candidate_gain;
+        }
+      }
 
-    for (bst_bin_t scan_begin = it_begin; scan_begin > it_end; scan_begin -= kBlockSize) {
-      auto it = scan_begin - static_cast<bst_bin_t>(threadIdx.x);
-      bool thread_active = it > it_end;
+      auto max = MaxT(storage->max).Reduce({lane_idx, loss_chg}, cub::ArgMax{});
+      // Lane 0 owns the candidate throughout both passes.
+      if (lane_idx == 0 && tile + max.key < limit) {
+        auto bin = static_cast<bst_bin_t>(tile + max.key);
+        best->Update(max.value, this->OrderedBin<kKind, kDir>(bin), kDir, kKind);
+      }
+      __syncwarp();
+    }
+  }
 
-      auto left_sum =
-          thread_active ? LoadGpair(node_histogram + sorted_idx[it]) : GradientPairInt64();
-      // No min value for cat feature, use inclusive scan.
-      BlockScanT(temp_storage->scan).InclusiveSum(left_sum, left_sum, prefix_op);
-      GradientPairInt64 right_sum = parent_sum - left_sum;
-
-      PartitionUpdate(scan_begin, thread_active, false, it, left_sum, right_sum, best_split);
+  __device__ void OneHot() {
+    bool has_missing = false;
+    if (!shared.is_dense) {
+      this->SumCategories();
+      has_missing = this->HasMissing();
+    }
+    this->Enumerate<SplitKind::kOneHot, kLeftDir>();
+    if (has_missing) {
+      this->Enumerate<SplitKind::kOneHot, kRightDir>();
+    }
+  }
+  __device__ void Partition() {
+    this->Enumerate<SplitKind::kPartition, kLeftDir>();
+    this->Enumerate<SplitKind::kPartition, kRightDir>();
+  }
+  __device__ void Numerical() {
+    this->Enumerate<SplitKind::kNumerical, kRightDir>();
+    // Without missing values, the backward pass enumerates the same splits.
+    auto has_missing = !shared.is_dense && this->HasMissing();
+    // Finish reading the observed sums before the backward pass resets the prefixes.
+    __syncwarp();
+    if (has_missing) {
+      this->Enumerate<SplitKind::kNumerical, kLeftDir>();
     }
   }
 };
 
-template <int kBlockThreads>
-__global__ __launch_bounds__(kBlockThreads) void EvaluateSplitsKernel(
-    bst_feature_t max_active_features, common::Span<const EvaluateSplitInputs> d_inputs,
-    const EvaluateSplitSharedInputs shared_inputs, common::Span<bst_bin_t const> sorted_idx,
-    const TreeEvaluator::SplitEvaluator<EvalParam> evaluator,
-    common::Span<DeviceSplitCandidate> out_candidates) {
-  // Aligned && shared storage for best_split
-  __shared__ cub::Uninitialized<DeviceSplitCandidate> uninitialized_split;
-  DeviceSplitCandidate &best_split = uninitialized_split.Alias();
+// This kernel uses block_size == warp_size. Each thread has a large amount of work, and
+// with a single warp, synchronisation is performed with warp intrinsics.
+template <std::size_t kTargets>
+__global__ __launch_bounds__(dh::WarpThreads()) void EvaluateSplitsKernel(
+    common::Span<EvaluateSplitInputs const> nodes, EvaluateSplitSharedInputs shared,
+    common::Span<bst_bin_t const> sorted_idx, TreeEvaluator::SplitEvaluator<EvalParam> evaluator,
+    common::Span<GradientPairInt64> scan_sums, common::Span<DeviceSplitCandidate> out) {
+  using Enumerator = EvaluateSplitAgent<kTargets>;
+  __shared__ typename Enumerator::TempStorage storage;
+  DeviceSplitCandidate best;
 
-  if (threadIdx.x == 0) {
-    best_split = DeviceSplitCandidate{};
+  auto const lane_idx = cuda::ptx::get_sreg_laneid();
+  auto n_features = shared.max_active_feature;
+  std::size_t nidx_in_set = blockIdx.x / n_features;
+  auto const &node = nodes[nidx_in_set];
+  decltype(sorted_idx) node_sorted_idx;
+  if (!sorted_idx.empty()) {
+    node_sorted_idx = sorted_idx.subspan(nidx_in_set * shared.n_total_bins_per_target,
+                                         shared.n_total_bins_per_target);
   }
-
-  __syncthreads();
-
-  // Allocate blocks to one feature of one node
-  const auto input_idx = blockIdx.x / max_active_features;
-  const EvaluateSplitInputs &inputs = d_inputs[input_idx];
-  // One block for each feature. Features are sampled, so fidx != blockIdx.x
-  // Some blocks may not have any feature to work on, they record an empty candidate.
-  auto feature_offset =
-      static_cast<decltype(inputs.feature_set.size())>(blockIdx.x % max_active_features);
-  if (feature_offset >= inputs.feature_set.size()) {
-    if (threadIdx.x == 0) {
-      out_candidates[blockIdx.x] = best_split;
+  // Features are sampled, some blocks may not have any feature to work on.
+  auto fidx_in_set = blockIdx.x % n_features;
+  if (fidx_in_set >= node.feature_set.size()) {
+    if (lane_idx == 0) {
+      out[blockIdx.x] = best;
     }
     return;
   }
-  int fidx = inputs.feature_set[feature_offset];
 
-  using AgentT = EvaluateSplitAgent<kBlockThreads>;
-  __shared__ typename AgentT::TempStorage temp_storage;
-  AgentT agent(&temp_storage, fidx, inputs, shared_inputs, evaluator);
+  auto fidx = node.feature_set[fidx_in_set];
+  auto n_targets = kTargets == common::dynamic_extent ? shared.Targets() : kTargets;
+  auto feature_sums =
+      scan_sums.subspan(static_cast<std::size_t>(blockIdx.x) * n_targets, n_targets);
 
-  if (common::IsCat(shared_inputs.feature_types, fidx)) {
-    auto n_bins_in_feat =
-        shared_inputs.feature_segments[fidx + 1] - shared_inputs.feature_segments[fidx];
-    if (common::UseOneHot(n_bins_in_feat, shared_inputs.param.max_cat_to_onehot)) {
-      agent.OneHot(&best_split);
-    } else {
-      auto total_bins = shared_inputs.n_total_bins_per_target;
-      auto offset = total_bins * static_cast<bst_idx_t>(input_idx);
-      auto node_sorted_idx = sorted_idx.subspan(offset, total_bins);
-      agent.Partition(&best_split, node_sorted_idx, shared_inputs.param);
+  Enumerator enumerator{node,         shared,   evaluator, fidx, node_sorted_idx.data(),
+                        feature_sums, &storage, &best};
+  switch (shared.FeatSplitKind(fidx)) {
+    case SplitKind::kPartition: {
+      enumerator.Partition();
+      break;
     }
+    case SplitKind::kOneHot: {
+      enumerator.OneHot();
+      break;
+    }
+    case SplitKind::kNumerical: {
+      enumerator.Numerical();
+      break;
+    }
+  }
+  if (lane_idx == 0) {
+    best.loss_chg = ThresholdLossChange(best.loss_chg, enumerator.parent_gain, n_targets);
+    out[blockIdx.x] = best;
+  }
+}
+
+// Each warp restores the non-missing child's sum for one target at a time.
+template <std::int32_t kBlockThreads>
+__device__ void RestoreBest(EvaluateSplitInputs const &input, bst_bin_t n_bins_per_targets,
+                            DeviceSplitCandidate const &split, bst_bin_t begin, bst_bin_t end,
+                            bst_bin_t const *sorted_idx, common::Span<GradientPairInt64> sums) {
+  constexpr auto kWarps = kBlockThreads / dh::WarpThreads();
+  __shared__ SumT::TempStorage storage[kWarps];
+  auto warp_idx = threadIdx.x / dh::WarpThreads();
+  auto lane_idx = cuda::ptx::get_sreg_laneid();
+  // SumBins uses a half-open range [begin, end). Suppose the feature has bins 10 through
+  // 14 and split.bin == 12:
+  // - Backward scan: The scan accumulated 14, 13, 12. Setting begin = split.bin gives [12, 15)
+  // - Forward scan: The scan accumulated 10, 11, 12. Setting end = split.bin + 1 gives [10, 13)
+  if (split.kind == SplitKind::kOneHot) {
+    if (split.dir == kLeftDir) {
+      begin = split.bin;
+      end = split.bin + 1;
+    }
+  } else if (IsBackward(split.kind, split.dir)) {
+    begin = split.bin;
   } else {
-    agent.Numerical(&best_split);
+    end = split.bin + 1;
   }
 
-  __syncthreads();
+  for (std::size_t t = warp_idx; t < sums.size(); t += kWarps) {
+    auto hist = input.histogram.data() + t * n_bins_per_targets;
+    auto sum = SumBins(hist, begin, end, &storage[warp_idx], sorted_idx);
+    if (lane_idx == 0) {
+      if (split.kind == SplitKind::kOneHot && split.dir == kRightDir) {
+        // The left child receives every observed category except the selected one.
+        sum -= LoadGpair(hist + split.bin);
+      }
+      sums[t] = sum;
+    }
+    __syncwarp();
+  }
+}
+
+// Encode the numerical threshold or the categories routed to the right child.
+__device__ void SetSplitValue(EvaluateSplitSharedInputs const &shared,
+                              common::Span<bst_bin_t const> node_sorted_idx,
+                              common::Span<CatWordT> d_split_cats, GPUExpandEntry *entry) {
+  auto const &split = entry->split;
+  auto begin = static_cast<bst_bin_t>(shared.feature_segments[entry->findex]);
+  if (!split.IsCategorical()) {
+    // The backward scan places the split before the winning bin.
+    auto cut = split.dir == kLeftDir ? split.bin - 1 : split.bin;
+    entry->fvalue =
+        cut < begin ? -std::numeric_limits<float>::infinity() : shared.feature_values[cut];
+    return;
+  }
+
+  entry->fvalue = std::numeric_limits<float>::quiet_NaN();
+  auto size = shared.cat_storage_size;
+  auto node_cats = d_split_cats.subspan(entry->nidx * size, size);
+  thrust::fill_n(thrust::seq, node_cats.data(), node_cats.size(), CatWordT{0});
+  common::CatBitField cats{node_cats};
+  if (split.kind == SplitKind::kOneHot) {
+    cats.Set(common::AsCat(shared.feature_values[split.bin]));
+    return;
+  }
+
+  auto n_right = PartitionRightSize(split.bin - begin, split.dir == kLeftDir);
+  for (auto bin : node_sorted_idx.subspan(begin, n_right)) {
+    cats.Set(common::AsCat(shared.feature_values[bin]));
+  }
+}
+
+// Return the winning index within the sampled feature set to every thread in the block.
+template <std::int32_t kBlockThreads>
+__device__ bst_feature_t BestSplitIndex(common::Span<DeviceSplitCandidate const> splits) {
+  using Key = cub::KeyValuePair<bst_feature_t, float>;
+  using Reduce = cub::BlockReduce<Key, kBlockThreads>;
+  __shared__ typename Reduce::TempStorage storage;
+  __shared__ bst_feature_t best_fidx;
+
+  // ArgMax breaks gain ties by position. Sampled features are sorted, so the lower ID wins ties.
+  Key best{static_cast<bst_feature_t>(splits.size()), -std::numeric_limits<float>::infinity()};
+  for (std::size_t i = threadIdx.x; i < splits.size(); i += kBlockThreads) {
+    best = cub::ArgMax{}(best, Key{static_cast<bst_feature_t>(i), splits[i].loss_chg});
+  }
+  best = Reduce{storage}.Reduce(best, cub::ArgMax{});
+  // Broadcast the best through the shared memory.
   if (threadIdx.x == 0) {
-    // Record best loss for each feature
-    out_candidates[blockIdx.x] = best_split;
+    best_fidx = best.key;
+  }
+  __syncthreads();
+  return best_fidx;
+}
+
+// Thread 0 writes the node weights and totals the child Hessians across targets.
+__device__ void SetNodeWeights(EvaluateSplitInputs const &input,
+                               EvaluateSplitSharedInputs const &shared,
+                               TreeEvaluator::SplitEvaluator<EvalParam> evaluator,
+                               GPUHistEvaluator::NodeWeightBuffer weights, GPUExpandEntry *entry) {
+  auto nidx = input.nidx;
+  auto base_weight = weights.Base(nidx);
+  auto left_weight = weights.Left(nidx);
+  auto right_weight = weights.Right(nidx);
+  for (bst_target_t t = 0; t < shared.Targets(); ++t) {
+    auto const &rounding = shared.roundings[t];
+    auto parent = rounding.ToFloatingPoint(input.parent_sum[t]);
+    base_weight[t] = evaluator.CalcWeight(nidx, t, shared.param, parent);
+    if (entry->child_sum.empty()) {
+      // A node without a split keeps its total Hessian in left_hess.
+      entry->left_hess += parent.GetHess();
+      continue;
+    }
+    auto sum = entry->child_sum[t];
+    auto child = rounding.ToFloatingPoint(sum);
+    auto sibling = rounding.ToFloatingPoint(input.parent_sum[t] - sum);
+    auto const &left = entry->split.dir == kRightDir ? child : sibling;
+    auto const &right = entry->split.dir == kRightDir ? sibling : child;
+    auto [lw, rw] = evaluator.CalcSplitWeights(shared.param, nidx, entry->findex, t, left, right);
+    left_weight[t] = lw;
+    right_weight[t] = rw;
+    entry->left_hess += left.GetHess();
+    entry->right_hess += right.GetHess();
   }
 }
 
-__device__ DeviceSplitCandidate operator+(const DeviceSplitCandidate &a,
-                                          const DeviceSplitCandidate &b) {
-  return b.loss_chg > a.loss_chg ? b : a;
-}
-
-/**
- * \brief Set the bits for categorical splits based on the split threshold.
- */
-__device__ void SetCategoricalSplit(const EvaluateSplitSharedInputs &shared_inputs,
-                                    common::Span<bst_bin_t const> d_sorted_idx, bst_feature_t fidx,
-                                    std::size_t input_idx,
-                                    common::Span<common::CatBitField::value_type> out,
-                                    DeviceSplitCandidate const &out_split) {
-  auto out_cats = common::CatBitField{out};
-
-  // Simple case for one hot split
-  if (common::UseOneHot(shared_inputs.FeatureBins(fidx), shared_inputs.param.max_cat_to_onehot)) {
-    out_cats.Set(common::AsCat(out_split.thresh));
-    return;
+// One block for each node. Wide datasets have many candidates per node, a single warp
+// cannot saturate the memory bandwidth.
+template <std::int32_t kBlockThreads>
+__global__ __launch_bounds__(kBlockThreads) void FinalizeSplitsKernel(
+    common::Span<EvaluateSplitInputs const> d_inputs, EvaluateSplitSharedInputs shared,
+    common::Span<bst_bin_t const> d_sorted_idx, TreeEvaluator::SplitEvaluator<EvalParam> evaluator,
+    common::Span<DeviceSplitCandidate const> d_splits, GPUHistEvaluator::NodeWeightBuffer d_weights,
+    common::Span<GradientPairInt64> d_split_sums, common::Span<CatWordT> d_split_cats,
+    common::Span<GPUExpandEntry> out_splits) {
+  std::size_t nidx_in_set = blockIdx.x;
+  auto const &input = d_inputs[nidx_in_set];
+  auto n_features = shared.max_active_feature;
+  auto node_splits = d_splits.subspan(nidx_in_set * n_features, n_features);
+  auto best = BestSplitIndex<kBlockThreads>(node_splits);
+  GPUExpandEntry entry{input.nidx, input.depth};
+  if (best < node_splits.size() && node_splits[best].bin >= 0) {
+    auto const split = node_splits[best];
+    auto fidx = input.feature_set[best];
+    auto begin = static_cast<bst_bin_t>(shared.feature_segments[fidx]);
+    auto n_targets = shared.Targets();
+    auto split_sum =
+        d_split_sums.subspan(static_cast<std::size_t>(input.nidx) * n_targets, n_targets);
+    common::Span<bst_bin_t const> node_sorted_idx;
+    if (split.kind == SplitKind::kPartition) {
+      auto n_bins = shared.n_total_bins_per_target;
+      node_sorted_idx = d_sorted_idx.subspan(nidx_in_set * n_bins, n_bins);
+    }
+    RestoreBest<kBlockThreads>(input, shared.n_total_bins_per_target, split, begin,
+                               shared.feature_segments[fidx + 1], node_sorted_idx.data(),
+                               split_sum);
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      entry.split = split;
+      entry.findex = fidx;
+      entry.child_sum = split_sum;
+      SetSplitValue(shared, node_sorted_idx, d_split_cats, &entry);
+    }
   }
-
-  // partition-based split
-  auto node_sorted_idx = d_sorted_idx.subspan(shared_inputs.n_total_bins_per_target * input_idx,
-                                              shared_inputs.n_total_bins_per_target);
-  auto const best_thresh = out_split.thresh;
-  if (best_thresh == -1) {
-    return;
+  if (threadIdx.x == 0) {
+    SetNodeWeights(input, shared, evaluator, d_weights, &entry);
+    out_splits[nidx_in_set] = entry;
   }
-  auto f_sorted_idx = node_sorted_idx.subspan(shared_inputs.feature_segments[fidx],
-                                              shared_inputs.FeatureBins(fidx));
-  bool forward = out_split.dir == kLeftDir;
-  bst_bin_t partition = forward ? best_thresh + 1 : best_thresh;
-  auto beg = dh::tcbegin(f_sorted_idx);
-  assert(partition > 0 && "Invalid partition.");
-  thrust::for_each(thrust::seq, beg, beg + partition, [&](bst_bin_t bin) {
-    auto cat = shared_inputs.feature_values[bin];
-    out_cats.Set(common::AsCat(cat));
-  });
-}
-
-namespace {
-void LaunchEvaluateSplits(Context const *ctx, common::Span<EvaluateSplitInputs const> d_inputs,
-                          EvaluateSplitSharedInputs const &shared_inputs,
-                          common::Span<bst_bin_t const> d_sorted_idx,
-                          TreeEvaluator::SplitEvaluator<EvalParam> evaluator,
-                          common::Span<DeviceSplitCandidate> out_splits) {
-  auto max_active_features = shared_inputs.max_active_feature;
-  size_t combined_num_features = static_cast<std::size_t>(max_active_features) * d_inputs.size();
-  CHECK_LE(combined_num_features, std::numeric_limits<std::uint32_t>::max());
-  // Every block writes its candidate, no initialization is needed.
-  dh::TemporaryArray<DeviceSplitCandidate> feature_best_splits(combined_num_features);
-
-  // One block for each feature
-  std::uint32_t constexpr kBlockThreads = dh::WarpThreads();
-  dh::LaunchKernel{static_cast<uint32_t>(combined_num_features), kBlockThreads, 0,  // NOLINT
-                   ctx->CUDACtx()->Stream()}(
-      EvaluateSplitsKernel<kBlockThreads>, max_active_features, d_inputs, shared_inputs,
-      d_sorted_idx, evaluator, dh::ToSpan(feature_best_splits));
-
-  // Reduce to get best candidate for left and right child over all features
-  auto reduce_offset = dh::MakeTransformIterator<size_t>(
-      dh::make_counting_iterator(0llu),
-      [=] __device__(size_t idx) -> size_t { return idx * max_active_features; });
-  size_t temp_storage_bytes = 0;
-  auto num_segments = out_splits.size();
-  dh::safe_cuda(cub::DeviceSegmentedReduce::Sum(
-      nullptr, temp_storage_bytes, feature_best_splits.data(), out_splits.data(), num_segments,
-      reduce_offset, reduce_offset + 1, ctx->CUDACtx()->Stream()));
-  dh::TemporaryArray<int8_t> temp(temp_storage_bytes);
-  dh::safe_cuda(cub::DeviceSegmentedReduce::Sum(
-      temp.data().get(), temp_storage_bytes, feature_best_splits.data(), out_splits.data(),
-      num_segments, reduce_offset, reduce_offset + 1, ctx->CUDACtx()->Stream()));
 }
 }  // anonymous namespace
 
@@ -402,9 +491,11 @@ void GPUHistEvaluator::EvaluateSplits(Context const *ctx,
                                       bst_node_t max_nidx,
                                       common::Span<GPUExpandEntry> out_splits) {
   xgboost_NVTX_FN_RANGE();
+  auto n_targets = shared_inputs.Targets();
   auto evaluator = this->GetEvaluator();
-  CHECK_EQ(shared_inputs.Targets(), evaluator.n_targets);
-  CHECK_LT(shared_inputs.max_active_feature, shared_inputs.feature_segments.size());
+  CHECK_EQ(n_targets, evaluator.n_targets);
+  auto n_features = shared_inputs.max_active_feature;
+  CHECK_LT(n_features, shared_inputs.feature_segments.size());
 
   std::uint32_t n_nodes = d_inputs.size();
   CHECK_EQ(n_nodes, out_splits.size());
@@ -414,52 +505,32 @@ void GPUHistEvaluator::EvaluateSplits(Context const *ctx,
 
   // Allocate weight and split sum storage on demand for the maximum node ID being evaluated.
   this->node_cat_storage_size_ = shared_inputs.cat_storage_size;
-  Grow(&this->node_weights_, max_nidx, shared_inputs.Targets() * NodeWeightBuffer::kWeightsPerNode);
-  Grow(&this->split_sums_, max_nidx, shared_inputs.Targets());
+  Grow(&this->node_weights_, max_nidx, n_targets * NodeWeightBuffer::kWeightsPerNode);
+  Grow(&this->split_sums_, max_nidx, n_targets);
   Grow(&this->split_cats_, max_nidx, this->node_cat_storage_size_);
 
   auto d_sorted_idx = this->SortHistogram(ctx, d_inputs, shared_inputs);
 
-  dh::TemporaryArray<DeviceSplitCandidate> splits_out_storage(d_inputs.size());
-  auto out = dh::ToSpan(splits_out_storage);
-  if (shared_inputs.max_active_feature != 0) {
-    LaunchEvaluateSplits(ctx, d_inputs, shared_inputs, d_sorted_idx, evaluator, out);
-  }
+  // Find the best split for each feature. Empty workers in distributed training have no
+  // feature and produce no valid split.
+  std::size_t n_blocks = static_cast<std::size_t>(n_nodes) * n_features;
+  dh::CachingDeviceUVector<DeviceSplitCandidate> d_splits(n_blocks);
+  this->scan_sums_.clear();
+  this->scan_sums_.resize(n_blocks * n_targets);
+  auto kernel =
+      n_targets == 1 ? EvaluateSplitsKernel<1> : EvaluateSplitsKernel<common::dynamic_extent>;
+  CHECK_LE(n_blocks, std::numeric_limits<std::uint32_t>::max());
+  dh::LaunchKernel{static_cast<std::uint32_t>(n_blocks), dh::WarpThreads(), 0,  // NOLINT
+                   ctx->CUDACtx()->Stream()}(kernel, d_inputs, shared_inputs, d_sorted_idx,
+                                             evaluator, dh::ToSpan(this->scan_sums_),
+                                             dh::ToSpan(d_splits));
 
-  auto d_weights = this->GetNodeWeights();
-  auto d_split_sums = dh::ToSpan(this->split_sums_);
-  auto d_split_cats = dh::ToSpan(this->split_cats_);
-  dh::LaunchN(d_inputs.size(), ctx->CUDACtx()->Stream(), [=] __device__(std::size_t i) {
-    auto const &input = d_inputs[i];
-    auto nidx = input.nidx;
-    auto const &rounding = shared_inputs.roundings[0];
-    auto parent = rounding.ToFloatingPoint(input.parent_sum[0]);
-    d_weights.Base(nidx)[0] = evaluator.CalcWeight(nidx, shared_inputs.param, parent);
-
-    auto split = shared_inputs.max_active_feature == 0 ? DeviceSplitCandidate{} : out[i];
-    float parent_gain = evaluator.CalcGain(nidx, shared_inputs.param, parent);
-    split.loss_chg = ThresholdLossChange(split.loss_chg - parent_gain, parent_gain);
-    auto &entry = out_splits[i];
-    entry = GPUExpandEntry{nidx, input.depth, split, parent.GetHess(), 0.0};
-
-    auto cat_storage_size = shared_inputs.cat_storage_size;
-    auto node_cats = d_split_cats.subspan(nidx * cat_storage_size, cat_storage_size);
-    thrust::fill_n(thrust::seq, node_cats.data(), node_cats.size(), CatWordT{0});
-    if (split.findex < 0) {
-      return;
-    }
-    if (split.is_cat) {
-      SetCategoricalSplit(shared_inputs, d_sorted_idx, split.findex, i, node_cats, split);
-    }
-
-    d_split_sums[nidx] = split.dir == kRightDir ? split.left_sum : split.right_sum;
-    auto left = rounding.ToFloatingPoint(split.left_sum);
-    auto right = rounding.ToFloatingPoint(split.right_sum);
-    d_weights.Left(nidx)[0] = evaluator.CalcWeight(nidx, shared_inputs.param, left);
-    d_weights.Right(nidx)[0] = evaluator.CalcWeight(nidx, shared_inputs.param, right);
-    entry.left_hess = left.GetHess();
-    entry.right_hess = right.GetHess();
-  });
+  // Find the best split for each node, then calculate and persist weights and categories.
+  constexpr std::int32_t kFinalizeThreads = 256;
+  dh::LaunchKernel{n_nodes, kFinalizeThreads, 0, ctx->CUDACtx()->Stream()}(  // NOLINT
+      FinalizeSplitsKernel<kFinalizeThreads>, d_inputs, shared_inputs, d_sorted_idx, evaluator,
+      dh::ToSpan(d_splits), this->GetNodeWeights(), dh::ToSpan(this->split_sums_),
+      dh::ToSpan(this->split_cats_), out_splits);
 }
 
 void GPUHistEvaluator::CopyToHost(Context const *ctx, bst_node_t first_nidx, bst_node_t last_nidx) {
@@ -492,7 +563,7 @@ void GPUHistEvaluator::ApplyTreeSplit(Context const *ctx, RegTree const *p_tree,
   for (std::size_t i = 0; i < h_candidates.size(); ++i) {
     auto const &c = h_candidates[i];
     h_splits[i] = {c.nidx, p_tree->LeftChild(c.nidx), p_tree->RightChild(c.nidx),
-                   static_cast<bst_feature_t>(c.split.findex), c.split.dir};
+                   static_cast<bst_feature_t>(c.findex), c.split.dir};
     max_nidx = std::max({max_nidx, h_splits[i].left_nidx, h_splits[i].right_nidx});
   }
   this->d_splits_.resize(h_splits.size());
@@ -512,7 +583,8 @@ void GPUHistEvaluator::ApplyTreeSplit(Context const *ctx, RegTree const *p_tree,
                                                                        weights.Right(s.nidx)[t]};
                                    });
 
-  // Assign the node sums for the next evaluation.
+  // Assign the node sums for the next evaluation. Use the persistent split sums instead of
+  // the candidate's child sum, which can be stale in the loss-guide policy.
   this->AllocNodeSum(max_nidx);
   auto node_sums = dh::ToSpan(this->node_sums_);
   auto split_sums = dh::ToSpan(this->split_sums_);

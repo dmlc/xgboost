@@ -4,11 +4,11 @@
 #pragma once
 #include <cstdint>  // for uint32_t
 #include <limits>   // for numeric_limits
-#include <ostream>  // for ostream
 
 #include "../data/batch_utils.h"  // for DftPrefetchBatches, StaticBatch
 #include "param.h"                // for TrainParam
-#include "xgboost/base.h"         // for bst_bin_t
+#include "xgboost/base.h"         // for bst_bin_t, GradientPairInt64
+#include "xgboost/span.h"         // for Span
 #include "xgboost/task.h"         // for ObjInfo
 
 namespace xgboost::tree {
@@ -22,67 +22,29 @@ enum DefaultDirection {
   kRightDir
 };
 
+enum class SplitKind : std::uint32_t { kNumerical, kOneHot, kPartition };
+
+// Best split for one feature of one node.
 struct DeviceSplitCandidate {
   float loss_chg{-std::numeric_limits<float>::max()};
+  // Winning bin, including the feature offset. Partition splits use sorted bin order.
+  bst_bin_t bin{-1};
   DefaultDirection dir{kLeftDir};
-  int findex{-1};
-  float fvalue{0};
-  // categorical split, either it's the split category for OHE or the threshold for partition-based
-  // split.
-  bst_cat_t thresh{-1};
+  SplitKind kind{SplitKind::kNumerical};
 
-  // A full-width flag avoids copying uninitialized padding before left_sum to the host.
-  std::uint32_t is_cat{false};
-
-  GradientPairInt64 left_sum;
-  GradientPairInt64 right_sum;
-
-  XGBOOST_DEVICE DeviceSplitCandidate() {}  // NOLINT
-
-  XGBOOST_DEVICE void Update(float loss_chg_in, DefaultDirection dir_in, float fvalue_in,
-                             int findex_in, GradientPairInt64 left_sum_in,
-                             GradientPairInt64 right_sum_in, bool cat) {
-    if (loss_chg_in > loss_chg) {
-      loss_chg = loss_chg_in;
-      dir = dir_in;
-      fvalue = fvalue_in;
-      is_cat = cat;
-      left_sum = left_sum_in;
-      right_sum = right_sum_in;
-      findex = findex_in;
+  XGBOOST_DEV_INLINE void Update(float new_loss_chg, bst_bin_t bin, DefaultDirection dir,
+                                 SplitKind kind) {
+    if (new_loss_chg > this->loss_chg) {
+      this->loss_chg = new_loss_chg;
+      this->bin = bin;
+      this->dir = dir;
+      this->kind = kind;
     }
   }
 
-  /**
-   * @brief Update for partition-based splits.
-   */
-  XGBOOST_DEVICE void UpdateCat(float loss_chg_in, DefaultDirection dir_in, bst_cat_t thresh_in,
-                                bst_feature_t findex_in, GradientPairInt64 left_sum_in,
-                                GradientPairInt64 right_sum_in) {
-    if (loss_chg_in > loss_chg) {
-      loss_chg = loss_chg_in;
-      dir = dir_in;
-      fvalue = std::numeric_limits<float>::quiet_NaN();
-      thresh = thresh_in;
-      is_cat = true;
-      left_sum = left_sum_in;
-      right_sum = right_sum_in;
-      findex = findex_in;
-    }
-  }
-
-  friend std::ostream& operator<<(std::ostream& os, DeviceSplitCandidate const& c) {
-    os << "loss_chg:" << c.loss_chg << ", "
-       << "dir: " << c.dir << ", "
-       << "findex: " << c.findex << ", "
-       << "fvalue: " << c.fvalue << ", "
-       << "thresh: " << c.thresh << ", "
-       << "is_cat: " << c.is_cat << ", "
-       << "left sum: " << c.left_sum << ", "
-       << "right sum: " << c.right_sum << std::endl;
-    return os;
-  }
+  [[nodiscard]] XGBOOST_DEVICE bool IsCategorical() const { return kind != SplitKind::kNumerical; }
 };
+static_assert(sizeof(DeviceSplitCandidate) == 16);
 
 struct MultiSplitCandidate {
   float loss_chg{-std::numeric_limits<float>::max()};

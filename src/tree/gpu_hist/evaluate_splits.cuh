@@ -1,5 +1,7 @@
 /**
  * Copyright 2020-2026, XGBoost Contributors
+ *
+ * @brief Split evaluation shared by the scalar and the vector leaf GPU trees.
  */
 #ifndef EVALUATE_SPLITS_CUH_
 #define EVALUATE_SPLITS_CUH_
@@ -44,7 +46,7 @@ struct EvaluateSplitInputs {
   // len == n_targets
   common::Span<GradientPairInt64 const> parent_sum;
   common::Span<bst_feature_t const> feature_set;
-  // Shape: [n_targets, n_total_bins_per_tar]
+  // Shape: [n_targets, n_total_bins_per_target]
   common::Span<GradientPairInt64 const> histogram;
 };
 
@@ -75,13 +77,17 @@ struct EvaluateSplitSharedInputs {
   [[nodiscard]] XGBOOST_DEVICE bst_bin_t FeatureBins(bst_feature_t fidx) const {
     return this->feature_segments[fidx + 1] - this->feature_segments[fidx];
   }
-  // Whether the feature uses a sort-based partition split.
-  [[nodiscard]] XGBOOST_DEVICE bool IsPartition(bst_feature_t fidx) const {
-    return this->IsCategorical(fidx) &&
-           !common::UseOneHot(this->FeatureBins(fidx), this->param.max_cat_to_onehot);
+  [[nodiscard]] XGBOOST_DEVICE SplitKind FeatSplitKind(bst_feature_t fidx) const {
+    if (!this->IsCategorical(fidx)) {
+      return SplitKind::kNumerical;
+    }
+    return common::UseOneHot(this->FeatureBins(fidx), this->param.max_cat_to_onehot)
+               ? SplitKind::kOneHot
+               : SplitKind::kPartition;
   }
 };
 
+/** @brief Evaluator for both scalar and vector leaves. */
 class GPUHistEvaluator {
  public:
   // Split applied to the tree, with the IDs of the new children.
@@ -126,6 +132,8 @@ class GPUHistEvaluator {
   dh::CachingDeviceUVector<NodeSplit> d_splits_;
   // Persistent buffer for node weights, indexed by node id.
   dh::DeviceUVector<float> node_weights_;
+  // Evaluation workspace, indexed by (node in batch, sampled feature, target).
+  dh::DeviceUVector<GradientPairInt64> scan_sums_;
   // Buffer for node gradient sums. Nodes stored in this buffer are valid nodes (exist in
   // the output tree) instead of candidates. Shape: [n_nodes, n_targets]
   dh::DeviceUVector<GradientPairInt64> node_sums_;

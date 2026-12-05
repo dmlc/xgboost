@@ -115,7 +115,7 @@ struct GPUHistMakerDevice {
       nodes.split_data[i] = NodeSplitData{
           split_node, split_type, common::KCatBitField{this->evaluator_.GetNodeCats(e.nidx)}};
 
-      CHECK_EQ(split_type == FeatureType::kCategorical, e.split.is_cat);
+      CHECK_EQ(split_type == FeatureType::kCategorical, e.split.IsCategorical());
     }
     return nodes;
   }
@@ -446,25 +446,26 @@ struct GPUHistMakerDevice {
 
       auto const& split = candidate.split;
       common::Span<CatWordT const> cat_bits;
-      if (split.is_cat) {
+      if (split.IsCategorical()) {
         // should be set to nan in evaluation split.
-        CHECK(common::CheckNAN(split.fvalue));
+        CHECK(common::CheckNAN(candidate.fvalue));
         cat_bits = this->evaluator_.GetHostNodeCats(candidate.nidx);
-        auto n_words = common::CatBitField::ComputeStorageSize(cuts_->FeatureBins(split.findex));
+        auto n_words =
+            common::CatBitField::ComputeStorageSize(cuts_->FeatureBins(candidate.findex));
         CHECK_LE(n_words, cat_bits.size());
         cat_bits = cat_bits.subspan(0, n_words);
       } else {
-        CHECK(!common::CheckNAN(split.fvalue));
+        CHECK(!common::CheckNAN(candidate.fvalue));
       }
       auto nidx = candidate.nidx;
       p_tree->Expand(
-          {SplitInfo{nidx, static_cast<bst_feature_t>(split.findex), split.fvalue,
+          {SplitInfo{nidx, static_cast<bst_feature_t>(candidate.findex), candidate.fvalue,
                      split.dir == kLeftDir, cat_bits},
            {weights.Base(nidx)[0], static_cast<float>(candidate.left_hess + candidate.right_hess)},
            {weights.Left(nidx)[0], static_cast<float>(candidate.left_hess)},
            {weights.Right(nidx)[0], static_cast<float>(candidate.right_hess)},
            split.loss_chg});
-      interaction_constraints_->Split(ctx_, nidx, split.findex, p_tree->LeftChild(nidx),
+      interaction_constraints_->Split(ctx_, nidx, candidate.findex, p_tree->LeftChild(nidx),
                                       p_tree->RightChild(nidx));
     }
     this->evaluator_.ApplyTreeSplit(ctx_, p_tree, candidates);
