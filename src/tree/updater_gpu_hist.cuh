@@ -111,14 +111,14 @@ inline void CalcRootSum(Context const* ctx, linalg::MatrixView<GradientPairInt64
  * @brief Evaluate the root or the children of the candidates. Copy the results to the host
  *        and synchronize the stream before returning.
  */
-inline void EvaluateSplits(Context const* ctx, common::HistogramCuts const& cuts,
-                           common::Span<FeatureType const> feature_types,
+inline void EvaluateSplits(Context const* ctx, DMatrix const* p_fmat,
+                           common::HistogramCuts const& cuts,
                            GradientQuantiserGroup const& quantiser, TrainParam const& param,
                            common::ColumnSampler* column_sampler,
                            FeatureInteractionConstraintDevice* interaction_constraints,
                            DeviceHistogramBuilder* histogram, GPUHistEvaluator* evaluator,
                            RegTree const& tree, std::vector<GPUExpandEntry> const& candidates,
-                           common::Span<GPUExpandEntry> h_out, bool is_dense) {
+                           common::Span<GPUExpandEntry> h_out) {
   std::vector<EvaluateSplitInputs> h_inputs;
   // Keep the feature sets alive until the kernel is finished.
   std::vector<std::shared_ptr<HostDeviceVector<bst_feature_t>>> feature_sets;
@@ -155,12 +155,12 @@ inline void EvaluateSplits(Context const* ctx, common::HistogramCuts const& cuts
   EvaluateSplitSharedInputs shared{quantiser.DeviceSpan(),
                                    cuts.cut_ptrs_.ConstDeviceSpan(),
                                    cuts.cut_values_.ConstDevicePointer(),
-                                   feature_types,
+                                   p_fmat->Info().feature_types.ConstDeviceSpan(),
                                    cat_storage_size,
                                    static_cast<bst_bin_t>(cuts.TotalBins()),
                                    max_active_feature,
                                    EvalParam{param},
-                                   is_dense};
+                                   p_fmat->IsDense() && !collective::IsDistributed()};
   evaluator->EvaluateSplits(ctx, dh::ToSpan(d_inputs), shared, max_nidx, dh::ToSpan(d_out));
   dh::safe_cuda(
       cudaMemcpyAsync(h_out.data(), d_out.data(), h_out.size_bytes(), cudaMemcpyDefault, stream));
@@ -195,9 +195,6 @@ class MultiTargetHistMaker {
   GPUHistEvaluator evaluator_;
   std::shared_ptr<common::ColumnSampler> column_sampler_;
   std::shared_ptr<FeatureInteractionConstraintDevice> interaction_constraints_;
-  // Feature types on device for categorical detection, cached in Reset. Empty when there
-  // are no categorical features.
-  common::Span<FeatureType const> feature_types_;
 
   // Gradient used for building the tree structure
   linalg::Matrix<GradientPairInt64> split_gpair_;
@@ -240,11 +237,10 @@ class MultiTargetHistMaker {
   void EvaluateSplits(DMatrix const* p_fmat, RegTree const& tree,
                       std::vector<GPUExpandEntry> const& candidates,
                       common::Span<GPUExpandEntry> h_out) {
-    cuda_impl::EvaluateSplits(this->ctx_, *this->cuts_, this->feature_types_,
-                              *this->split_quantizer_, this->param_, this->column_sampler_.get(),
+    cuda_impl::EvaluateSplits(this->ctx_, p_fmat, *this->cuts_, *this->split_quantizer_,
+                              this->param_, this->column_sampler_.get(),
                               this->interaction_constraints_.get(), &this->histogram_,
-                              &this->evaluator_, tree, candidates, h_out,
-                              p_fmat->IsDense() && !collective::IsDistributed());
+                              &this->evaluator_, tree, candidates, h_out);
   }
 
  public:
@@ -260,16 +256,13 @@ class MultiTargetHistMaker {
     this->interaction_constraints_->Reset(this->ctx_, param_,
                                           static_cast<bst_feature_t>(info.num_col_));
 
-    // Cache feature types on device for categorical split detection.
-    p_fmat->Info().feature_types.SetDevice(ctx_->Device());
-    this->feature_types_ = p_fmat->Info().feature_types.ConstDeviceSpan();
-
     /**
      * Evaluator
      */
+    info.feature_types.SetDevice(ctx_->Device());
     this->evaluator_.Reset(ctx_, this->cuts_->cut_ptrs_.ConstDeviceSpan(), this->cuts_->TotalBins(),
-                           this->feature_types_, this->cuts_->HasCategorical(), this->param_,
-                           gpair_all->Shape(1));
+                           info.feature_types.ConstDeviceSpan(), this->cuts_->HasCategorical(),
+                           this->param_, gpair_all->Shape(1));
 
     /**
      * Initialize the gradient matrix

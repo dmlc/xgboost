@@ -202,11 +202,9 @@ struct GPUHistMakerDevice {
   void EvaluateSplits(DMatrix const* p_fmat, RegTree const& tree,
                       std::vector<GPUExpandEntry> const& candidates,
                       common::Span<GPUExpandEntry> h_out) {
-    cuda_impl::EvaluateSplits(
-        this->ctx_, *this->cuts_, p_fmat->Info().feature_types.ConstDeviceSpan(), *this->quantiser,
-        this->param, this->column_sampler_.get(), this->interaction_constraints_.get(),
-        &this->histogram_, &this->evaluator_, tree, candidates, h_out,
-        p_fmat->IsDense() && !collective::IsDistributed());
+    cuda_impl::EvaluateSplits(this->ctx_, p_fmat, *this->cuts_, *this->quantiser, this->param,
+                              this->column_sampler_.get(), this->interaction_constraints_.get(),
+                              &this->histogram_, &this->evaluator_, tree, candidates, h_out);
   }
 
   // Build histograms for all the nodes in one kernel launch.

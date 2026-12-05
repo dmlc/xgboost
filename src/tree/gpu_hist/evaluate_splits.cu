@@ -470,21 +470,6 @@ __global__ __launch_bounds__(kBlockThreads) void FinalizeSplitsKernel(
 }
 }  // anonymous namespace
 
-GPUExpandEntry GPUHistEvaluator::EvaluateSingleSplit(
-    Context const *ctx, EvaluateSplitInputs const &input,
-    EvaluateSplitSharedInputs const &shared_inputs) {
-  dh::CachingDeviceUVector<EvaluateSplitInputs> inputs(1);
-  dh::safe_cuda(cudaMemcpyAsync(inputs.data(), &input, sizeof(input), cudaMemcpyDefault,
-                                ctx->CUDACtx()->Stream()));
-  dh::CachingDeviceUVector<GPUExpandEntry> outputs(1);
-  this->EvaluateSplits(ctx, dh::ToSpan(inputs), shared_inputs, input.nidx, dh::ToSpan(outputs));
-  GPUExpandEntry entry;
-  dh::safe_cuda(cudaMemcpyAsync(&entry, outputs.data(), sizeof(entry), cudaMemcpyDefault,
-                                ctx->CUDACtx()->Stream()));
-  ctx->CUDACtx()->Stream().Sync();
-  return entry;
-}
-
 void GPUHistEvaluator::EvaluateSplits(Context const *ctx,
                                       common::Span<EvaluateSplitInputs const> d_inputs,
                                       EvaluateSplitSharedInputs const &shared_inputs,

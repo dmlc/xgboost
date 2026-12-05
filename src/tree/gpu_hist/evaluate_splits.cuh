@@ -57,9 +57,6 @@ struct EvaluateSplitSharedInputs {
   bool is_dense{false};
 
   [[nodiscard]] XGBOOST_DEVICE bst_target_t Targets() const { return roundings.size(); }
-  [[nodiscard]] XGBOOST_DEVICE bst_feature_t Features() const {
-    return this->feature_segments.size() - 1;
-  }
   [[nodiscard]] XGBOOST_DEVICE bool IsCategorical(bst_feature_t fidx) const {
     return common::IsCat(this->feature_types, fidx);
   }
@@ -165,13 +162,7 @@ class GPUHistEvaluator {
   [[nodiscard]] auto GetEvaluator() const { return tree_evaluator_->GetEvaluator<EvalParam>(); }
 
   /**
-   * @brief Run evaluation for the root node.
-   */
-  [[nodiscard]] GPUExpandEntry EvaluateSingleSplit(Context const* ctx,
-                                                   EvaluateSplitInputs const& input,
-                                                   EvaluateSplitSharedInputs const& shared_inputs);
-  /**
-   * @brief Run evaluation for multiple nodes.
+   * @brief Evaluate a batch of nodes.
    *
    * @param max_nidx Maximum node ID among the nodes being evaluated. Used to allocate
    *                 weight storage on demand.
