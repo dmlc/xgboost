@@ -429,7 +429,6 @@ class MultiTargetHistMaker {
                            this->param_.learning_rate);
   }
 
-  // The accepted split of a node, taken from the expand entry instead of the tree.
   struct NodeSplitData {
     bst_feature_t fidx;
     float fvalue;
