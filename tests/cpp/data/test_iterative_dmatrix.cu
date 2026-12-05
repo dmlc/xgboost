@@ -105,7 +105,7 @@ TEST(IterativeDeviceDMatrix, RowMajor) {
       for (auto i = 0ull; i < rows * cols; i++) {
         int column_idx = i % cols;
         EXPECT_EQ(impl->Cuts().SearchBin(h_data[i], column_idx),
-                  h_accessor.gidx_iter[i] + cut_ptr[column_idx]);
+                  h_accessor.GetSymbol(i / cols, column_idx) + cut_ptr[column_idx]);
       }
     });
 
