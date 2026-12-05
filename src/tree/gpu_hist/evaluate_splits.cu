@@ -526,7 +526,7 @@ void GPUHistEvaluator::EvaluateSplits(Context const *ctx,
                                              dh::ToSpan(d_splits));
 
   // Find the best split for each node, then calculate and persist weights and categories.
-  constexpr std::int32_t kFinalizeThreads = 1024;
+  constexpr std::int32_t kFinalizeThreads = 256;
   dh::LaunchKernel{n_nodes, kFinalizeThreads, 0, ctx->CUDACtx()->Stream()}(  // NOLINT
       FinalizeSplitsKernel<kFinalizeThreads>, d_inputs, shared_inputs, d_sorted_idx, evaluator,
       dh::ToSpan(d_splits), this->GetNodeWeights(), dh::ToSpan(this->split_sums_),
