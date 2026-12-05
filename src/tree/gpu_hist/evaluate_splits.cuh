@@ -126,7 +126,7 @@ class GPUHistEvaluator {
   // Buffer for node gradient sums. Nodes stored in this buffer are valid nodes (exist in
   // the output tree) instead of candidates. Shape: [n_nodes, n_targets]
   dh::DeviceUVector<GradientPairInt64> node_sums_;
-  // Buffer for split sums (child_sum at split point), indexed by node id. This temporary
+  // Buffer for gradient sums of the child without missing values, indexed by parent node ID. This
   // buffer is needed because we don't have the child node index during evaluation, which
   // is only available after applying split to the tree.
   dh::DeviceUVector<GradientPairInt64> split_sums_;
@@ -186,6 +186,11 @@ class GPUHistEvaluator {
   void AllocNodeSum(bst_node_t nidx) { Grow(&this->node_sums_, nidx, this->Targets()); }
   [[nodiscard]] common::Span<GradientPairInt64> GetNodeSum(bst_node_t nidx) {
     return dh::ToSpan(this->node_sums_).subspan(nidx * this->Targets(), this->Targets());
+  }
+  [[nodiscard]] common::Span<GradientPairInt64 const> GetSplitSum(bst_node_t nidx) const {
+    auto n_targets = this->Targets();
+    return dh::ToSpan(this->split_sums_).subspan(static_cast<std::size_t>(nidx) * n_targets,
+                                                n_targets);
   }
   [[nodiscard]] NodeWeightBuffer GetNodeWeights() {
     return NodeWeightBuffer{dh::ToSpan(this->node_weights_), this->Targets()};

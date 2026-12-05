@@ -176,13 +176,13 @@ class EvalHelper {
       auto const& split = r.entry.split;
       auto nidx = nodes[i].nidx;
       r.base_weight = to_vec(weights.Base(nidx));
-      if (r.entry.child_sum.empty()) {
+      if (split.bin < 0) {
         continue;
       }
       r.left_weight = to_vec(weights.Left(nidx));
       r.right_weight = to_vec(weights.Right(nidx));
-      std::vector<GradientPairInt64> child(r.entry.child_sum.size());
-      dh::CopyDeviceSpanToVector(&child, r.entry.child_sum);
+      std::vector<GradientPairInt64> child(n_targets_);
+      dh::CopyDeviceSpanToVector(&child, evaluator.GetSplitSum(nidx));
       ctx_->CUDACtx()->Stream().Sync();
       auto parent = this->ToFixed(nodes[i].parent_sum);
       for (bst_target_t t = 0; t < n_targets_; ++t) {
@@ -548,7 +548,7 @@ TEST(GpuHist, MultiTargetPartitionNoSplit) {
   // No partition is allowed. Both targets keep their root weight (-gradient / Hessian).
   auto r = eval.EvaluateOne(
       {0, std::vector<GradientPairPrecise>{{2, 2}, {4, 2}}, {{0, 1}, {2, 1}, {1, 1}, {3, 1}}}, {0});
-  ASSERT_TRUE(r.entry.child_sum.empty());
+  ASSERT_EQ(r.entry.split.bin, -1);
   ASSERT_FALSE(IsValidExpandEntry(r.entry, param, 100));
   ASSERT_EQ(r.base_weight, (std::vector<float>{-1, -2}));
   ASSERT_EQ(r.entry.left_hess + r.entry.right_hess, 4);
