@@ -147,9 +147,9 @@ TEST(IterativeDeviceDMatrix, RowMajorMissing) {
     // null values get placed after valid values in a row
     ASSERT_FALSE(h_acc.IsDenseCompressed());
     ASSERT_EQ(h_acc.row_stride, cols - 1);
-    ASSERT_EQ(h_acc.gidx_iter[7], impl->NullValue());
+    ASSERT_EQ(h_acc.GetSymbol(3, 1), impl->NullValue());
     for (std::size_t i = 0; i < 7; ++i) {
-      ASSERT_NE(h_acc.gidx_iter[i], impl->NullValue());
+      ASSERT_NE(h_acc.GetSymbol(i / h_acc.row_stride, i % h_acc.row_stride), impl->NullValue());
     }
   });
 

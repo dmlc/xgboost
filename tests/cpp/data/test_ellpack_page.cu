@@ -86,7 +86,7 @@ TEST(EllpackPage, BuildGidxSparse) {
   };
   page->VisitOnHost(&ctx, [&](auto&& h_acc) {
     for (size_t i = 0; i < kNRows * page->info.row_stride; ++i) {
-      ASSERT_EQ(solution[i], h_acc.gidx_iter[i]);
+      ASSERT_EQ(solution[i], h_acc.GetSymbol(i / h_acc.row_stride, i % h_acc.row_stride));
     }
   });
 }
@@ -151,10 +151,10 @@ TEST(EllpackPage, FromCategoricalMissing) {
       ASSERT_EQ(h_acc.n_rows, 2);
       ASSERT_EQ(cuts->NumFeatures(), 3);
       ASSERT_EQ(h_acc.row_stride, 2);
-      ASSERT_EQ(h_acc.gidx_iter[0], 0);
-      ASSERT_EQ(h_acc.gidx_iter[1], 4);  // cat 1
-      ASSERT_EQ(h_acc.gidx_iter[2], 1);
-      ASSERT_EQ(h_acc.gidx_iter[3], 3);  // cat 0
+      ASSERT_EQ(h_acc.GetSymbol(0, 0), 0);
+      ASSERT_EQ(h_acc.GetSymbol(0, 1), 4);  // cat 1
+      ASSERT_EQ(h_acc.GetSymbol(1, 0), 1);
+      ASSERT_EQ(h_acc.GetSymbol(1, 1), 3);  // cat 0
     });
   }
 }
@@ -256,45 +256,18 @@ class EllpackFeatureWidths : public ::testing::TestWithParam<bool> {
     auto ctx = MakeCUDACtx(0);
     auto param = BatchParam{1024, tree::TrainParam::DftSparseThreshold()};
 
-    constexpr std::uint32_t kWordBits = 32;
     for (auto const& page : p_fmat->GetBatches<EllpackPage>(&ctx, param)) {
       auto impl = page.Impl();
       ASSERT_EQ(impl->IsDense(), !with_missing);
       ASSERT_TRUE(impl->IsDenseCompressed());
       auto const& cuts = impl->Cuts();
-      auto const* layout = impl->Layout();
-      ASSERT_TRUE(layout);
-      auto const& fields = layout->fields;
-      ASSERT_EQ(fields.size(), n_features);
-
-      // Every symbol has its own bits of the row.
-      std::uint64_t n_bits = 0;
-      bst_feature_t n_empty = 0;
-      std::vector<bool> used(layout->row_bits, false);
-      for (bst_feature_t fidx = 0; fidx < n_features; ++fidx) {
-        std::uint32_t n_symbols = cuts.FeatureBins(fidx) + (with_missing ? 1 : 0);
-        std::uint32_t bits = 0;
-        while ((std::uint32_t{1} << bits) < n_symbols) {
-          ++bits;
-        }
-        auto const& field = fields[fidx];
-        ASSERT_EQ(field.first_bin, cuts.Ptrs()[fidx]);
-        ASSERT_EQ(field.mask, (std::uint32_t{1} << bits) - 1);
-        auto begin = field.offset;
-        ASSERT_LE(begin + bits, used.size());
-        for (std::uint32_t i = begin; i < begin + bits; ++i) {
-          ASSERT_FALSE(used[i]);
-          used[i] = true;
-        }
-        n_empty += (bits == 0);
-        n_bits += bits;
-      }
-      ASSERT_EQ(n_empty, with_missing ? 0 : 1);
       // The rows follow each other bit by bit, with a padding word after the last one.
-      ASSERT_EQ(layout->row_bits, n_bits);
-      ASSERT_NE(n_bits % kWordBits, 0);
+      auto row_bits = impl->Layout()->row_bits;
+      ASSERT_NE(row_bits % 32, 0);
+      // Fewer bits than with the 10 bits of the widest feature for every feature.
+      ASSERT_LT(row_bits, n_features * 10);
       ASSERT_EQ(impl->gidx_buffer.size_bytes(),
-                (common::DivRoundUp(n_samples * n_bits, kWordBits) + 1) * sizeof(std::uint32_t));
+                (common::DivRoundUp(n_samples * row_bits, 32) + 1) * sizeof(std::uint32_t));
 
       impl->VisitOnHost(&ctx, [&](auto&& h_acc) {
         for (bst_idx_t ridx = 0; ridx < n_samples; ++ridx) {
@@ -345,9 +318,21 @@ TEST(EllpackPage, Layout) {
     for (auto n : n_bins) {
       ptrs.push_back(ptrs.back() + n);
     }
-    // The sparse layout.
+    // The sparse layout, every entry of the padded row has the width of the bins of all
+    // features and the missing value.
     Context ctx;
-    ASSERT_FALSE(MakeEllpackLayout(&ctx, cuts, n_features - 1, false));
+    auto sparse = MakeEllpackLayout(&ctx, cuts, n_features - 1, false);
+    std::uint32_t n_bits = 0;
+    while ((std::uint64_t{1} << n_bits) < ptrs.back() + std::uint64_t{1}) {
+      ++n_bits;
+    }
+    ASSERT_EQ(sparse->fields.size(), n_features - 1);
+    ASSERT_EQ(sparse->row_bits, n_bits * (n_features - 1));
+    for (bst_feature_t i = 0; i < n_features - 1; ++i) {
+      ASSERT_EQ(sparse->fields[i].first_bin, 0);
+      ASSERT_EQ(sparse->fields[i].mask, (std::uint64_t{1} << n_bits) - 1);
+      ASSERT_EQ(sparse->fields[i].offset, i * n_bits);
+    }
 
     auto layout = MakeEllpackLayout(&ctx, cuts, n_features, is_dense);
     ASSERT_TRUE(layout);

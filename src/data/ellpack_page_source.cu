@@ -155,12 +155,9 @@ class EllpackHostCacheStreamImpl {
       auto n_bytes =
           std::max(static_cast<std::size_t>(old_impl->gidx_buffer.size_bytes() * cache_host_ratio),
                    std::size_t{1});
-      if (old_impl->Layout()) {
-        // The dense layout is read in whole words.
-        constexpr std::size_t kWord = sizeof(std::uint32_t);
-        n_bytes = std::max(n_bytes / kWord * kWord, kWord);
-      }
-      return n_bytes;
+      // The page is read in whole words.
+      constexpr std::size_t kWord = sizeof(std::uint32_t);
+      return std::max(n_bytes / kWord * kWord, kWord);
     };
 
     // Finish writing a (concatenated) cache page.
@@ -402,7 +399,7 @@ void CalcCacheMapping(Context const* ctx, bool is_dense,
   auto ell_info = CalcNumSymbols(ctx, ext_info.row_stride, is_dense, cuts);
   // Only the size of the rows is needed here.
   Context cpu_ctx;
-  auto layout = MakeEllpackLayout(&cpu_ctx, *cuts, ext_info.row_stride, is_dense);
+  auto layout = MakeEllpackLayout(&cpu_ctx, *cuts, ell_info.row_stride, is_dense);
 
   /**
    * Configure the cache
@@ -411,7 +408,7 @@ void CalcCacheMapping(Context const* ctx, bool is_dense,
   std::vector<std::size_t> byte_ptr(ext_info.n_batches + 1, 0);
   for (std::size_t i = 0; i < ext_info.n_batches; ++i) {
     auto n_samples = ext_info.base_rowids.at(i + 1) - ext_info.base_rowids[i];
-    auto n_bytes = EllpackBufferBytes(layout.get(), ell_info, n_samples);
+    auto n_bytes = layout->BufferBytes(n_samples);
     byte_ptr[i + 1] = byte_ptr[i] + n_bytes;
   }
   std::tie(cinfo->cache_host_ratio, min_cache_page_bytes) = detail::DftPageSizeHostRatio(
