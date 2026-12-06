@@ -97,14 +97,14 @@ endif()
 
 # CUDA device LTO was introduced in CMake v3.25 and requires host LTO to also be enabled but can still
 # be explicitly disabled allowing for LTO on host only, host and device, or neither, but device-only LTO
-# is not a supproted configuration
+# is not a supported configuration
 cmake_dependent_option(USE_CUDA_LTO
   "Enable link-time optimization for CUDA device code"
   "${CMAKE_INTERPROCEDURAL_OPTIMIZATION}"
   "CMAKE_VERSION VERSION_GREATER_EQUAL 3.25;USE_CUDA;CMAKE_INTERPROCEDURAL_OPTIMIZATION"
   OFF)
 ## Sanitizers
-option(USE_SANITIZER "Use santizer flags" OFF)
+option(USE_SANITIZER "Use sanitizer flags" OFF)
 option(SANITIZER_PATH "Path to sanitizes.")
 set(ENABLED_SANITIZERS "address" "leak" CACHE STRING
   "Semicolon separated list of sanitizer names. E.g 'address;leak'. Supported sanitizers are
