@@ -139,6 +139,14 @@ inline void EvaluateSplits(Context const* ctx, DMatrix const* p_fmat,
                            DeviceHistogramBuilder* histogram, GPUHistEvaluator* evaluator,
                            RegTree const& tree, std::vector<GPUExpandEntry> const& candidates,
                            common::Span<GPUExpandEntry> h_out) {
+  auto stream = ctx->CUDACtx()->Stream();
+  if (h_out.empty()) {
+    CHECK(candidates.empty());
+    // No children to evaluate. Finish the copy from ApplyTreeSplit's pinned host
+    // buffer before the next batch can overwrite it.
+    stream.Sync();
+    return;
+  }
   std::vector<EvaluateSplitInputs> h_inputs;
   // Keep the feature sets alive until the kernel is finished.
   std::vector<std::shared_ptr<HostDeviceVector<bst_feature_t>>> feature_sets;
@@ -164,7 +172,6 @@ inline void EvaluateSplits(Context const* ctx, DMatrix const* p_fmat,
 
   dh::CachingDeviceUVector<EvaluateSplitInputs> d_inputs(h_inputs.size());
   dh::CachingDeviceUVector<GPUExpandEntry> d_out(h_inputs.size());
-  auto stream = ctx->CUDACtx()->Stream();
   auto max_active_feature =
       interaction_constraints->Query(ctx, common::Span{h_inputs}, dh::ToSpan(d_inputs));
   std::size_t cat_storage_size = 0;
@@ -645,12 +652,7 @@ class MultiTargetHistMaker {
 
       this->PartitionAndBuildHist(p_fmat, expand_set, valid_candidates, p_tree);
 
-      if (!valid_candidates.empty()) {
-        // The evaluation synchronizes the stream.
-        this->EvaluateSplits(p_fmat, *p_tree, valid_candidates, new_candidates);
-      } else {
-        this->ctx_->CUDACtx()->Stream().Sync();
-      }
+      this->EvaluateSplits(p_fmat, *p_tree, valid_candidates, new_candidates);
 
       driver.Push(new_candidates.begin(), new_candidates.end());
 

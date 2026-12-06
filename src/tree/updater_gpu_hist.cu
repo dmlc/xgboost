@@ -515,12 +515,7 @@ struct GPUHistMakerDevice {
 
       this->PartitionAndBuildHist(p_fmat, expand_set, valid_candidates, p_tree);
 
-      if (!valid_candidates.empty()) {
-        // The evaluation synchronizes the stream.
-        this->EvaluateSplits(p_fmat, *p_tree, valid_candidates, new_candidates);
-      } else {
-        this->ctx_->CUDACtx()->Stream().Sync();
-      }
+      this->EvaluateSplits(p_fmat, *p_tree, valid_candidates, new_candidates);
 
       driver.Push(new_candidates.begin(), new_candidates.end());
       expand_set = driver.Pop();
