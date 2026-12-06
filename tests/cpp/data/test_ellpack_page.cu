@@ -42,6 +42,7 @@ TEST(EllpackPage, BuildGidxDense) {
 
   ASSERT_EQ(page->info.row_stride, n_features);
 
+  // clang-format off
   std::vector<uint32_t> solution = {
     0, 3, 8,  9, 14, 17, 20, 21,
     0, 4, 7, 10, 14, 16, 19, 22,
@@ -60,6 +61,7 @@ TEST(EllpackPage, BuildGidxDense) {
     2, 4, 8, 10, 14, 15, 19, 22,
     1, 4, 7, 10, 14, 16, 19, 21,
   };
+  // clang-format on
 
   page->VisitOnHost(&ctx, [&](auto&& h_accessor) {
     for (size_t i = 0; i < n_samples * n_features; ++i) {
@@ -81,11 +83,13 @@ TEST(EllpackPage, BuildGidxSparse) {
   ASSERT_EQ(page->info.row_stride, 3);
 
   // row_stride = 3, 16 rows, 48 entries for ELLPack
+  // clang-format off
   std::vector<uint32_t> solution = {
     15, 24, 24,  0, 24, 24, 24, 24, 24, 24, 24, 24, 20, 24, 24, 24,
     24, 24, 24, 24, 24,  5, 24, 24,  0, 16, 24, 15, 24, 24, 24, 24,
     24,  7, 14, 16,  4, 24, 24, 24, 24, 24,  9, 24, 24,  1, 24, 24
   };
+  // clang-format on
   page->VisitOnHost(&ctx, [&](auto&& h_acc) {
     for (size_t i = 0; i < kNRows * page->info.row_stride; ++i) {
       ASSERT_EQ(solution[i], h_acc.GetSymbol(i / h_acc.row_stride, i % h_acc.row_stride));
