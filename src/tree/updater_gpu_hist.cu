@@ -37,7 +37,6 @@
 #include "hist/hist_param.h"             // for HistMakerTrainParam
 #include "param.h"                       // for TrainParam
 #include "tree_view.h"                   // for ScalarTreeView
-#include "updater_gpu_common.cuh"        // for HistBatch
 #include "updater_gpu_hist.cuh"          // for MultiTargetHistMaker
 #include "xgboost/base.h"                // for bst_idx_t
 #include "xgboost/context.h"             // for Context
@@ -202,11 +201,9 @@ struct GPUHistMakerDevice {
   void EvaluateSplits(DMatrix const* p_fmat, RegTree const& tree,
                       std::vector<GPUExpandEntry> const& candidates,
                       common::Span<GPUExpandEntry> h_out) {
-    cuda_impl::EvaluateSplits(
-        this->ctx_, *this->cuts_, p_fmat->Info().feature_types.ConstDeviceSpan(), *this->quantiser,
-        this->param, this->column_sampler_.get(), this->interaction_constraints_.get(),
-        &this->histogram_, &this->evaluator_, tree, candidates, h_out,
-        p_fmat->IsDense() && !collective::IsDistributed());
+    cuda_impl::EvaluateSplits(this->ctx_, p_fmat, *this->cuts_, *this->quantiser, this->param,
+                              this->column_sampler_.get(), this->interaction_constraints_.get(),
+                              &this->histogram_, &this->evaluator_, tree, candidates, h_out);
   }
 
   // Build histograms for all the nodes in one kernel launch.
@@ -326,8 +323,7 @@ struct GPUHistMakerDevice {
     // Prepare for build hist
     std::vector<bst_node_t> build_nidx(candidates.size());
     std::vector<bst_node_t> subtraction_nidx(candidates.size());
-    cuda_impl::AssignNodes(*p_tree, candidates, build_nidx, subtraction_nidx,
-                           [](GPUExpandEntry const& e) { return e.right_hess < e.left_hess; });
+    cuda_impl::AssignNodes(*p_tree, candidates, build_nidx, subtraction_nidx);
     auto prefetch_copy = !build_nidx.empty() && this->NeedCopy(p_fmat, candidates);
 
     this->histogram_.AllocateHistograms(ctx_, build_nidx, subtraction_nidx);
@@ -519,12 +515,7 @@ struct GPUHistMakerDevice {
 
       this->PartitionAndBuildHist(p_fmat, expand_set, valid_candidates, p_tree);
 
-      if (!valid_candidates.empty()) {
-        // The evaluation synchronizes the stream.
-        this->EvaluateSplits(p_fmat, *p_tree, valid_candidates, new_candidates);
-      } else {
-        this->ctx_->CUDACtx()->Stream().Sync();
-      }
+      this->EvaluateSplits(p_fmat, *p_tree, valid_candidates, new_candidates);
 
       driver.Push(new_candidates.begin(), new_candidates.end());
       expand_set = driver.Pop();

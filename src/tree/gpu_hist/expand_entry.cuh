@@ -4,14 +4,48 @@
 #ifndef EXPAND_ENTRY_CUH_
 #define EXPAND_ENTRY_CUH_
 
-#include <ostream>  // for ostream
+#include <cstdint>  // for uint32_t
+#include <limits>   // for numeric_limits
 
-#include "../updater_gpu_common.cuh"  // for DeviceSplitCandidate
-#include "xgboost/base.h"             // for bst_node_t
+#include "xgboost/base.h"  // for bst_bin_t, bst_node_t
 
 namespace xgboost::tree {
 /**
- * @brief Scalar split entry. Node weights and gradient sums are
+ * @brief Default direction to be followed in case of missing values
+ */
+enum DefaultDirection {
+  /** move to left child */
+  kLeftDir = 0,
+  /** move to right child */
+  kRightDir
+};
+
+enum class SplitKind : std::uint32_t { kNumerical, kOneHot, kPartition };
+
+// Best split for one feature of one node.
+struct DeviceSplitCandidate {
+  float loss_chg{-std::numeric_limits<float>::max()};
+  // Winning bin, including the feature offset. Partition splits use sorted bin order.
+  bst_bin_t bin{-1};
+  DefaultDirection dir{kLeftDir};
+  SplitKind kind{SplitKind::kNumerical};
+
+  XGBOOST_DEV_INLINE void Update(float new_loss_chg, bst_bin_t bin, DefaultDirection dir,
+                                 SplitKind kind) {
+    if (new_loss_chg > this->loss_chg) {
+      this->loss_chg = new_loss_chg;
+      this->bin = bin;
+      this->dir = dir;
+      this->kind = kind;
+    }
+  }
+
+  [[nodiscard]] XGBOOST_DEVICE bool IsCategorical() const { return kind != SplitKind::kNumerical; }
+};
+static_assert(sizeof(DeviceSplitCandidate) == 16);
+
+/**
+ * @brief Split entry for both scalar and vector leaves. Node weights and gradient sums are
  *        stored in the evaluator, indexed by the node ID.
  */
 struct GPUExpandEntry {
@@ -24,42 +58,10 @@ struct GPUExpandEntry {
   int findex{-1};
   // Cut value for numerical splits, NaN for categorical splits.
   float fvalue{0};
-  // Device span of per-target gradient sums for the child without missing values.
-  common::Span<GradientPairInt64 const> child_sum{};
 
   [[nodiscard]] float GetLossChange() const { return split.loss_chg; }
   [[nodiscard]] bst_node_t GetNodeId() const { return nidx; }
 };
-
-namespace cuda_impl {
-struct MultiExpandEntry {
-  bst_node_t nidx{0};
-  bst_node_t depth{0};
-  MultiSplitCandidate split;
-
-  // Sum of hessians across all targets for left/right children.
-  double left_sum{0};
-  double right_sum{0};
-
-  MultiExpandEntry() = default;
-
-  [[nodiscard]] float GetLossChange() const { return split.loss_chg; }
-
-  [[nodiscard]] bst_node_t GetNodeId() const { return nidx; }
-
-  /**
-   * @brief Update hessian statistics.
-   * @param left_hess  Sum of hessians across all targets for left child.
-   * @param right_hess Sum of hessians across all targets for right child.
-   */
-  __device__ void UpdateHessian(double left_hess, double right_hess) {
-    this->left_sum = left_hess;
-    this->right_sum = right_hess;
-  }
-
-  friend std::ostream& operator<<(std::ostream& os, MultiExpandEntry const& entry);
-};
-}  // namespace cuda_impl
 }  // namespace xgboost::tree
 
 #endif  // EXPAND_ENTRY_CUH_
