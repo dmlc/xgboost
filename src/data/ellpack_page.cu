@@ -736,15 +736,15 @@ void EllpackPageImpl::CreateHistIndices(Context const* ctx, const SparsePage& ro
   CHECK_GE(this->gidx_buffer.size_bytes() + this->d_gidx_buffer.size_bytes(), 5);
   auto null = this->NullValue();
   if (d_gidx_buffer.empty()) {
-    auto iter = common::WordReader{gidx_buffer.data()};
+    auto iter = EllpackWordReader{gidx_buffer.data()};
     return EllpackDeviceAccessor{
         ctx,  this->cuts_, this->info.row_stride, this->base_rowid, this->n_rows,
         iter, null,        this->IsDense(),       feature_types,    this->layout_.get()};
   } else {
     // The page is read in whole words.
     CHECK_EQ(gidx_buffer.size_bytes() % sizeof(std::uint32_t), 0);
-    auto iter = common::DoubleWordReader{gidx_buffer.data(), gidx_buffer.size_bytes(),
-                                         d_gidx_buffer.data()};
+    auto iter =
+        DoubleEllpackWordReader{gidx_buffer.data(), gidx_buffer.size_bytes(), d_gidx_buffer.data()};
     return DoubleEllpackAccessor{
         ctx,  this->cuts_, this->info.row_stride, this->base_rowid, this->n_rows,
         iter, null,        this->IsDense(),       feature_types,    this->layout_.get()};
@@ -775,13 +775,13 @@ void EllpackPageImpl::CreateHistIndices(Context const* ctx, const SparsePage& ro
                                   ctx->CUDACtx()->Stream()));
 
     CHECK_EQ(gidx_buffer.size_bytes() % sizeof(std::uint32_t), 0);
-    auto iter = common::DoubleWordReader{h_gidx_buffer->data(), gidx_buffer.size_bytes(), dst};
+    auto iter = DoubleEllpackWordReader{h_gidx_buffer->data(), gidx_buffer.size_bytes(), dst};
     return DoubleEllpackAccessor{
         sctx, this->cuts_, this->info.row_stride, this->base_rowid, this->n_rows,
         iter, null,        this->IsDense(),       feature_types,    this->layout_.get()};
   }
 
-  auto iter = common::WordReader{h_gidx_buffer->data()};
+  auto iter = EllpackWordReader{h_gidx_buffer->data()};
   return EllpackDeviceAccessor{
       sctx, this->cuts_, this->info.row_stride, this->base_rowid, this->n_rows,
       iter, null,        this->IsDense(),       feature_types,    this->layout_.get()};

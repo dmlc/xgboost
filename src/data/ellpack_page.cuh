@@ -6,20 +6,57 @@
 
 #include <thrust/binary_search.h>
 
+#include <cstddef>  // for size_t
 #include <cstdint>  // for uint32_t
 #include <limits>   // for numeric_limits
 #include <memory>   // for shared_ptr
 #include <vector>   // for vector
 
 #include "../common/categorical.h"
-#include "../common/compressed_iterator.h"
 #include "../common/device_helpers.cuh"
 #include "../common/hist_util.h"
 #include "../common/ref_resource_view.h"  // for RefResourceView
-#include "ellpack_page.h"
+#include "ellpack_page.h"                 // for EllpackPage, CompressedByteT
 #include "xgboost/data.h"
 
 namespace xgboost {
+/**
+ * @brief Reads the 32-bit words of the buffer of an ELLPACK page.
+ */
+class EllpackWordReader {
+  std::uint32_t const* XGBOOST_RESTRICT words_{nullptr};
+
+ public:
+  EllpackWordReader() = default;
+  explicit EllpackWordReader(common::CompressedByteT const* XGBOOST_RESTRICT buffer)
+      : words_{reinterpret_cast<std::uint32_t const*>(buffer)} {}
+
+  [[nodiscard]] XGBOOST_DEVICE std::uint32_t Word(std::size_t idx) const { return words_[idx]; }
+};
+
+/**
+ * @brief Reads the words of a buffer that is stored in two parts, used by the external
+ *        memory version of the ELLPACK. The first part must hold a whole number of words.
+ */
+class DoubleEllpackWordReader {
+  std::uint32_t const* XGBOOST_RESTRICT words0_{nullptr};
+  std::uint32_t const* XGBOOST_RESTRICT words1_{nullptr};
+  std::size_t n0_{0};  // The number of words in the first part.
+
+ public:
+  DoubleEllpackWordReader() = default;
+  DoubleEllpackWordReader(common::CompressedByteT const* XGBOOST_RESTRICT buf0,
+                          std::size_t n0_bytes,
+                          common::CompressedByteT const* XGBOOST_RESTRICT buf1)
+      : words0_{reinterpret_cast<std::uint32_t const*>(buf0)},
+        words1_{reinterpret_cast<std::uint32_t const*>(buf1)},
+        n0_{n0_bytes / sizeof(std::uint32_t)} {}
+
+  [[nodiscard]] XGBOOST_DEVICE std::uint32_t Word(std::size_t idx) const {
+    return idx < n0_ ? words0_[idx] : words1_[idx - n0_];
+  }
+};
+
 /**
  * @brief The position of an entry's symbol within a row of the ELLPACK.
  *
@@ -300,9 +337,9 @@ struct EllpackAccessorImpl {
   [[nodiscard]] XGBOOST_HOST_DEV_INLINE size_t NumFeatures() const { return n_features; }
 };
 
-using EllpackDeviceAccessor = EllpackAccessorImpl<common::WordReader>;
+using EllpackDeviceAccessor = EllpackAccessorImpl<EllpackWordReader>;
 
-using DoubleEllpackAccessor = EllpackAccessorImpl<common::DoubleWordReader>;
+using DoubleEllpackAccessor = EllpackAccessorImpl<DoubleEllpackWordReader>;
 
 /**
  * @brief The ellpack accessor uses different graident index iterator to facilitate

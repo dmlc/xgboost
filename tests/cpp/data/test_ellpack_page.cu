@@ -3,15 +3,16 @@
  */
 #include <xgboost/base.h>
 
+#include <numeric>  // for iota
 #include <utility>
+#include <vector>  // for vector
 
-#include "../../../src/common/categorical.h"          // for AsCat
-#include "../../../src/common/compressed_iterator.h"  // for CompressedByteT
-#include "../../../src/common/cuda_stream.h"          // for DefaultStream
+#include "../../../src/common/categorical.h"  // for AsCat
+#include "../../../src/common/cuda_stream.h"  // for DefaultStream
 #include "../../../src/common/hist_util.h"
 #include "../../../src/data/device_adapter.cuh"  // for CupyAdapter
 #include "../../../src/data/ellpack_page.cuh"
-#include "../../../src/data/ellpack_page.h"
+#include "../../../src/data/ellpack_page.h"    // for CompressedByteT
 #include "../../../src/data/gradient_index.h"  // for GHistIndexMatrix
 #include "../../../src/tree/param.h"           // for TrainParam
 #include "../helpers.h"
@@ -175,6 +176,28 @@ struct ReadRowFunction {
     row_data_d[col] = value;
   }
 };
+
+TEST(EllpackPage, WordReader) {
+  std::vector<std::uint32_t> words(16);
+  std::iota(words.begin(), words.end(), 1u);
+  auto bytes = reinterpret_cast<common::CompressedByteT const*>(words.data());
+
+  EllpackWordReader reader{bytes};
+  for (std::size_t i = 0; i < words.size(); ++i) {
+    ASSERT_EQ(reader.Word(i), words[i]);
+  }
+  // Split at every word, including an empty first or second part.
+  for (std::size_t n0 = 0; n0 <= words.size(); ++n0) {
+    std::vector<std::uint32_t> first(words.cbegin(), words.cbegin() + n0);
+    std::vector<std::uint32_t> second(words.cbegin() + n0, words.cend());
+    DoubleEllpackWordReader split{reinterpret_cast<common::CompressedByteT const*>(first.data()),
+                                  first.size() * sizeof(std::uint32_t),
+                                  reinterpret_cast<common::CompressedByteT const*>(second.data())};
+    for (std::size_t i = 0; i < words.size(); ++i) {
+      ASSERT_EQ(split.Word(i), words[i]);
+    }
+  }
+}
 
 TEST(EllpackPage, Copy) {
   constexpr size_t kRows = 1024;
