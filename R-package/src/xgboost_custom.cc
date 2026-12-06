@@ -32,7 +32,7 @@ TrackerLogger::~TrackerLogger() {
 namespace xgboost {
 namespace common {
 
-// redirect the math functions.
+// redirect the nath functions.
 bool CheckNAN(double v) {
   return ISNAN(v);
 }
