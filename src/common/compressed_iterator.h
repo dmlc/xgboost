@@ -267,8 +267,8 @@ class CompressedIterator {
   }
 
   /**
-   * @brief Read a 32-bit word of the buffer, for layouts made of whole words. Such a buffer
-   *        has no padding at its beginning.
+   * @brief Read a 32-bit word of the buffer, for layouts that are read in words. Such a
+   *        buffer has no padding at its beginning.
    */
   [[nodiscard]] XGBOOST_DEVICE std::uint32_t Word(std::size_t idx) const {
     return reinterpret_cast<std::uint32_t const *>(buffer_)[idx];
@@ -360,7 +360,7 @@ class DoubleCompressedIter {
   }
 
   /**
-   * @brief Read a 32-bit word of the buffers, for layouts made of whole words. The first
+   * @brief Read a 32-bit word of the buffers, for layouts that are read in words. The first
    *        buffer must hold a whole number of words.
    */
   [[nodiscard]] XGBOOST_DEVICE std::uint32_t Word(std::size_t idx) const {

@@ -59,7 +59,7 @@ class EllpackWriter {
   common::CompressedByteT* buffer_;
   // The dense layout, `fields_` is null for the sparse layout.
   EllpackField const* fields_;
-  std::uint32_t row_words_;
+  std::uint32_t row_bits_;
   bst_idx_t row_stride_;
   std::uint32_t null_;
 
@@ -68,7 +68,7 @@ class EllpackWriter {
       : sparse_{page->NumSymbols()},
         buffer_{page->gidx_buffer.data()},
         fields_{page->Layout() ? page->Layout()->Fields(ctx) : nullptr},
-        row_words_{page->Layout() ? page->Layout()->row_words : 0},
+        row_bits_{page->Layout() ? page->Layout()->row_bits : 0},
         row_stride_{page->info.row_stride},
         null_{static_cast<std::uint32_t>(page->NullValue())} {
     CHECK(ctx->IsCUDA());
@@ -92,11 +92,15 @@ class EllpackWriter {
     if (symbol == null_) {
       symbol = field.mask;
     }
-    auto words = reinterpret_cast<unsigned int*>(buffer_) + ridx * row_words_ + field.word;
-    auto shift = field.Shift();
+    auto bit = static_cast<std::uint64_t>(ridx) * row_bits_ + field.offset;
+    auto words = reinterpret_cast<unsigned int*>(buffer_) + (bit >> 5);
+    auto shift = static_cast<std::uint32_t>(bit) & 31u;
     atomicOr(words, symbol << shift);
-    if (field.Crosses()) {
-      atomicOr(words + 1, symbol >> (32u - shift));
+    if (shift != 0) {
+      auto high = symbol >> (32u - shift);
+      if (high != 0) {
+        atomicOr(words + 1, high);
+      }
     }
   }
 };
@@ -247,8 +251,8 @@ __global__ void CompressBinEllpackKernel(
     CHECK_LE(bits[fidx], kWordBits);
   }
   // The symbols follow each other, the widest first: a symbol whose width is a power of two
-  // then begins at a multiple of its width and does not continue into the next word, unless
-  // a symbol of another width comes before it.
+  // then begins at a multiple of its width within the row, unless a symbol of another width
+  // comes before it. Fewer symbols then continue into the next word.
   std::vector<bst_feature_t> order(n_features);
   std::iota(order.begin(), order.end(), 0);
   std::stable_sort(order.begin(), order.end(),
@@ -256,25 +260,18 @@ __global__ void CompressBinEllpackKernel(
   std::uint64_t n_bits = 0;
   for (auto fidx : order) {
     auto mask = static_cast<std::uint32_t>((std::uint64_t{1} << bits[fidx]) - 1);
-    auto word = static_cast<std::uint32_t>(n_bits / kWordBits);
-    auto shift = static_cast<std::uint32_t>(n_bits % kWordBits);
-    if (bits[fidx] == 0) {
-      // A feature with a single symbol takes no bits, the first word of the row is always
-      // valid to read.
-      word = 0;
-      shift = 0;
-    } else if (shift + bits[fidx] > kWordBits) {
-      shift |= EllpackField::kCrossBit;
-    }
-    fields[fidx] = EllpackField{ptrs[fidx], mask, word, shift};
+    // A feature with a single symbol takes no bits, its mask is zero and it reads the first
+    // bits of the row.
+    auto offset = bits[fidx] == 0 ? 0u : static_cast<std::uint32_t>(n_bits);
+    fields[fidx] = EllpackField{ptrs[fidx], mask, offset, 0u};
     n_bits += bits[fidx];
   }
-  // The row is rounded up to whole words.
-  CHECK_LE(common::DivRoundUp(n_bits, kWordBits), std::numeric_limits<std::uint32_t>::max());
-  layout->row_words = static_cast<std::uint32_t>(common::DivRoundUp(n_bits, kWordBits));
-  if (n_features != 0) {
-    // Features with a single symbol take no bits.
-    layout->row_words = std::max(layout->row_words, std::uint32_t{1});
+  CHECK_LE(n_bits, std::numeric_limits<std::uint32_t>::max());
+  layout->row_bits = static_cast<std::uint32_t>(n_bits);
+  auto g = std::gcd(n_bits, std::uint64_t{kWordBits});
+  for (bst_feature_t fidx = 0; fidx < n_features; ++fidx) {
+    auto inside = (fields[fidx].offset % g) + bits[fidx] <= g;
+    fields[fidx].two_words = inside ? 0u : 1u;
   }
   if (ctx->IsCUDA()) {
     curt::SetDevice(ctx->Ordinal());
@@ -289,9 +286,9 @@ __global__ void CompressBinEllpackKernel(
     return common::CompressedBufferWriter::CalculateBufferSize(info.row_stride * n_rows,
                                                                info.n_symbols);
   }
-  // The accessor requires a non-empty buffer.
-  return std::max(static_cast<std::size_t>(n_rows) * layout->row_words * sizeof(std::uint32_t),
-                  2 * sizeof(std::uint32_t));
+  // A symbol is read from two words, the buffer ends with a padding word.
+  auto n_words = common::DivRoundUp(static_cast<std::size_t>(n_rows) * layout->row_bits, 32ul) + 1;
+  return std::max(n_words, 2ul) * sizeof(std::uint32_t);
 }
 
 void EllpackPageImpl::InitLayout(Context const* ctx) {
@@ -630,14 +627,17 @@ struct CopyPage {
   }
 };
 
-// A functor that copies the rows of a page in the dense layout to another, word by word.
+// A functor that copies the rows of a page in the dense layout to another, symbol by symbol.
 template <typename IterT>
 struct CopyDensePage {
-  std::uint32_t* dst_words;
-  IterT src_iter;
+  EllpackWriter writer;
+  EllpackAccessorImpl<IterT> src;
+  bst_idx_t row_offset;
 
-  __device__ void operator()(std::size_t word_idx) {
-    dst_words[word_idx] = src_iter.Word(word_idx);
+  __device__ void operator()(std::size_t i) {
+    auto ridx = i / src.row_stride;
+    auto fidx = i % src.row_stride;
+    writer(ridx + row_offset, fidx, static_cast<std::uint32_t>(src.GetSymbol(ridx, fidx)));
   }
 };
 
@@ -659,12 +659,10 @@ bst_idx_t EllpackPageImpl::Copy(Context const* ctx, EllpackPageImpl const* page,
     if (this->layout_) {
       // Whole rows are skipped.
       CHECK_EQ(offset % this->info.row_stride, 0);
-      auto row_words = this->layout_->row_words;
-      CHECK_EQ(row_words, src.row_words);
-      auto dst_words = reinterpret_cast<std::uint32_t*>(this->gidx_buffer.data()) +
-                       offset / this->info.row_stride * row_words;
-      thrust::for_each_n(ctx->CUDACtx()->CTP(), dh::make_counting_iterator(0ul),
-                         page->n_rows * row_words, CopyDensePage<IterT>{dst_words, src.gidx_iter});
+      CHECK_EQ(this->layout_->row_bits, src.row_bits);
+      thrust::for_each_n(
+          ctx->CUDACtx()->CTP(), dh::make_counting_iterator(0ul), n_elements,
+          CopyDensePage<IterT>{EllpackWriter{ctx, this}, src, offset / this->info.row_stride});
     } else {
       thrust::for_each_n(ctx->CUDACtx()->CTP(), dh::make_counting_iterator(0ul), n_elements,
                          CopyPage{this, src, offset});

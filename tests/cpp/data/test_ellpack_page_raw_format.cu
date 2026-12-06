@@ -263,15 +263,15 @@ TEST(EllpackPageRawFormat, DevicePageConcat) {
     ASSERT_EQ(mem_cache->d_pages.size(), 8);
   }
   {
-    // Two batches for each page. A batch has 7-bit symbols, its rows are rounded up to 16 bytes.
-    auto mem_cache = test(2 * n_features * n_samples, ::xgboost::cuda_impl::AutoHostRatio());
+    // Two batches for each page. A batch has 7-bit symbols, its rows have 14 bytes.
+    auto mem_cache = test(2 * 14 * n_samples, ::xgboost::cuda_impl::AutoHostRatio());
     ASSERT_EQ(mem_cache->h_pages.size(), 4);
     ASSERT_EQ(mem_cache->d_pages.size(), 4);
     ASSERT_FALSE(mem_cache->d_pages[0].empty());
   }
   {
     float cache_host_ratio = 0.65;
-    auto mem_cache = test(2 * n_features * n_samples, cache_host_ratio);
+    auto mem_cache = test(2 * 14 * n_samples, cache_host_ratio);
     ASSERT_EQ(mem_cache->h_pages.size(), 4);
     ASSERT_EQ(mem_cache->d_pages.size(), 4);
     ASSERT_FALSE(mem_cache->d_pages[0].empty());

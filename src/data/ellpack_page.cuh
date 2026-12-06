@@ -23,38 +23,45 @@ namespace xgboost {
 /**
  * @brief The position of a feature's symbol within a row of the dense ELLPACK.
  *
- * A row of the dense ELLPACK is a whole number of 32-bit words. Each feature has its own
- * symbol width, given by its number of bins. The symbols of a row follow each other bit by
- * bit, the widest first, so a symbol can continue into the next word. A symbol is the index
- * of the bin within its feature. When the page has missing values, the largest symbol of a
- * feature (its mask) is the missing value.
+ * Each feature has its own symbol width, given by its number of bins. The symbols of a row
+ * follow each other bit by bit, the widest first, and the rows follow each other bit by bit:
+ * a row does not begin at a word. A symbol is the index of the bin within its feature. When
+ * the page has missing values, the largest symbol of a feature (its mask) is the missing
+ * value.
  */
 struct EllpackField {
-  /** @brief Set in `shift` when the symbol continues into the next word. */
-  static constexpr std::uint32_t kCrossBit = std::uint32_t{1} << 31;
-
   /** @brief The first bin of the feature among the bins of all features. */
   std::uint32_t first_bin;
   /** @brief The mask of the symbol. */
   std::uint32_t mask;
-  /** @brief The word within the row in which the symbol begins. */
-  std::uint32_t word;
-  /** @brief The first bit of the symbol within that word, and `kCrossBit`. */
-  std::uint32_t shift;
-
-  [[nodiscard]] XGBOOST_DEVICE std::uint32_t Shift() const { return shift & 31u; }
-  [[nodiscard]] XGBOOST_DEVICE bool Crosses() const { return (shift & kCrossBit) != 0; }
+  /** @brief The first bit of the symbol within the row. */
+  std::uint32_t offset;
   /**
-   * @brief Read the symbol from the words of an iterator.
+   * @brief Whether the symbol continues into the next word in some row. The first bit of a
+   *        symbol within a word takes the values `offset % g + k * g`, where g is the greatest
+   *        common divisor of the row bits and the word bits: a symbol that fits between two
+   *        multiples of g never continues into the next word. With rows of whole bytes, the
+   *        symbols that lie inside a byte are such symbols.
+   */
+  std::uint32_t two_words;
+
+  /**
+   * @brief Read the symbol from the words of an iterator. The buffer ends with a padding
+   *        word, the word after the one in which a symbol begins can always be read.
    *
-   * @param row_begin The index of the first word of the row.
+   * @param ridx     Row index local to the page.
+   * @param row_bits The number of bits of a row.
    */
   template <typename IterT>
-  [[nodiscard]] XGBOOST_DEVICE std::uint32_t Read(IterT const& iter, std::size_t row_begin) const {
-    auto idx = row_begin + this->word;
-    auto symbol = iter.Word(idx) >> this->Shift();
-    if (this->Crosses()) {
-      symbol |= iter.Word(idx + 1) << (32u - this->Shift());
+  [[nodiscard]] XGBOOST_DEVICE std::uint32_t Read(IterT const& iter, std::uint32_t ridx,
+                                                  std::uint32_t row_bits) const {
+    auto bit = static_cast<std::uint64_t>(ridx) * row_bits + this->offset;
+    auto idx = bit >> 5;
+    auto shift = static_cast<std::uint32_t>(bit) & 31u;
+    auto symbol = iter.Word(idx) >> shift;
+    if (this->two_words != 0) {
+      // Shifted in two steps, the shift is zero when the symbol begins at the word.
+      symbol |= (iter.Word(idx + 1) << 1) << (31u - shift);
     }
     return symbol & this->mask;
   }
@@ -70,8 +77,8 @@ struct EllpackLayout {
   std::vector<EllpackField> fields;
   /** @brief A copy of the fields on the device of the page. */
   dh::device_vector<EllpackField> d_fields;
-  /** @brief The number of 32-bit words in a row. */
-  std::uint32_t row_words{0};
+  /** @brief The number of bits in a row. */
+  std::uint32_t row_bits{0};
 
   /** @brief The fields on the device for a CUDA context, on the host for a CPU context. */
   [[nodiscard]] EllpackField const* Fields(Context const* ctx) const {
@@ -116,8 +123,8 @@ struct EllpackAccessorImpl {
   IterType gidx_iter;
   /** @brief The fields of the features for the dense layout, null for the sparse layout. */
   EllpackField const* fields{nullptr};
-  /** @brief The number of 32-bit words in a row of the dense layout. */
-  std::uint32_t row_words{0};
+  /** @brief The number of bits in a row of the dense layout. */
+  std::uint32_t row_bits{0};
   /** @brief Histogram cut pointers. Size equals to (number of features + 1). */
   std::uint32_t const* feature_segments;
   /** @brief Histogram cut values. Size equals to (bins per feature * number of features). */
@@ -140,7 +147,7 @@ struct EllpackAccessorImpl {
     CHECK_EQ(layout != nullptr, this->IsDenseCompressed());
     if (layout != nullptr) {
       this->fields = layout->Fields(ctx);
-      this->row_words = layout->row_words;
+      this->row_bits = layout->row_bits;
     }
     if (ctx->IsCUDA()) {
       gidx_fvalue_map = cuts->cut_values_.ConstDeviceSpan();
@@ -188,7 +195,7 @@ struct EllpackAccessorImpl {
     }
     // Dense ellpack
     auto const field = this->fields[fidx];
-    auto symbol = field.Read(this->gidx_iter, ridx * this->row_words);
+    auto symbol = field.Read(this->gidx_iter, static_cast<std::uint32_t>(ridx), this->row_bits);
     if (!this->IsDense() && symbol == field.mask) {
       // Missing value in a dense ellpack
       return -1;
@@ -210,7 +217,7 @@ struct EllpackAccessorImpl {
       return gidx_iter[ridx * row_stride + idx];
     }
     auto const field = this->fields[idx];
-    auto symbol = field.Read(this->gidx_iter, ridx * this->row_words);
+    auto symbol = field.Read(this->gidx_iter, static_cast<std::uint32_t>(ridx), this->row_bits);
     if (!this->IsDense() && symbol == field.mask) {
       return static_cast<bst_bin_t>(this->NullValue());
     }
@@ -253,7 +260,7 @@ struct EllpackAccessorImpl {
   /** @brief The (average, for the dense layout) number of bits of an entry. */
   [[nodiscard]] XGBOOST_HOST_DEV_INLINE std::uint32_t SymbolBits() const {
     if (this->IsDenseCompressed() && this->n_features != 0) {
-      auto bits = this->row_words * 32u / this->n_features;
+      auto bits = this->row_bits / this->n_features;
       return bits == 0 ? 1u : bits;
     }
     return this->gidx_iter.SymbolBits();

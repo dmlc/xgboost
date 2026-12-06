@@ -269,8 +269,8 @@ class EllpackFeatureWidths : public ::testing::TestWithParam<bool> {
 
       // Every symbol has its own bits of the row.
       std::uint64_t n_bits = 0;
-      bst_feature_t n_crossing = 0, n_empty = 0;
-      std::vector<bool> used(layout->row_words * kWordBits, false);
+      bst_feature_t n_empty = 0;
+      std::vector<bool> used(layout->row_bits, false);
       for (bst_feature_t fidx = 0; fidx < n_features; ++fidx) {
         std::uint32_t n_symbols = cuts.FeatureBins(fidx) + (with_missing ? 1 : 0);
         std::uint32_t bits = 0;
@@ -280,22 +280,21 @@ class EllpackFeatureWidths : public ::testing::TestWithParam<bool> {
         auto const& field = fields[fidx];
         ASSERT_EQ(field.first_bin, cuts.Ptrs()[fidx]);
         ASSERT_EQ(field.mask, (std::uint32_t{1} << bits) - 1);
-        ASSERT_EQ(field.Crosses(), field.Shift() + bits > kWordBits);
-        auto begin = field.word * kWordBits + field.Shift();
+        auto begin = field.offset;
         ASSERT_LE(begin + bits, used.size());
         for (std::uint32_t i = begin; i < begin + bits; ++i) {
           ASSERT_FALSE(used[i]);
           used[i] = true;
         }
-        n_crossing += field.Crosses();
         n_empty += (bits == 0);
         n_bits += bits;
       }
-      ASSERT_GE(n_crossing, 1);
       ASSERT_EQ(n_empty, with_missing ? 0 : 1);
-      ASSERT_EQ(layout->row_words, common::DivRoundUp(n_bits, kWordBits));
+      // The rows follow each other bit by bit, with a padding word after the last one.
+      ASSERT_EQ(layout->row_bits, n_bits);
+      ASSERT_NE(n_bits % kWordBits, 0);
       ASSERT_EQ(impl->gidx_buffer.size_bytes(),
-                n_samples * layout->row_words * sizeof(std::uint32_t));
+                (common::DivRoundUp(n_samples * n_bits, kWordBits) + 1) * sizeof(std::uint32_t));
 
       impl->VisitOnHost(&ctx, [&](auto&& h_acc) {
         for (bst_idx_t ridx = 0; ridx < n_samples; ++ridx) {
@@ -337,8 +336,8 @@ INSTANTIATE_TEST_SUITE_P(EllpackPage, EllpackFeatureWidths, ::testing::Bool());
 TEST(EllpackPage, Layout) {
   using Vec = std::vector<std::uint32_t>;
   // Check the layout given the number of bins of each feature.
-  auto check = [](Vec const& n_bins, bool is_dense, Vec const& bits, Vec const& words,
-                  Vec const& shifts, std::vector<bool> const& crosses, std::uint32_t row_words) {
+  auto check = [](Vec const& n_bins, bool is_dense, Vec const& bits, Vec const& offsets,
+                  std::uint32_t row_bits) {
     auto n_features = static_cast<bst_feature_t>(n_bins.size());
     common::HistogramCuts cuts{n_features};
     auto& ptrs = cuts.cut_ptrs_.HostVector();
@@ -357,32 +356,39 @@ TEST(EllpackPage, Layout) {
     for (bst_feature_t fidx = 0; fidx < n_features; ++fidx) {
       ASSERT_EQ(fields[fidx].first_bin, ptrs[fidx]);
       ASSERT_EQ(fields[fidx].mask, (std::uint64_t{1} << bits[fidx]) - 1) << fidx;
-      ASSERT_EQ(fields[fidx].word, words[fidx]) << fidx;
-      ASSERT_EQ(fields[fidx].Shift(), shifts[fidx]) << fidx;
-      ASSERT_EQ(fields[fidx].Crosses(), crosses[fidx]) << fidx;
-      // Every word of the symbol is inside the row.
-      ASSERT_LT(fields[fidx].word + fields[fidx].Crosses(), layout->row_words);
+      ASSERT_EQ(fields[fidx].offset, offsets[fidx]) << fidx;
+      // Every bit of the symbol is inside the row.
+      ASSERT_LE(fields[fidx].offset + bits[fidx], layout->row_bits);
+      // Two words are read if and only if the symbol continues into the next word in some
+      // row, the positions within a word repeat after at most 32 rows.
+      bool continues = false;
+      for (std::uint64_t ridx = 0; ridx < 32; ++ridx) {
+        auto shift = (ridx * layout->row_bits + fields[fidx].offset) % 32;
+        continues = continues || shift + bits[fidx] > 32;
+      }
+      ASSERT_EQ(fields[fidx].two_words != 0, continues) << fidx;
     }
-    ASSERT_EQ(layout->row_words, row_words);
+    ASSERT_EQ(layout->row_bits, row_bits);
   };
 
   Vec n_bins{65536, 65536, 1, 255, 256, 3, 1, 1u << 20, 4096, 1};
   // The widest symbols come first. Without missing values, a feature with a single bin takes
-  // no bits and reads the first word of the row.
-  check(n_bins, true, {16, 16, 0, 8, 8, 2, 0, 20, 12, 0}, {0, 1, 0, 2, 2, 2, 0, 0, 1, 0},
-        {20, 4, 0, 0, 8, 16, 0, 0, 20, 0},
-        {true, false, false, false, false, false, false, false, false, false}, 3);
+  // no bits and reads the first bits of the row.
+  check(n_bins, true, {16, 16, 0, 8, 8, 2, 0, 20, 12, 0}, {20, 36, 0, 64, 72, 80, 0, 0, 52, 0}, 82);
   // One more symbol for the missing value.
-  check(n_bins, false, {17, 17, 1, 8, 9, 2, 1, 21, 13, 1}, {0, 1, 2, 2, 2, 2, 2, 0, 1, 2},
-        {21, 6, 23, 13, 4, 21, 24, 0, 23, 25},
-        {true, false, false, false, false, false, false, false, true, false}, 3);
-  // Symbols whose widths are powers of two do not continue into the next word.
-  check({2, 256, 16, 65536, 256, 4, 2}, true, {1, 8, 4, 16, 8, 2, 1}, {1, 0, 1, 0, 0, 1, 1},
-        {6, 16, 0, 0, 24, 4, 7}, {false, false, false, false, false, false, false}, 2);
+  check(n_bins, false, {17, 17, 1, 8, 9, 2, 1, 21, 13, 1}, {21, 38, 87, 77, 68, 85, 88, 0, 55, 89},
+        90);
+  check({2, 256, 16, 65536, 256, 4, 2}, true, {1, 8, 4, 16, 8, 2, 1}, {38, 16, 32, 0, 24, 36, 39},
+        40);
   // A feature without bits after the last bit of the row.
-  check({65536, 65536, 1}, true, {16, 16, 0}, {0, 0, 0}, {0, 16, 0}, {false, false, false}, 1);
-  // A row without bits still has a word.
-  check({1, 1}, true, {0, 0}, {0, 0}, {0, 0}, {false, false}, 1);
+  check({65536, 65536, 1}, true, {16, 16, 0}, {0, 16, 0}, 32);
+  // A row without bits.
+  check({1, 1}, true, {0, 0}, {0, 0}, 0);
+  // Rows of whole bytes, not of whole words.
+  check({256, 256, 256, 256, 256}, true, {8, 8, 8, 8, 8}, {0, 8, 16, 24, 32}, 40);
+  check({256, 16, 16, 256, 4, 4, 4, 4}, true, {8, 4, 4, 8, 2, 2, 2, 2},
+        {0, 16, 20, 8, 24, 26, 28, 30}, 32);
+  check({256, 16, 256, 4096}, true, {8, 4, 8, 12}, {12, 28, 20, 0}, 32);
 }
 
 // Test for treating sparse ellpack as a dense

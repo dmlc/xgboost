@@ -194,8 +194,6 @@ __device__ void HistKernelSegment(Accessor const& matrix, FeatureGroup const& gr
         return;
       }
       auto const field = LoadField(matrix.fields + group.start_feature + fidx_in_group);
-      std::uint32_t const shift = field.Shift();
-      bool const crosses = field.Crosses();
       // The feature's bins in the histogram of the block.
       bst_bin_t const first_bin =
           static_cast<bst_bin_t>(field.first_bin) -
@@ -219,13 +217,9 @@ __device__ void HistKernelSegment(Accessor const& matrix, FeatureGroup const& gr
 #pragma unroll
         for (std::uint32_t i = 0; i < kItemsPerThread; ++i) {
           if (kFull || i < n_valid) {
-            auto word_idx =
-                static_cast<bst_idx_t>(ridx[i] - matrix.base_rowid) * matrix.row_words + field.word;
-            auto symbol = matrix.gidx_iter.Word(word_idx) >> shift;
-            if (crosses) {
-              symbol |= matrix.gidx_iter.Word(word_idx + 1) << (32u - shift);
-            }
-            symbols[i] = symbol & field.mask;
+            symbols[i] = field.Read(matrix.gidx_iter,
+                                    static_cast<std::uint32_t>(ridx[i] - matrix.base_rowid),
+                                    matrix.row_bits);
             // Loaded even for a missing entry, so that it does not wait for the symbol.
             gs[i] = LoadGpair(gpair + ridx[i]);
           }
@@ -314,9 +308,9 @@ __device__ void HistKernelSegment(Accessor const& matrix, FeatureGroup const& gr
 #pragma unroll
       for (std::uint32_t i = 0; i < kItemsPerThread; ++i) {
         if (kFull || i < n_valid) {
-          auto symbol =
-              fields[i].Read(matrix.gidx_iter, static_cast<bst_idx_t>(ridx[i] - matrix.base_rowid) *
-                                                   matrix.row_words);
+          auto symbol = fields[i].Read(matrix.gidx_iter,
+                                       static_cast<std::uint32_t>(ridx[i] - matrix.base_rowid),
+                                       matrix.row_bits);
           bins[i] = (!Policy::kDense && symbol == fields[i].mask)
                         ? null_bin
                         : static_cast<bst_bin_t>(symbol + fields[i].first_bin);
