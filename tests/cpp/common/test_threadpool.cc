@@ -14,6 +14,18 @@
 #include "../../../src/common/threadpool.h"
 
 namespace xgboost::common {
+TEST(ThreadPool, DynamicChunks) {
+  std::vector<std::int32_t> owners(11, -1);
+  std::size_t constexpr kChunk = 3;
+  GlobalThreadPoolExecutor::Execute(
+      owners.size(), 3, Sched::Dyn(kChunk),
+      WithWorker{[&](std::size_t i, Worker worker) { owners[i] = worker.Id(); }});
+  for (std::size_t i = 0; i < owners.size(); ++i) {
+    EXPECT_GE(owners[i], 0);
+    EXPECT_EQ(owners[i], owners[i - i % kChunk]);
+  }
+}
+
 TEST(ThreadPool, NestedExecutor) {
   using Exec = GlobalThreadPoolExecutor;
   auto const n_threads = Exec::MaxNumWorkers();
