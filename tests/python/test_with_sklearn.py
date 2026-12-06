@@ -159,6 +159,33 @@ def test_classifier_rejects_different_class_count_refit():
     np.testing.assert_array_equal(clf.predict(X), before_predictions)
 
 
+@pytest.mark.parametrize("label", [0, 1])
+def test_classifier_single_class(label: int, tmp_path: Path) -> None:
+    X = rng.normal(size=(32, 3))
+    y = np.full(32, label)
+    clf = xgb.XGBClassifier(n_estimators=2, n_jobs=1).fit(X, y)
+
+    assert clf.n_classes_ == 2
+    np.testing.assert_array_equal(clf.classes_, [0, 1])
+    proba = clf.predict_proba(X)
+    assert proba.shape == (32, 2)
+    np.testing.assert_array_equal(clf.predict(X), y)
+
+    path = tmp_path / "model.json"
+    clf.save_model(path)
+    loaded = xgb.XGBClassifier()
+    loaded.load_model(path)
+    assert loaded.n_classes_ == clf.n_classes_
+    np.testing.assert_allclose(loaded.predict_proba(X), proba)
+
+    # Refitting on both classes keeps the same class count.
+    clf.fit(X, (X[:, 0] > 0).astype(int))
+    assert clf.n_classes_ == 2
+
+    with pytest.raises(ValueError, match="Invalid classes"):
+        xgb.XGBClassifier(n_estimators=2).fit(X, np.full(32, 2))
+
+
 def test_best_iteration():
     from sklearn.datasets import load_iris
 
