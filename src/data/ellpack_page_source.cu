@@ -397,9 +397,7 @@ void CalcCacheMapping(Context const* ctx, bool is_dense,
                       bool is_validation, EllpackCacheInfo* cinfo) {
   CHECK(cinfo->param.Initialized()) << "Need to initialize scalar fields first.";
   auto ell_info = CalcNumSymbols(ctx, ext_info.row_stride, is_dense, cuts);
-  // Only the size of the rows is needed here.
-  Context cpu_ctx;
-  auto layout = MakeEllpackLayout(&cpu_ctx, *cuts, ell_info.row_stride, is_dense);
+  auto layout = MakeEllpackLayout(*cuts, ell_info.row_stride, is_dense);
 
   /**
    * Configure the cache

@@ -21,13 +21,6 @@
 
 namespace xgboost::tree {
 namespace {
-// Load a field as a single 128-bit value.
-XGBOOST_DEV_INLINE EllpackField LoadField(EllpackField const* XGBOOST_RESTRICT field) {
-  static_assert(sizeof(uint4) == sizeof(EllpackField));
-  auto v = *reinterpret_cast<uint4 const*>(field);
-  return *reinterpret_cast<EllpackField*>(&v);
-}
-
 // Implement swizzle to avoid within bin bank conflicts.
 //
 // Four contiguous word planes let each atomic instruction use all 32 shared-memory banks.
@@ -49,16 +42,6 @@ class SharedHistogram {
   XGBOOST_DEV_INLINE void Add(bst_bin_t bin, GradientPairInt64 const& gpair) const {
     AtomicAdd64As32(grad_lo_ + bin, grad_hi_ + bin, gpair.GetQuantisedGrad());
     AtomicAdd64As32(hess_lo_ + bin, hess_hi_ + bin, gpair.GetQuantisedHess());
-  }
-
-  // The same histogram with its bins numbered from `offset`.
-  XGBOOST_DEV_INLINE SharedHistogram Shifted(bst_bin_t offset) const {
-    SharedHistogram shifted{*this};
-    shifted.grad_lo_ += offset;
-    shifted.grad_hi_ += offset;
-    shifted.hess_lo_ += offset;
-    shifted.hess_hi_ += offset;
-    return shifted;
   }
 
   XGBOOST_DEV_INLINE GradientPairInt64 Load(bst_bin_t bin) const {
@@ -152,105 +135,112 @@ std::size_t HistShmemBytes(std::int32_t device) {
   return std::min({static_cast<std::size_t>(n_bytes_per_block), optin, kMaxShmemBytes});
 }
 namespace {
-// Accumulate the rows [row_begin, row_end) of a segment for one target and the fields of a
-// feature group from `first_field`, at most as many as the block has threads.
+// Accumulate sub-segment entries [begin, end) for one target.
 template <typename Policy, typename Accessor, typename RidxIterSpan>
 __device__ void HistKernelSegment(Accessor const& matrix, FeatureGroup const& group,
-                                  std::uint32_t first_field, std::uint32_t n_fields,
                                   RidxIterSpan d_ridx_iter, GradientPairInt64 const* gpair,
                                   SharedHistogram smem_hist, GradientPairInt64* gmem_hist,
-                                  bst_idx_t row_begin, bst_idx_t row_end) {
+                                  bst_idx_t begin, bst_idx_t end) {
+  bst_feature_t const feature_stride = Policy::kCompressed ? group.num_features : matrix.row_stride;
+
   using Idx = RowPartitioner::RowIndexT;
+
   auto const d_ridx = d_ridx_iter.data();
 
-  // One field per thread. Thread t keeps field t % n_fields and takes the rows
-  // row_begin + t / n_fields + i * rows_per_step, so that the field and its bins in the
-  // histogram are loaded once, and the threads of a row share its row index, its gradient and
-  // its words. The last kBlockThreads % n_fields threads are idle: giving them to some of the
-  // fields would make the rows of those fields drift away from the others.
-  std::uint32_t const rows_per_step = Policy::kBlockThreads / n_fields;
-  std::uint32_t const slot = threadIdx.x / n_fields;
-  bst_idx_t const first_row = row_begin + slot;
-  if (slot >= rows_per_step || first_row >= row_end) {
-    return;
-  }
-  // The fields of the features of the group for the dense layout, of the entries of the
-  // padded row for the sparse one.
-  auto const field = LoadField(matrix.fields + (Policy::kCompressed ? group.start_feature : 0) +
-                               first_field + (threadIdx.x - slot * n_fields));
-  // Number the bins of the histograms from the first bin of the field.
-  bst_bin_t const first_bin = static_cast<bst_bin_t>(field.first_bin) -
-                              (Policy::kSharedMem ? static_cast<bst_bin_t>(group.start_bin) : 0);
-  smem_hist = smem_hist.Shifted(first_bin);
-  gmem_hist += first_bin;
+  // Thread t takes the entries begin + t + i * kBlockThreads, i = 0, 1, .... The row and the
+  // feature of its next entry are unravelled once, then stepped by kBlockThreads entries at a time
+  // instead of dividing for every entry. The feature step is less than the stride, so one carry
+  // keeps the feature in range.
+  // ridx_in_set: Index into the row batch
+  // fidx_in_set: Index into the feature group
+  bst_idx_t const first = begin + threadIdx.x;
+  Idx ridx_in_set = first / feature_stride;
+  Idx fidx_in_set = first - static_cast<bst_idx_t>(ridx_in_set) * feature_stride;
+  Idx const step_rows = Policy::kBlockThreads / feature_stride;
+  Idx const step_features = Policy::kBlockThreads % feature_stride;
+  auto step = [&] {
+    ridx_in_set += step_rows;
+    fidx_in_set += step_features;
+    if (fidx_in_set >= feature_stride) {
+      fidx_in_set -= feature_stride;
+      ++ridx_in_set;
+    }
+  };
 
-  // The number of rows of this thread, a segment has fewer than 2^32 rows.
-  std::uint32_t const n_rows =
-      (static_cast<std::uint32_t>(row_end - first_row) - 1) / rows_per_step + 1;
-  // Rows are loaded kItemsPerThread at a time, all of them before any is added, so that
-  // their loads are in flight together. Three rows fit the 64 registers per thread of the
-  // launch bounds without spilling. Only the last tile can be partial.
+  // Add one entry to the histogram, unless it is missing.
+  auto add = [&](bst_bin_t bin, GradientPairInt64 const& g) {
+    if (!Policy::kDense && bin < 0) {
+      return;
+    }
+    if constexpr (Policy::kSharedMem) {
+      smem_hist.Add(bin - group.start_bin, g);
+    } else {
+      // gmem_hist is a subspan for the current target.
+      AtomicAddGpairGlobal(gmem_hist + bin, g);
+    }
+  };
+
+  // The thread takes its entries kItemsPerThread at a time and loads all of them before adding
+  // them, so that their loads are in flight together. Three entries fit the 64 registers per
+  // thread of the launch bounds without spilling. Only the last tile can be partial, with
+  // `n_valid` entries.
   constexpr std::uint32_t kItemsPerThread = 3;
-
-  Idx ridx_in_set = first_row;
-  auto consume_rows = [&](auto full, std::uint32_t n_valid) {
+  auto consume_tile = [&](auto full, std::uint32_t n_valid) {
     constexpr bool kFull = decltype(full)::value;
     Idx ridx[kItemsPerThread];
+    bst_feature_t fidx[kItemsPerThread];
 #pragma unroll
     for (std::uint32_t i = 0; i < kItemsPerThread; ++i) {
       if (kFull || i < n_valid) {
         ridx[i] = d_ridx[ridx_in_set];
-        ridx_in_set += rows_per_step;
+        fidx[i] = fidx_in_set + group.start_feature;
+        step();
       }
     }
-    std::uint32_t symbols[kItemsPerThread];
+    bst_bin_t bins[kItemsPerThread];
     GradientPairInt64 gs[kItemsPerThread];
 #pragma unroll
     for (std::uint32_t i = 0; i < kItemsPerThread; ++i) {
       if (kFull || i < n_valid) {
-        symbols[i] =
-            field.Read(matrix.gidx_iter, static_cast<std::uint32_t>(ridx[i] - matrix.base_rowid),
-                       matrix.row_bits);
-        // Loaded even for a missing entry, so that it does not wait for the symbol.
+        // For dense layouts, fidx is a feature index; for sparse layouts, it is a padded-row
+        // offset.
+        bins[i] = matrix.template GetEntryBin<Policy::kDense>(ridx[i] - matrix.base_rowid, fidx[i]);
+        // Loaded even for a missing entry, so that it does not wait for the bin.
         gs[i] = LoadGpair(gpair + ridx[i]);
       }
     }
 #pragma unroll
     for (std::uint32_t i = 0; i < kItemsPerThread; ++i) {
-      if ((kFull || i < n_valid) && (Policy::kDense || symbols[i] != field.mask)) {
-        if constexpr (Policy::kSharedMem) {
-          smem_hist.Add(symbols[i], gs[i]);
-        } else {
-          // gmem_hist is a subspan for the current target.
-          AtomicAddGpairGlobal(gmem_hist + symbols[i], gs[i]);
-        }
+      if (kFull || i < n_valid) {
+        add(bins[i], gs[i]);
       }
     }
   };
-  std::uint32_t const n_full_tiles = n_rows / kItemsPerThread;
+
+  // The number of entries of this thread.
+  auto const n_items = static_cast<std::uint32_t>(
+      first < end ? (end - first + Policy::kBlockThreads - 1) / Policy::kBlockThreads : 0);
+  std::uint32_t const n_full_tiles = n_items / kItemsPerThread;
   for (std::uint32_t t = 0; t < n_full_tiles; ++t) {
-    consume_rows(cuda::std::true_type{}, kItemsPerThread);
+    consume_tile(cuda::std::true_type{}, kItemsPerThread);
   }
-  if (n_rows % kItemsPerThread != 0) {
-    consume_rows(cuda::std::false_type{}, n_rows % kItemsPerThread);
+  if (n_items % kItemsPerThread != 0) {
+    consume_tile(cuda::std::false_type{}, n_items % kItemsPerThread);
   }
 }
+
 }  // namespace
 
 /**
- * @brief Each block processes one sub-segment for one target and one chunk of a feature
- *        group, at most as many fields as the block has threads. A sub-segment is a range of
- *        the rows of a segment, it stops at the segment's end.
+ * @brief Each block processes one sub-segment for one target, stopping at the segment's end.
  *
  * Block index:
  *
- *     (((nidx_in_set * n_subsegments_per_segment + subsegment) * n_groups + group) *
- *          2^n_chunk_bits + chunk) * n_targets + target
+ *     ((nidx_in_set * n_subsegments_per_segment + subsegment) * n_groups + group) * n_targets + target
  *
- * Targets vary fastest, then chunks and feature groups, to encourage cache reuse across blocks.
- * All segments use the largest segment's sub-segment count, all groups the widest group's
- * chunk count, rounded up to a power of two so that a block finds its chunk without dividing.
- * Blocks starting beyond their segment or their group exit immediately.
+ * Targets vary fastest, then feature groups, to encourage cache reuse across blocks.
+ * All segments use the largest segment's sub-segment count.
+ * Blocks starting beyond their segment exit immediately.
  */
 template <typename Policy, typename Accessor, typename RidxIterSpan>
 __global__ __launch_bounds__(
@@ -262,9 +252,8 @@ __global__ __launch_bounds__(
                                                            node_hists,
                                                        GradientPairInt64 const* d_gpair,
                                                        bst_idx_t n_samples, bst_target_t n_targets,
-                                                       std::uint32_t n_entries_per_subsegment,
-                                                       std::uint32_t n_subsegments_per_segment,
-                                                       std::uint32_t n_chunk_bits) {
+                                                       bst_idx_t n_entries_per_subsegment,
+                                                       std::uint32_t n_subsegments_per_segment) {
   if constexpr (Policy::kSingleTarget) {
     // Constant propagation removes the target indexing and saves registers.
     n_targets = 1;
@@ -272,12 +261,10 @@ __global__ __launch_bounds__(
   // The sparse layout scans the whole row, it has a single group.
   std::uint32_t const n_groups = Policy::kCompressed ? feature_groups.NumGroups() : 1;
 
-  // (node, subsegment, feature group, chunk, target)
+  // (node, subsegment, feature group, target)
   std::uint32_t blk_idx = blockIdx.x;
   bst_target_t const target_idx = blk_idx % n_targets;
   blk_idx /= n_targets;
-  std::uint32_t const first_field = (blk_idx & ((1u << n_chunk_bits) - 1)) * Policy::kBlockThreads;
-  blk_idx >>= n_chunk_bits;
   bst_feature_t const gidx = blk_idx % n_groups;
   blk_idx /= n_groups;
   std::uint32_t const subsegment_idx = blk_idx % n_subsegments_per_segment;
@@ -286,19 +273,13 @@ __global__ __launch_bounds__(
   auto const group = feature_groups[gidx];
   auto const d_ridx = d_ridx_iters[nidx_in_set];
   bst_feature_t const feature_stride = Policy::kCompressed ? group.num_features : matrix.row_stride;
-  // A sub-segment is a range of rows, the fewest that have n_entries_per_subsegment entries of
-  // the group. The entries are limited to kMaxSubsegmentEntries, the sum does not overflow.
-  std::uint32_t const n_rows_per_subsegment =
-      (n_entries_per_subsegment + feature_stride - 1) / feature_stride;
-  bst_idx_t const n_segment_rows = d_ridx.size();
-  bst_idx_t const row_begin = static_cast<bst_idx_t>(subsegment_idx) * n_rows_per_subsegment;
-  if (row_begin >= n_segment_rows || first_field >= feature_stride) {
-    // This block begins beyond the segment's rows or the group's fields.
+  bst_idx_t const n_segment_entries = d_ridx.size() * feature_stride;
+  bst_idx_t const begin = static_cast<bst_idx_t>(subsegment_idx) * n_entries_per_subsegment;
+  if (begin >= n_segment_entries) {
+    // This block's sub-segment begins beyond the segment's entries.
     return;
   }
-  std::uint32_t const n_fields = cuda::std::min(feature_stride - first_field,
-                                                static_cast<std::uint32_t>(Policy::kBlockThreads));
-  bst_idx_t const row_end = cuda::std::min(row_begin + n_rows_per_subsegment, n_segment_rows);
+  bst_idx_t const end = cuda::std::min(begin + n_entries_per_subsegment, n_segment_entries);
 
   extern __align__(std::alignment_of_v<GradientPairInt64>) __shared__ char shmem[];
   // Privatized histogram
@@ -316,9 +297,8 @@ __global__ __launch_bounds__(
     dh::BlockFill(reinterpret_cast<GradientPairInt64*>(shmem), group.num_bins, GradientPairInt64{});
     __syncthreads();
   }
-  HistKernelSegment<Policy>(matrix, group, first_field, n_fields, d_ridx,
-                            d_gpair + n_samples * target_idx, smem_hist, gmem_hist, row_begin,
-                            row_end);
+  HistKernelSegment<Policy>(matrix, group, d_ridx, d_gpair + n_samples * target_idx, smem_hist,
+                            gmem_hist, begin, end);
   if constexpr (Policy::kSharedMem) {
     __syncthreads();
     // Flush this block's histogram. Skip the empty bins, most of them at deep levels.
@@ -365,9 +345,6 @@ bst_idx_t SliceSegment(bst_idx_t n_total_entries, std::size_t entries_per_tile,
 }  // namespace cuda_impl
 
 namespace {
-/** @brief The most entries of a sub-segment, a multiple of the block sizes. */
-constexpr bst_idx_t kMaxSubsegmentEntries = bst_idx_t{1} << 31;
-
 /** @brief Histogram launch dimensions. */
 struct Grid {
   /** @brief Entries per full sub-segment. */
@@ -507,23 +484,12 @@ struct HistKernel {
       auto n_entries_per_subsegment =
           cuda_impl::SliceSegment(n_total_entries, Policy::kBlockThreads,
                                   n_resident_blks_per_target, n_targets, shmem_bytes, symbol_bits);
-      // The kernel divides the entries of a sub-segment into rows with 32-bit arithmetic.
-      n_entries_per_subsegment = std::min(n_entries_per_subsegment, kMaxSubsegmentEntries);
-      // A block takes at most as many fields of a group as it has threads. The number of
-      // chunks of a group is a power of two.
-      std::uint32_t n_chunk_bits = 0;
-      while ((static_cast<std::size_t>(Policy::kBlockThreads) << n_chunk_bits) <
-             max_group_features) {
-        ++n_chunk_bits;
-      }
       auto grid = MakeGrid(max_segment_entries, n_entries_per_subsegment, Policy::kBlockThreads,
-                           n_groups << n_chunk_bits, n_targets, h_ridx_iters.size());
-      CHECK_LE(grid.n_entries_per_subsegment, kMaxSubsegmentEntries);
+                           n_groups, n_targets, h_ridx_iters.size());
 
       dh::LaunchKernel(grid.n_blks, Policy::kBlockThreads, shmem_bytes, stream)(
           kernel, matrix, feature_groups, ridx_iters.data().get(), hists.data().get(), d_gpair,
-          n_samples, n_targets, static_cast<std::uint32_t>(grid.n_entries_per_subsegment),
-          grid.n_subsegments_per_segment, n_chunk_bits);
+          n_samples, n_targets, grid.n_entries_per_subsegment, grid.n_subsegments_per_segment);
     };
 
     DispatchCudaSm(ctx->Ordinal(), [&](auto arch) {

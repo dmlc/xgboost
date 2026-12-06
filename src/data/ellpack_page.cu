@@ -219,8 +219,9 @@ __global__ void CompressBinEllpackKernel(
   }
 }
 
-[[nodiscard]] std::shared_ptr<EllpackLayout const> MakeEllpackLayout(
-    Context const* ctx, common::HistogramCuts const& cuts, bst_idx_t row_stride, bool is_dense) {
+[[nodiscard]] std::shared_ptr<EllpackLayout> MakeEllpackLayout(common::HistogramCuts const& cuts,
+                                                               bst_idx_t row_stride,
+                                                               bool is_dense) {
   auto const& ptrs = cuts.cut_ptrs_.ConstHostVector();
   bool dense_layout = row_stride == cuts.NumFeatures();
   auto n_fields = static_cast<bst_feature_t>(row_stride);
@@ -263,16 +264,17 @@ __global__ void CompressBinEllpackKernel(
     auto inside = (fields[fidx].offset % g) + bits[fidx] <= g;
     fields[fidx].two_words = inside ? 0u : 1u;
   }
-  if (ctx->IsCUDA()) {
-    curt::SetDevice(ctx->Ordinal());
-    dh::CopyTo(fields, &layout->d_fields, ctx->CUDACtx()->Stream());
-  }
   return layout;
 }
 
 void EllpackPageImpl::InitLayout(Context const* ctx) {
   CHECK(this->cuts_);
-  this->layout_ = MakeEllpackLayout(ctx, *this->cuts_, this->info.row_stride, this->is_dense);
+  auto layout = MakeEllpackLayout(*this->cuts_, this->info.row_stride, this->is_dense);
+  if (ctx->IsCUDA()) {
+    curt::SetDevice(ctx->Ordinal());
+    dh::CopyTo(layout->fields, &layout->d_fields, ctx->CUDACtx()->Stream());
+  }
+  this->layout_ = std::move(layout);
 }
 
 // Construct an ELLPACK matrix with the given number of empty rows.
@@ -618,7 +620,7 @@ bst_idx_t EllpackPageImpl::Copy(Context const* ctx, EllpackPageImpl const* page,
     using IterT = typename std::remove_reference_t<decltype(src)>::IterType;
     // Whole rows are skipped.
     CHECK_EQ(offset % this->info.row_stride, 0);
-    CHECK_EQ(this->layout_->row_bits, src.row_bits);
+    CHECK_EQ(this->layout_->row_bits, page->Layout()->row_bits);
     thrust::for_each_n(
         ctx->CUDACtx()->CTP(), dh::make_counting_iterator(0ul), n_elements,
         CopyPage<IterT>{EllpackWriter{ctx, this}, src, offset / this->info.row_stride});

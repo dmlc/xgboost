@@ -743,8 +743,7 @@ TEST(Histogram, BuildLarge) {
                      /*force_global=*/false, /*small_groups=*/false);
 }
 
-// Feature groups and sparse rows with more fields than a block has threads, a block takes a
-// chunk of them.
+// Feature groups and sparse rows with more entries than a block has threads.
 TEST(Histogram, BuildWideGroup) {
   for (auto layout : {Layout::kDense, Layout::kDenseMissing, Layout::kSparse}) {
     BuildInfo info;

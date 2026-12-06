@@ -320,8 +320,7 @@ TEST(EllpackPage, Layout) {
     }
     // The sparse layout, every entry of the padded row has the width of the bins of all
     // features and the missing value.
-    Context ctx;
-    auto sparse = MakeEllpackLayout(&ctx, cuts, n_features - 1, false);
+    auto sparse = MakeEllpackLayout(cuts, n_features - 1, false);
     std::uint32_t n_bits = 0;
     while ((std::uint64_t{1} << n_bits) < ptrs.back() + std::uint64_t{1}) {
       ++n_bits;
@@ -334,7 +333,7 @@ TEST(EllpackPage, Layout) {
       ASSERT_EQ(sparse->fields[i].offset, i * n_bits);
     }
 
-    auto layout = MakeEllpackLayout(&ctx, cuts, n_features, is_dense);
+    auto layout = MakeEllpackLayout(cuts, n_features, is_dense);
     ASSERT_TRUE(layout);
     auto const& fields = layout->fields;
     ASSERT_EQ(fields.size(), n_features);
