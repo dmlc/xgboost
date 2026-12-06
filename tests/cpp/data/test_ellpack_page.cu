@@ -31,7 +31,7 @@ TEST(EllpackPage, EmptyDMatrix) {
   auto impl = page.Impl();
   ASSERT_EQ(impl->info.row_stride, 0);
   ASSERT_EQ(impl->Cuts().TotalBins(), 0);
-  ASSERT_EQ(impl->gidx_buffer.size(), 8);
+  ASSERT_EQ(impl->gidx_buffer.size(), 4);
 }
 
 TEST(EllpackPage, BuildGidxDense) {
@@ -177,24 +177,18 @@ struct ReadRowFunction {
   }
 };
 
-TEST(EllpackPage, WordReader) {
+TEST(EllpackPage, DoubleWords) {
   std::vector<std::uint32_t> words(16);
   std::iota(words.begin(), words.end(), 1u);
-  auto bytes = reinterpret_cast<common::CompressedByteT const*>(words.data());
-
-  EllpackWordReader reader{bytes};
-  for (std::size_t i = 0; i < words.size(); ++i) {
-    ASSERT_EQ(reader.Word(i), words[i]);
-  }
   // Split at every word, including an empty first or second part.
   for (std::size_t n0 = 0; n0 <= words.size(); ++n0) {
     std::vector<std::uint32_t> first(words.cbegin(), words.cbegin() + n0);
     std::vector<std::uint32_t> second(words.cbegin() + n0, words.cend());
-    DoubleEllpackWordReader split{reinterpret_cast<common::CompressedByteT const*>(first.data()),
-                                  first.size() * sizeof(std::uint32_t),
-                                  reinterpret_cast<common::CompressedByteT const*>(second.data())};
+    DoubleEllpackWords split{reinterpret_cast<common::CompressedByteT const*>(first.data()),
+                             first.size() * sizeof(std::uint32_t),
+                             reinterpret_cast<common::CompressedByteT const*>(second.data())};
     for (std::size_t i = 0; i < words.size(); ++i) {
-      ASSERT_EQ(split.Word(i), words[i]);
+      ASSERT_EQ(split[i], words[i]);
     }
   }
 }
@@ -380,15 +374,16 @@ TEST(EllpackPage, Layout) {
 
   Vec n_bins{65536, 65536, 1, 255, 256, 3, 1, 1u << 20, 4096, 1};
   // The widest symbols come first. Without missing values, a feature with a single bin takes
-  // no bits and reads the first bits of the row.
-  check(n_bins, true, {16, 16, 0, 8, 8, 2, 0, 20, 12, 0}, {20, 36, 0, 64, 72, 80, 0, 0, 52, 0}, 82);
+  // no bits.
+  check(n_bins, true, {16, 16, 0, 8, 8, 2, 0, 20, 12, 0}, {20, 36, 82, 64, 72, 80, 82, 0, 52, 82},
+        82);
   // One more symbol for the missing value.
   check(n_bins, false, {17, 17, 1, 8, 9, 2, 1, 21, 13, 1}, {21, 38, 87, 77, 68, 85, 88, 0, 55, 89},
         90);
   check({2, 256, 16, 65536, 256, 4, 2}, true, {1, 8, 4, 16, 8, 2, 1}, {38, 16, 32, 0, 24, 36, 39},
         40);
   // A feature without bits after the last bit of the row.
-  check({65536, 65536, 1}, true, {16, 16, 0}, {0, 16, 0}, 32);
+  check({65536, 65536, 1}, true, {16, 16, 0}, {0, 16, 32}, 32);
   // A row without bits.
   check({1, 1}, true, {0, 0}, {0, 0}, 0);
   // Rows of whole bytes, not of whole words.

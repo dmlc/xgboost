@@ -60,12 +60,12 @@ class EllpackWriter {
   std::uint32_t null_;
 
  public:
-  EllpackWriter(Context const* ctx, EllpackPageImpl* page)
+  explicit EllpackWriter(EllpackPageImpl* page)
       : words_{reinterpret_cast<unsigned int*>(page->gidx_buffer.data())},
-        fields_{page->Layout()->Fields(ctx)},
+        fields_{page->Layout()->d_fields.data().get()},
         row_bits_{page->Layout()->row_bits},
         null_{static_cast<std::uint32_t>(page->NullValue())} {
-    CHECK(ctx->IsCUDA());
+    CHECK_EQ(page->Layout()->d_fields.size(), page->Layout()->fields.size());
   }
 
   /**
@@ -250,11 +250,10 @@ __global__ void CompressBinEllpackKernel(
                    [&](bst_feature_t l, bst_feature_t r) { return bits[l] > bits[r]; });
   std::uint64_t n_bits = 0;
   for (auto fidx : order) {
+    // A feature with a single symbol takes no bits, its mask is zero.
     auto mask = static_cast<std::uint32_t>((std::uint64_t{1} << bits[fidx]) - 1);
-    // A feature with a single symbol takes no bits, its mask is zero and it reads the first
-    // bits of the row.
-    auto offset = bits[fidx] == 0 ? 0u : static_cast<std::uint32_t>(n_bits);
-    fields[fidx] = EllpackField{dense_layout ? ptrs[fidx] : 0u, mask, offset, 0u};
+    auto first_bin = dense_layout ? ptrs[fidx] : 0u;
+    fields[fidx] = EllpackField{first_bin, mask, static_cast<std::uint32_t>(n_bits), 0u};
     n_bits += bits[fidx];
   }
   CHECK_LE(n_bits, std::numeric_limits<std::uint32_t>::max());
@@ -413,7 +412,7 @@ void CopyDataToEllpack(Context const* ctx, const AdapterBatchT& batch,
   CHECK(valid) << error::InfInData();
 
   auto cnt = dh::make_counting_iterator(0llu);
-  EllpackWriter writer{ctx, dst};
+  EllpackWriter writer{dst};
 
   auto get_ridx = [=] __device__(std::size_t idx) {
     return batch.GetElement(idx).row_idx;
@@ -456,7 +455,7 @@ void WriteNullValues(Context const* ctx, EllpackPageImpl* dst,
                      common::Span<size_t const> row_counts) {
   // Write the null values
   auto null = dst->NullValue();
-  EllpackWriter writer{ctx, dst};
+  EllpackWriter writer{dst};
   auto row_stride = dst->info.row_stride;
   auto n = row_stride * dst->n_rows;
   dh::LaunchN(n, ctx->CUDACtx()->Stream(), [=] __device__(bst_idx_t idx) mutable {
@@ -580,7 +579,7 @@ EllpackPageImpl::EllpackPageImpl(Context const* ctx, GHistIndexMatrix const& pag
     common::DispatchBinType(page.index.GetBinTypeSize(), [&](auto t) {
       using T = decltype(t);
       CopyGHistToEllpack<T>(ctx, page, d_row_ptr, this->info.row_stride, accessor.NullValue(),
-                            this->cuts_->cut_ptrs_.ConstDeviceSpan(), EllpackWriter{ctx, this});
+                            this->cuts_->cut_ptrs_.ConstDeviceSpan(), EllpackWriter{this});
     });
   });
   this->monitor_.Stop("CopyGHistToEllpack");
@@ -588,18 +587,22 @@ EllpackPageImpl::EllpackPageImpl(Context const* ctx, GHistIndexMatrix const& pag
 
 EllpackPageImpl::~EllpackPageImpl() noexcept(false) = default;
 
-// A functor that copies the rows of a page to another, symbol by symbol.
+// A functor that copies the data from one EllpackPage to another.
 template <typename IterT>
 struct CopyPage {
   EllpackWriter writer;
   EllpackAccessorImpl<IterT> src;
-  // The number of rows to skip.
-  bst_idx_t row_offset;
+  // The number of elements to skip.
+  size_t offset;
 
-  __device__ void operator()(std::size_t i) {
-    auto ridx = i / src.row_stride;
-    auto idx = i % src.row_stride;
-    writer(ridx + row_offset, idx, static_cast<std::uint32_t>(src.GetSymbol(ridx, idx)));
+  CopyPage(EllpackPageImpl* dst, EllpackAccessorImpl<IterT> src, size_t offset)
+      : writer{dst}, src{src}, offset{offset} {}
+
+  __device__ void operator()(std::size_t element_id) {
+    auto stride = src.row_stride;
+    auto symbol = src.GetSymbol(element_id / stride, element_id % stride);
+    auto out = element_id + offset;
+    writer(out / stride, out % stride, static_cast<std::uint32_t>(symbol));
   }
 };
 
@@ -611,19 +614,9 @@ bst_idx_t EllpackPageImpl::Copy(Context const* ctx, EllpackPageImpl const* page,
   CHECK_EQ(this->info.row_stride, page->info.row_stride);
   CHECK_EQ(this->NumSymbols(), page->NumSymbols());
   CHECK_GE(this->n_rows * this->info.row_stride, offset + n_elements);
-  CHECK_EQ(this->IsDense(), page->IsDense());
-  if (n_elements == 0) {
-    monitor_.Stop(__func__);
-    return n_elements;
-  }
   page->Visit(ctx, {}, [&](auto&& src) {
-    using IterT = typename std::remove_reference_t<decltype(src)>::IterType;
-    // Whole rows are skipped.
-    CHECK_EQ(offset % this->info.row_stride, 0);
-    CHECK_EQ(this->layout_->row_bits, page->Layout()->row_bits);
-    thrust::for_each_n(
-        ctx->CUDACtx()->CTP(), dh::make_counting_iterator(0ul), n_elements,
-        CopyPage<IterT>{EllpackWriter{ctx, this}, src, offset / this->info.row_stride});
+    thrust::for_each_n(ctx->CUDACtx()->CTP(), dh::make_counting_iterator(0ul), n_elements,
+                       CopyPage{this, src, offset});
   });
   monitor_.Stop(__func__);
   return n_elements;
@@ -662,7 +655,7 @@ void EllpackPageImpl::CreateHistIndices(Context const* ctx, const SparsePage& ro
                static_cast<size_t>(row_batch.Size()));
 
   size_t gpu_nbatches = common::DivRoundUp(row_batch.Size(), gpu_batch_nrows);
-  EllpackWriter writer{ctx, this};
+  EllpackWriter writer{this};
 
   for (size_t gpu_batch = 0; gpu_batch < gpu_nbatches; ++gpu_batch) {
     size_t batch_row_begin = gpu_batch * gpu_batch_nrows;
@@ -731,11 +724,9 @@ void EllpackPageImpl::CreateHistIndices(Context const* ctx, const SparsePage& ro
 
 [[nodiscard]] EllpackAccessor EllpackPageImpl::GetDeviceEllpack(
     Context const* ctx, common::Span<FeatureType const> feature_types) const {
-  // The reader loads whole words and the word after a symbol, the layout pads the buffer.
-  CHECK_GE(this->gidx_buffer.size_bytes() + this->d_gidx_buffer.size_bytes(), 5);
   auto null = this->NullValue();
   if (d_gidx_buffer.empty()) {
-    auto iter = EllpackWordReader{gidx_buffer.data()};
+    auto iter = reinterpret_cast<std::uint32_t const*>(gidx_buffer.data());
     return EllpackDeviceAccessor{
         ctx,  this->cuts_, this->info.row_stride, this->base_rowid, this->n_rows,
         iter, null,        this->IsDense(),       feature_types,    this->layout_.get()};
@@ -743,7 +734,7 @@ void EllpackPageImpl::CreateHistIndices(Context const* ctx, const SparsePage& ro
     // The page is read in whole words.
     CHECK_EQ(gidx_buffer.size_bytes() % sizeof(std::uint32_t), 0);
     auto iter =
-        DoubleEllpackWordReader{gidx_buffer.data(), gidx_buffer.size_bytes(), d_gidx_buffer.data()};
+        DoubleEllpackWords{gidx_buffer.data(), gidx_buffer.size_bytes(), d_gidx_buffer.data()};
     return DoubleEllpackAccessor{
         ctx,  this->cuts_, this->info.row_stride, this->base_rowid, this->n_rows,
         iter, null,        this->IsDense(),       feature_types,    this->layout_.get()};
@@ -753,13 +744,9 @@ void EllpackPageImpl::CreateHistIndices(Context const* ctx, const SparsePage& ro
 [[nodiscard]] EllpackAccessor EllpackPageImpl::GetHostEllpack(
     Context const* ctx, std::vector<common::CompressedByteT>* h_gidx_buffer,
     common::Span<FeatureType const> feature_types) const {
-  CHECK_GE(this->gidx_buffer.size_bytes() + this->d_gidx_buffer.size_bytes(), 5);
   auto null = this->NullValue();
 
-  // The accessor reads on the host.
-  Context cpu_ctx;
-  auto sctx = ctx->IsCPU() ? ctx : &cpu_ctx;
-
+  // The two parts of the buffer follow each other in the host copy.
   h_gidx_buffer->resize(this->gidx_buffer.size() + this->d_gidx_buffer.size());
   if (!this->gidx_buffer.empty()) {
     dh::safe_cuda(cudaMemcpyAsync(h_gidx_buffer->data(), this->gidx_buffer.data(),
@@ -772,15 +759,11 @@ void EllpackPageImpl::CreateHistIndices(Context const* ctx, const SparsePage& ro
     auto src = d_gidx_buffer.data();
     dh::safe_cuda(cudaMemcpyAsync(dst, src, this->d_gidx_buffer.size_bytes(), cudaMemcpyDefault,
                                   ctx->CUDACtx()->Stream()));
-
-    CHECK_EQ(gidx_buffer.size_bytes() % sizeof(std::uint32_t), 0);
-    auto iter = DoubleEllpackWordReader{h_gidx_buffer->data(), gidx_buffer.size_bytes(), dst};
-    return DoubleEllpackAccessor{
-        sctx, this->cuts_, this->info.row_stride, this->base_rowid, this->n_rows,
-        iter, null,        this->IsDense(),       feature_types,    this->layout_.get()};
   }
 
-  auto iter = EllpackWordReader{h_gidx_buffer->data()};
+  auto iter = reinterpret_cast<std::uint32_t const*>(h_gidx_buffer->data());
+  Context cpu_ctx;
+  auto sctx = ctx->IsCPU() ? ctx : &cpu_ctx;
   return EllpackDeviceAccessor{
       sctx, this->cuts_, this->info.row_stride, this->base_rowid, this->n_rows,
       iter, null,        this->IsDense(),       feature_types,    this->layout_.get()};

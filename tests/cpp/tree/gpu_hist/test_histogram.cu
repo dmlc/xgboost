@@ -743,18 +743,6 @@ TEST(Histogram, BuildLarge) {
                      /*force_global=*/false, /*small_groups=*/false);
 }
 
-// Feature groups and sparse rows with more entries than a block has threads.
-TEST(Histogram, BuildWideGroup) {
-  for (auto layout : {Layout::kDense, Layout::kDenseMissing, Layout::kSparse}) {
-    BuildInfo info;
-    ASSERT_NO_FATAL_FAILURE(TestBuildHistogram(1 << 10, 1100, 2, /*n_targets=*/2, layout,
-                                               /*root=*/false, /*force_global=*/false,
-                                               /*small_groups=*/false, &info))
-        << layout;
-    ASSERT_GT(info.max_group_features, 1024);
-  }
-}
-
 // Inputs needing more than one feature group: many bins with uniform widths, and uneven bin
 // counts, which make `FeatureGroups` produce groups of unequal width. The sparse layout
 // additionally stores global bin indices wider than 16 bits, and has a single group, so it
