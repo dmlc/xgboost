@@ -71,6 +71,7 @@ namespace {
   impl->SetNumSymbols(n_symbols);
 
   impl->SetCuts(this->cuts_);
+  impl->InitLayout(ctx_);
 
   ctx_->CUDACtx()->Stream().Sync();
   return true;

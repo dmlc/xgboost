@@ -6,7 +6,10 @@
 
 #include <thrust/binary_search.h>
 
-#include <limits>  // for numeric_limits
+#include <cstdint>  // for uint32_t
+#include <limits>   // for numeric_limits
+#include <memory>   // for shared_ptr
+#include <vector>   // for vector
 
 #include "../common/categorical.h"
 #include "../common/compressed_iterator.h"
@@ -17,6 +20,85 @@
 #include "xgboost/data.h"
 
 namespace xgboost {
+/**
+ * @brief The position of an entry's symbol within a row of the ELLPACK.
+ *
+ * The symbols of a row follow each other bit by bit, the widest first, and the rows follow
+ * each other bit by bit: a row does not begin at a word. When the page has missing values,
+ * the largest symbol of a field (its mask) is the missing value.
+ *
+ * - Dense layout: a field for each feature. Each feature has its own symbol width, given by
+ *   its number of bins. A symbol is the index of the bin within its feature.
+ * - Sparse layout: a field for each entry of the padded row, all of the same width. A symbol
+ *   is the index of the bin among the bins of all features, the first bin of a field is zero.
+ */
+struct EllpackField {
+  /** @brief The bin of the first symbol among the bins of all features. */
+  std::uint32_t first_bin;
+  /** @brief The mask of the symbol. */
+  std::uint32_t mask;
+  /** @brief The first bit of the symbol within the row. */
+  std::uint32_t offset;
+  /**
+   * @brief Whether the symbol continues into the next word in some row. The first bit of a
+   *        symbol within a word takes the values `offset % g + k * g`, where g is the greatest
+   *        common divisor of the row bits and the word bits: a symbol that fits between two
+   *        multiples of g never continues into the next word. With rows of whole bytes, the
+   *        symbols that lie inside a byte are such symbols.
+   */
+  std::uint32_t two_words;
+
+  /**
+   * @brief Read the symbol from the words of an iterator. The buffer ends with a padding
+   *        word, the word after the one in which a symbol begins can always be read.
+   *
+   * @param ridx     Row index local to the page.
+   * @param row_bits The number of bits of a row.
+   */
+  template <typename IterT>
+  [[nodiscard]] XGBOOST_DEVICE std::uint32_t Read(IterT const& iter, std::uint32_t ridx,
+                                                  std::uint32_t row_bits) const {
+    auto bit = static_cast<std::uint64_t>(ridx) * row_bits + this->offset;
+    auto idx = bit >> 5;
+    auto shift = static_cast<std::uint32_t>(bit) & 31u;
+    auto symbol = iter.Word(idx) >> shift;
+    if (this->two_words != 0) {
+      // Shifted in two steps, the shift is zero when the symbol begins at the word.
+      symbol |= (iter.Word(idx + 1) << 1) << (31u - shift);
+    }
+    return symbol & this->mask;
+  }
+};
+static_assert(sizeof(EllpackField) == 4 * sizeof(std::uint32_t));
+
+/**
+ * @brief The layout of the rows of an ELLPACK. It depends only on the cuts and on the shape
+ *        of the data, so the pages of a DMatrix share it.
+ */
+struct EllpackLayout {
+  /** @brief The field of every entry of a row. */
+  std::vector<EllpackField> fields;
+  /** @brief A copy of the fields on the device of the page. */
+  dh::device_vector<EllpackField> d_fields;
+  /** @brief The number of bits in a row. */
+  std::uint32_t row_bits{0};
+
+  /** @brief The fields on the device for a CUDA context, on the host for a CPU context. */
+  [[nodiscard]] EllpackField const* Fields(Context const* ctx) const {
+    if (ctx->IsCUDA()) {
+      CHECK_EQ(this->d_fields.size(), this->fields.size());
+      return this->d_fields.data().get();
+    }
+    return this->fields.data();
+  }
+  /** @brief The size of the buffer of a page in bytes. */
+  [[nodiscard]] std::size_t BufferBytes(bst_idx_t n_rows) const {
+    // A symbol is read from two words, the buffer ends with a padding word.
+    auto n_words = common::DivRoundUp(static_cast<std::size_t>(n_rows) * this->row_bits, 32ul) + 1;
+    return std::max(n_words, 2ul) * sizeof(std::uint32_t);
+  }
+};
+
 /**
  * @brief Struct for accessing and manipulating an ELLPACK matrix on the device.
  *
@@ -34,6 +116,15 @@ struct EllpackAccessorImpl {
   constexpr static auto Ind() { return static_cast<bst_idx_t>(1); }
   constexpr static std::size_t NullShift() { return sizeof(null_value_) * 8 - Ind(); }
 
+  // The symbols of a row, for the binary search.
+  struct Row {
+    EllpackAccessorImpl const* matrix;
+    bst_idx_t ridx;
+    [[nodiscard]] XGBOOST_DEVICE std::uint32_t operator[](std::size_t idx) const {
+      return static_cast<std::uint32_t>(matrix->GetSymbol(ridx, idx));
+    }
+  };
+
  public:
   using IterType = IterT;
 
@@ -46,8 +137,12 @@ struct EllpackAccessorImpl {
   bst_idx_t n_rows;
   /** @brief Number of features in this page. */
   bst_feature_t n_features;
-  /** @brief Acessor for the gradient index. */
+  /** @brief Reader of the words of the gradient index. */
   IterType gidx_iter;
+  /** @brief The field of every entry of a row. */
+  EllpackField const* fields;
+  /** @brief The number of bits in a row. */
+  std::uint32_t row_bits;
   /** @brief Histogram cut pointers. Size equals to (number of features + 1). */
   std::uint32_t const* feature_segments;
   /** @brief Histogram cut values. Size equals to (bins per feature * number of features). */
@@ -59,13 +154,15 @@ struct EllpackAccessorImpl {
   EllpackAccessorImpl(Context const* ctx, std::shared_ptr<const common::HistogramCuts> cuts,
                       bst_idx_t row_stride, bst_idx_t base_rowid, bst_idx_t n_rows,
                       IterType gidx_iter, bst_idx_t null_value, bool is_dense,
-                      common::Span<FeatureType const> feature_types)
+                      common::Span<FeatureType const> feature_types, EllpackLayout const* layout)
       : null_value_{null_value},
         row_stride{row_stride},
         base_rowid{base_rowid},
         n_rows{n_rows},
         n_features{cuts->NumFeatures()},
         gidx_iter{gidx_iter},
+        fields{layout->Fields(ctx)},
+        row_bits{layout->row_bits},
         feature_types{feature_types} {
     if (ctx->IsCUDA()) {
       gidx_fvalue_map = cuts->cut_values_.ConstDeviceSpan();
@@ -103,22 +200,37 @@ struct EllpackAccessorImpl {
     if (global_ridx) {
       ridx -= base_rowid;
     }
-    auto row_begin = row_stride * ridx;
     if (!this->IsDenseCompressed()) {
       // binary search returns -1 if it's missing
-      auto row_end = row_begin + row_stride;
-      bst_bin_t gidx = common::BinarySearchBin(row_begin, row_end, gidx_iter,
-                                               feature_segments[fidx], feature_segments[fidx + 1]);
-      return gidx;
+      return common::BinarySearchBin(0, row_stride, Row{this, ridx}, feature_segments[fidx],
+                                     feature_segments[fidx + 1]);
     }
-    bst_bin_t gidx = gidx_iter[row_begin + fidx];
-    if (gidx == static_cast<bst_bin_t>(this->NullValue())) {
+    // Dense ellpack
+    auto const field = this->fields[fidx];
+    auto symbol = field.Read(this->gidx_iter, static_cast<std::uint32_t>(ridx), this->row_bits);
+    if (!this->IsDense() && symbol == field.mask) {
       // Missing value in a dense ellpack
       return -1;
     }
-    // Dense ellpack
-    gidx += this->feature_segments[fidx];
-    return gidx;
+    return static_cast<bst_bin_t>(symbol + field.first_bin);
+  }
+  /**
+   * @brief Read the symbol of an entry given its position within a row.
+   *
+   * @param ridx Row index local to the page.
+   * @param idx  The feature for the dense layout, the index of the entry within the padded
+   *             row for the sparse layout.
+   *
+   * @return The bin within the feature for the dense layout, the bin among the bins of all
+   *         features for the sparse layout. The null value if the entry is missing.
+   */
+  [[nodiscard]] XGBOOST_DEVICE bst_bin_t GetSymbol(bst_idx_t ridx, std::size_t idx) const {
+    auto const field = this->fields[idx];
+    auto symbol = field.Read(this->gidx_iter, static_cast<std::uint32_t>(ridx), this->row_bits);
+    if (!this->IsDense() && symbol == field.mask) {
+      return static_cast<bst_bin_t>(this->NullValue());
+    }
+    return static_cast<bst_bin_t>(symbol);
   }
   /**
    * @brief Find a bin to place the value in. Used during construction of the Ellpack.
@@ -154,17 +266,19 @@ struct EllpackAccessorImpl {
   [[nodiscard]] XGBOOST_HOST_DEV_INLINE bst_idx_t NullValue() const {
     return this->null_value_ & ((Ind() << NullShift()) - Ind());
   }
+  /** @brief The average number of bits of an entry, at least one. */
   [[nodiscard]] XGBOOST_HOST_DEV_INLINE std::uint32_t SymbolBits() const {
-    return this->gidx_iter.SymbolBits();
+    auto bits = this->row_stride == 0 ? 0 : this->row_bits / this->row_stride;
+    return bits == 0 ? 1u : static_cast<std::uint32_t>(bits);
   }
   [[nodiscard]] XGBOOST_HOST_DEV_INLINE bst_idx_t NumBins() const { return gidx_fvalue_map.size(); }
   [[nodiscard]] XGBOOST_HOST_DEV_INLINE bst_idx_t NumRows() const { return n_rows; }
   [[nodiscard]] XGBOOST_HOST_DEV_INLINE size_t NumFeatures() const { return n_features; }
 };
 
-using EllpackDeviceAccessor = EllpackAccessorImpl<common::CompressedIterator<std::uint32_t>>;
+using EllpackDeviceAccessor = EllpackAccessorImpl<common::WordReader>;
 
-using DoubleEllpackAccessor = EllpackAccessorImpl<common::DoubleCompressedIter<std::uint32_t>>;
+using DoubleEllpackAccessor = EllpackAccessorImpl<common::DoubleWordReader>;
 
 /**
  * @brief The ellpack accessor uses different graident index iterator to facilitate
@@ -290,7 +404,14 @@ class EllpackPageImpl {
     this->info.row_stride = page->info.row_stride;
     this->SetBaseRowId(page->base_rowid);
     this->SetNumSymbols(page->NumSymbols());
+    this->layout_ = page->layout_;
   }
+  /** @brief The layout of the rows. */
+  [[nodiscard]] EllpackLayout const* Layout() const { return this->layout_.get(); }
+  /**
+   * @brief Set the layout from the cuts and the shape of the page.
+   */
+  void InitLayout(Context const* ctx);
   /**
    * @brief Get an accessor backed by the device storage.
    */
@@ -360,6 +481,7 @@ class EllpackPageImpl {
   void InitCompressedData(Context const* ctx);
 
   std::shared_ptr<common::HistogramCuts const> cuts_;
+  std::shared_ptr<EllpackLayout const> layout_;
 
  public:
   bool is_dense{false};
@@ -411,6 +533,14 @@ class EllpackPageImpl {
 [[nodiscard]] EllpackPageImpl::Info CalcNumSymbols(
     Context const* ctx, bst_idx_t row_stride, bool is_dense,
     std::shared_ptr<common::HistogramCuts const> cuts);
+
+/**
+ * @brief Make the layout of the rows of an ELLPACK.
+ *
+ * @param ctx The fields are copied to its device if it's a CUDA context.
+ */
+[[nodiscard]] std::shared_ptr<EllpackLayout const> MakeEllpackLayout(
+    Context const* ctx, common::HistogramCuts const& cuts, bst_idx_t row_stride, bool is_dense);
 }  // namespace xgboost
 
 #endif  // XGBOOST_DATA_ELLPACK_PAGE_CUH_
