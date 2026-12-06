@@ -731,8 +731,7 @@ void EllpackPageImpl::CreateHistIndices(Context const* ctx, const SparsePage& ro
 
 [[nodiscard]] EllpackAccessor EllpackPageImpl::GetDeviceEllpack(
     Context const* ctx, common::Span<FeatureType const> feature_types) const {
-  // The compress iterator reads at least 5 bytes. The `CalculateBufferSize` method should
-  // guarantee that.
+  // The reader loads whole words and the word after a symbol, the layout pads the buffer.
   CHECK_GE(this->gidx_buffer.size_bytes() + this->d_gidx_buffer.size_bytes(), 5);
   auto null = this->NullValue();
   if (d_gidx_buffer.empty()) {

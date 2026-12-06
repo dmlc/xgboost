@@ -204,7 +204,7 @@ __device__ void HistKernelSegment(Accessor const& matrix, FeatureGroup const& gr
       if (kFull || i < n_valid) {
         // For dense layouts, fidx is a feature index; for sparse layouts, it is a padded-row
         // offset.
-        bins[i] = matrix.template GetEntryBin<Policy::kDense>(ridx[i] - matrix.base_rowid, fidx[i]);
+        bins[i] = matrix.GetEntryBin(ridx[i] - matrix.base_rowid, fidx[i]);
         // Loaded even for a missing entry, so that it does not wait for the bin.
         gs[i] = LoadGpair(gpair + ridx[i]);
       }

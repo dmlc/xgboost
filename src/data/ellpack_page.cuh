@@ -68,8 +68,10 @@ class DoubleEllpackWordReader {
  *   its number of bins. A symbol is the index of the bin within its feature.
  * - Sparse layout: a field for each entry of the padded row, all of the same width. A symbol
  *   is the index of the bin among the bins of all features, the first bin of a field is zero.
+ *
+ * Aligned to its size, so that a field is read with a single load on the device.
  */
-struct EllpackField {
+struct alignas(16) EllpackField {
   /** @brief The bin of the first symbol among the bins of all features. */
   std::uint32_t first_bin;
   /** @brief The mask of the symbol. */
@@ -84,27 +86,6 @@ struct EllpackField {
    *        symbols that lie inside a byte are such symbols.
    */
   std::uint32_t two_words;
-
-  /**
-   * @brief Read the symbol from the words of an iterator. The buffer ends with a padding
-   *        word, the word after the one in which a symbol begins can always be read.
-   *
-   * @param ridx     Row index local to the page.
-   * @param row_bits The number of bits of a row.
-   */
-  template <typename IterT>
-  [[nodiscard]] XGBOOST_DEVICE std::uint32_t Read(IterT const& iter, std::uint32_t ridx,
-                                                  std::uint32_t row_bits) const {
-    auto bit = static_cast<std::uint64_t>(ridx) * row_bits + this->offset;
-    auto idx = bit >> 5;
-    auto shift = static_cast<std::uint32_t>(bit) & 31u;
-    auto symbol = iter.Word(idx) >> shift;
-    if (this->two_words != 0) {
-      // Shifted in two steps, the shift is zero when the symbol begins at the word.
-      symbol |= (iter.Word(idx + 1) << 1) << (31u - shift);
-    }
-    return symbol & this->mask;
-  }
 };
 static_assert(sizeof(EllpackField) == 4 * sizeof(std::uint32_t));
 
@@ -159,14 +140,22 @@ struct EllpackAccessorImpl {
   constexpr static auto Ind() { return static_cast<bst_idx_t>(1); }
   constexpr static std::size_t NullShift() { return sizeof(null_value_) * 8 - Ind(); }
 
-  // The symbols of a row, for the binary search.
-  struct Row {
-    EllpackAccessorImpl const* matrix;
-    bst_idx_t ridx;
-    [[nodiscard]] XGBOOST_DEVICE std::uint32_t operator[](std::size_t idx) const {
-      return static_cast<std::uint32_t>(matrix->GetSymbol(ridx, idx));
+  // Read the symbol of a field given the row index local to the page. The buffer ends with a
+  // padding word, the word after the one in which a symbol begins can always be read.
+  [[nodiscard]] XGBOOST_DEVICE std::uint32_t ReadSymbol(EllpackField const& field,
+                                                        bst_idx_t ridx) const {
+    // A page has fewer than 2^32 rows.
+    auto bit = static_cast<std::uint64_t>(static_cast<std::uint32_t>(ridx)) * this->row_bits_ +
+               field.offset;
+    auto idx = bit >> 5;
+    auto shift = static_cast<std::uint32_t>(bit) & 31u;
+    auto symbol = this->gidx_iter_.Word(idx) >> shift;
+    if (field.two_words != 0) {
+      // Shifted in two steps, the shift is zero when the symbol begins at the word.
+      symbol |= (this->gidx_iter_.Word(idx + 1) << 1) << (31u - shift);
     }
-  };
+    return symbol & field.mask;
+  }
 
  public:
   using IterType = IterT;
@@ -239,23 +228,17 @@ struct EllpackAccessorImpl {
     }
     if (!this->IsDenseCompressed()) {
       // binary search returns -1 if it's missing
-      return common::BinarySearchBin(0, row_stride, Row{this, ridx}, feature_segments[fidx],
+      auto row = dh::MakeIndexTransformIter(
+          [&](std::size_t idx) { return static_cast<std::uint32_t>(this->GetSymbol(ridx, idx)); });
+      return common::BinarySearchBin(0, row_stride, row, feature_segments[fidx],
                                      feature_segments[fidx + 1]);
     }
     // Dense ellpack
-    auto const field = this->fields_[fidx];
-    auto symbol = field.Read(this->gidx_iter_, static_cast<std::uint32_t>(ridx), this->row_bits_);
-    if (!this->IsDense() && symbol == field.mask) {
-      // Missing value in a dense ellpack
-      return -1;
-    }
-    return static_cast<bst_bin_t>(symbol + field.first_bin);
+    return this->GetEntryBin(ridx, fidx);
   }
   /**
    * @brief The bin of an entry given its position within a row, for scanning the entries of
    *        rows without searching for a feature.
-   *
-   * @tparam dense Whether the page has no missing value.
    *
    * @param ridx Row index local to the page.
    * @param idx  The feature for the dense layout, the index of the entry within the padded
@@ -263,14 +246,10 @@ struct EllpackAccessorImpl {
    *
    * @return The bin among the bins of all features, -1 if the entry is missing.
    */
-  template <bool dense>
-  [[nodiscard]] __device__ bst_bin_t GetEntryBin(bst_idx_t ridx, std::size_t idx) const {
-    // Load the field as a single 128-bit value.
-    static_assert(sizeof(uint4) == sizeof(EllpackField));
-    auto words = *reinterpret_cast<uint4 const*>(this->fields_ + idx);
-    auto const field = *reinterpret_cast<EllpackField const*>(&words);
-    auto symbol = field.Read(this->gidx_iter_, static_cast<std::uint32_t>(ridx), this->row_bits_);
-    if (!dense && symbol == field.mask) {
+  [[nodiscard]] XGBOOST_DEVICE bst_bin_t GetEntryBin(bst_idx_t ridx, std::size_t idx) const {
+    auto const field = this->fields_[idx];
+    auto symbol = this->ReadSymbol(field, ridx);
+    if (!this->IsDense() && symbol == field.mask) {
       return -1;
     }
     return static_cast<bst_bin_t>(symbol + field.first_bin);
@@ -287,7 +266,7 @@ struct EllpackAccessorImpl {
    */
   [[nodiscard]] XGBOOST_DEVICE bst_bin_t GetSymbol(bst_idx_t ridx, std::size_t idx) const {
     auto const field = this->fields_[idx];
-    auto symbol = field.Read(this->gidx_iter_, static_cast<std::uint32_t>(ridx), this->row_bits_);
+    auto symbol = this->ReadSymbol(field, ridx);
     if (!this->IsDense() && symbol == field.mask) {
       return static_cast<bst_bin_t>(this->NullValue());
     }
