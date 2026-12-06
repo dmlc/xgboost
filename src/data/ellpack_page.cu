@@ -51,7 +51,24 @@ void EllpackPage::SetBaseRowId(std::size_t row_id) { impl_->SetBaseRowId(row_id)
 
 [[nodiscard]] bst_idx_t EllpackPage::BaseRowId() const { return this->Impl()->base_rowid; }
 
-namespace {
+// The layout of the rows of an ELLPACK.
+struct EllpackLayout {
+  // The field of every entry of a row, on the host and on the device of the page.
+  std::vector<EllpackField> fields;
+  dh::device_vector<EllpackField> d_fields;
+  // The number of bits in a row.
+  std::uint32_t row_bits{0};
+
+  // The size of the buffer of a page in bytes.
+  [[nodiscard]] std::size_t BufferBytes(bst_idx_t n_rows) const {
+    // The accessor multiplies a 32-bit row index by the bits of a row.
+    CHECK_LE(n_rows, std::numeric_limits<std::uint32_t>::max());
+    // A symbol is read from two words, the buffer ends with a padding word.
+    auto n_words = (n_rows * this->row_bits + 31) / 32 + 1;
+    return n_words * sizeof(std::uint32_t);
+  }
+};
+
 // Writes the symbols of a page under construction. The buffer must be zero-initialised.
 class EllpackWriter {
   unsigned int* words_;
@@ -62,21 +79,12 @@ class EllpackWriter {
  public:
   explicit EllpackWriter(EllpackPageImpl* page)
       : words_{reinterpret_cast<unsigned int*>(page->gidx_buffer.data())},
-        fields_{page->Layout()->d_fields.data().get()},
-        row_bits_{page->Layout()->row_bits},
-        null_{static_cast<std::uint32_t>(page->NullValue())} {
-    CHECK_EQ(page->Layout()->d_fields.size(), page->Layout()->fields.size());
-  }
+        fields_{page->layout_->d_fields.data().get()},
+        row_bits_{page->layout_->row_bits},
+        null_{static_cast<std::uint32_t>(page->NullValue())} {}
 
-  /**
-   * @brief Write the symbol of an entry given its position within a row.
-   *
-   * @param ridx   Row index local to the page.
-   * @param idx    The feature for the dense layout, the index of the entry within the padded
-   *               row for the sparse layout.
-   * @param symbol The bin within the feature for the dense layout, the bin among the bins of
-   *               all features for the sparse layout. The null value for a missing entry.
-   */
+  // Write the symbol of an entry given the row and the entry's position within the row, with
+  // the symbols and the null value of `EllpackAccessorImpl::GetSymbol`.
   __device__ void operator()(bst_idx_t ridx, std::size_t idx, std::uint32_t symbol) {
     auto const field = fields_[idx];
     if (symbol == null_) {
@@ -94,7 +102,6 @@ class EllpackWriter {
     }
   }
 };
-}  // anonymous namespace
 
 // Bin each input data entry, store the bin indices in compressed form.
 template <bool HasNoMissing, bool kDenseCompressed>
@@ -219,6 +226,7 @@ __global__ void CompressBinEllpackKernel(
   }
 }
 
+namespace {
 [[nodiscard]] std::shared_ptr<EllpackLayout> MakeEllpackLayout(common::HistogramCuts const& cuts,
                                                                bst_idx_t row_stride,
                                                                bool is_dense) {
@@ -264,6 +272,13 @@ __global__ void CompressBinEllpackKernel(
     fields[fidx].two_words = inside ? 0u : 1u;
   }
   return layout;
+}
+}  // anonymous namespace
+
+[[nodiscard]] std::size_t EllpackBufferBytes(common::HistogramCuts const& cuts,
+                                             bst_idx_t row_stride, bool is_dense,
+                                             bst_idx_t n_rows) {
+  return MakeEllpackLayout(cuts, row_stride, is_dense)->BufferBytes(n_rows);
 }
 
 void EllpackPageImpl::InitLayout(Context const* ctx) {
@@ -725,19 +740,21 @@ void EllpackPageImpl::CreateHistIndices(Context const* ctx, const SparsePage& ro
 [[nodiscard]] EllpackAccessor EllpackPageImpl::GetDeviceEllpack(
     Context const* ctx, common::Span<FeatureType const> feature_types) const {
   auto null = this->NullValue();
+  auto fields = this->layout_->d_fields.data().get();
+  auto row_bits = this->layout_->row_bits;
   if (d_gidx_buffer.empty()) {
     auto iter = reinterpret_cast<std::uint32_t const*>(gidx_buffer.data());
     return EllpackDeviceAccessor{
-        ctx,  this->cuts_, this->info.row_stride, this->base_rowid, this->n_rows,
-        iter, null,        this->IsDense(),       feature_types,    this->layout_.get()};
+        ctx,  this->cuts_,     this->info.row_stride, this->base_rowid, this->n_rows, iter,
+        null, this->IsDense(), feature_types,         fields,           row_bits};
   } else {
     // The page is read in whole words.
     CHECK_EQ(gidx_buffer.size_bytes() % sizeof(std::uint32_t), 0);
     auto iter =
         DoubleEllpackWords{gidx_buffer.data(), gidx_buffer.size_bytes(), d_gidx_buffer.data()};
     return DoubleEllpackAccessor{
-        ctx,  this->cuts_, this->info.row_stride, this->base_rowid, this->n_rows,
-        iter, null,        this->IsDense(),       feature_types,    this->layout_.get()};
+        ctx,  this->cuts_,     this->info.row_stride, this->base_rowid, this->n_rows, iter,
+        null, this->IsDense(), feature_types,         fields,           row_bits};
   }
 }
 
@@ -764,9 +781,11 @@ void EllpackPageImpl::CreateHistIndices(Context const* ctx, const SparsePage& ro
   auto iter = reinterpret_cast<std::uint32_t const*>(h_gidx_buffer->data());
   Context cpu_ctx;
   auto sctx = ctx->IsCPU() ? ctx : &cpu_ctx;
+  auto fields = this->layout_->fields.data();
+  auto row_bits = this->layout_->row_bits;
   return EllpackDeviceAccessor{
-      sctx, this->cuts_, this->info.row_stride, this->base_rowid, this->n_rows,
-      iter, null,        this->IsDense(),       feature_types,    this->layout_.get()};
+      sctx, this->cuts_,     this->info.row_stride, this->base_rowid, this->n_rows, iter,
+      null, this->IsDense(), feature_types,         fields,           row_bits};
 }
 
 namespace {

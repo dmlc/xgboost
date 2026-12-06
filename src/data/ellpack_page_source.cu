@@ -397,7 +397,6 @@ void CalcCacheMapping(Context const* ctx, bool is_dense,
                       bool is_validation, EllpackCacheInfo* cinfo) {
   CHECK(cinfo->param.Initialized()) << "Need to initialize scalar fields first.";
   auto ell_info = CalcNumSymbols(ctx, ext_info.row_stride, is_dense, cuts);
-  auto layout = MakeEllpackLayout(*cuts, ell_info.row_stride, is_dense);
 
   /**
    * Configure the cache
@@ -406,7 +405,7 @@ void CalcCacheMapping(Context const* ctx, bool is_dense,
   std::vector<std::size_t> byte_ptr(ext_info.n_batches + 1, 0);
   for (std::size_t i = 0; i < ext_info.n_batches; ++i) {
     auto n_samples = ext_info.base_rowids.at(i + 1) - ext_info.base_rowids[i];
-    auto n_bytes = layout->BufferBytes(n_samples);
+    auto n_bytes = EllpackBufferBytes(*cuts, ell_info.row_stride, is_dense, n_samples);
     byte_ptr[i + 1] = byte_ptr[i] + n_bytes;
   }
   std::tie(cinfo->cache_host_ratio, min_cache_page_bytes) = detail::DftPageSizeHostRatio(

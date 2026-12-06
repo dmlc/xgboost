@@ -9,8 +9,6 @@
 #include <cstddef>  // for size_t
 #include <cstdint>  // for uint32_t
 #include <limits>   // for numeric_limits
-#include <memory>   // for shared_ptr
-#include <vector>   // for vector
 
 #include "../common/categorical.h"
 #include "../common/device_helpers.cuh"
@@ -75,26 +73,6 @@ struct alignas(16) EllpackField {
 };
 
 /**
- * @brief The layout of the rows of an ELLPACK. It depends only on the cuts and on the shape
- *        of the data, so the pages of a DMatrix share it.
- */
-struct EllpackLayout {
-  /** @brief The field of every entry of a row. */
-  std::vector<EllpackField> fields;
-  /** @brief A copy of the fields on the device of the page. */
-  dh::device_vector<EllpackField> d_fields;
-  /** @brief The number of bits in a row. */
-  std::uint32_t row_bits{0};
-
-  /** @brief The size of the buffer of a page in bytes. */
-  [[nodiscard]] std::size_t BufferBytes(bst_idx_t n_rows) const {
-    // A symbol is read from two words, the buffer ends with a padding word.
-    auto n_words = common::DivRoundUp(static_cast<std::size_t>(n_rows) * this->row_bits, 32ul) + 1;
-    return n_words * sizeof(std::uint32_t);
-  }
-};
-
-/**
  * @brief Struct for accessing and manipulating an ELLPACK matrix on the device.
  *
  * Does not own the underlying memory and may be trivially copied into kernels.
@@ -140,10 +118,12 @@ struct EllpackAccessorImpl {
   EllpackAccessorImpl(Context const* ctx, std::shared_ptr<const common::HistogramCuts> cuts,
                       bst_idx_t row_stride, bst_idx_t base_rowid, bst_idx_t n_rows,
                       IterType gidx_iter, bst_idx_t null_value, bool is_dense,
-                      common::Span<FeatureType const> feature_types, EllpackLayout const* layout)
+                      common::Span<FeatureType const> feature_types, EllpackField const* fields,
+                      std::uint32_t row_bits)
       : null_value_{null_value},
         gidx_iter_{gidx_iter},
-        row_bits_{layout->row_bits},
+        fields_{fields},
+        row_bits_{row_bits},
         row_stride{row_stride},
         base_rowid{base_rowid},
         n_rows{n_rows},
@@ -152,11 +132,9 @@ struct EllpackAccessorImpl {
     if (ctx->IsCUDA()) {
       gidx_fvalue_map = cuts->cut_values_.ConstDeviceSpan();
       feature_segments = cuts->cut_ptrs_.ConstDevicePointer();
-      fields_ = layout->d_fields.data().get();
     } else {
       gidx_fvalue_map = cuts->cut_values_.ConstHostSpan();
       feature_segments = cuts->cut_ptrs_.ConstHostPointer();
-      fields_ = layout->fields.data();
     }
 
     if (is_dense) {
@@ -291,6 +269,9 @@ using DoubleEllpackAccessor = EllpackAccessorImpl<DoubleEllpackWords>;
 using EllpackAccessor = std::variant<EllpackDeviceAccessor, DoubleEllpackAccessor>;
 
 class GHistIndexMatrix;
+// The layout of the rows and the writer of the symbols are internal to the page.
+struct EllpackLayout;
+class EllpackWriter;
 
 /**
  * @brief This is either an Ellpack format matrix or a dense matrix.
@@ -410,10 +391,9 @@ class EllpackPageImpl {
     this->SetNumSymbols(page->NumSymbols());
     this->layout_ = page->layout_;
   }
-  /** @brief The layout of the rows. */
-  [[nodiscard]] EllpackLayout const* Layout() const { return this->layout_.get(); }
   /**
-   * @brief Set the layout from the cuts and the shape of the page.
+   * @brief Set the layout of the rows from the cuts and the shape of the page. For a page
+   *        whose members are set by a reader.
    */
   void InitLayout(Context const* ctx);
   /**
@@ -485,7 +465,9 @@ class EllpackPageImpl {
   void InitCompressedData(Context const* ctx);
 
   std::shared_ptr<common::HistogramCuts const> cuts_;
+  // Depends only on the cuts and on the shape of the page, pages can share it.
   std::shared_ptr<EllpackLayout const> layout_;
+  friend class EllpackWriter;
 
  public:
   bool is_dense{false};
@@ -539,11 +521,10 @@ class EllpackPageImpl {
     std::shared_ptr<common::HistogramCuts const> cuts);
 
 /**
- * @brief Make the layout of the rows of an ELLPACK. The fields are on the host only, the
- *        page copies them to its device.
+ * @brief The size in bytes of the buffer of a page with the given number of rows.
  */
-[[nodiscard]] std::shared_ptr<EllpackLayout> MakeEllpackLayout(common::HistogramCuts const& cuts,
-                                                               bst_idx_t row_stride, bool is_dense);
+[[nodiscard]] std::size_t EllpackBufferBytes(common::HistogramCuts const& cuts,
+                                             bst_idx_t row_stride, bool is_dense, bst_idx_t n_rows);
 }  // namespace xgboost
 
 #endif  // XGBOOST_DATA_ELLPACK_PAGE_CUH_

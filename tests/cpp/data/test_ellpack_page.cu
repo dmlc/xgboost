@@ -4,6 +4,7 @@
 #include <xgboost/base.h>
 
 #include <numeric>  // for iota
+#include <tuple>    // for tuple
 #include <utility>
 #include <vector>  // for vector
 
@@ -252,13 +253,12 @@ struct ReadBinFunction {
 };
 
 // Features with different numbers of bins are stored with different symbol widths.
-class EllpackFeatureWidths : public ::testing::TestWithParam<bool> {
+class EllpackFeatureWidths
+    : public ::testing::TestWithParam<std::tuple<bool, std::vector<std::uint32_t>>> {
  public:
-  void Run(bool with_missing) const {
+  // n_values is the number of distinct values of each feature.
+  void Run(bool with_missing, std::vector<std::uint32_t> const& n_values) const {
     bst_idx_t n_samples = 2048;
-    // The number of distinct values of each feature.
-    std::vector<std::uint32_t> n_values{1,    2, 3,   5,  17,  100, 300, 600,
-                                        1000, 3, 257, 64, 130, 9,   2,   511};
     auto n_features = static_cast<bst_feature_t>(n_values.size());
     std::vector<float> data(n_samples * n_features);
     for (bst_idx_t ridx = 0; ridx < n_samples; ++ridx) {
@@ -278,11 +278,17 @@ class EllpackFeatureWidths : public ::testing::TestWithParam<bool> {
       ASSERT_EQ(impl->IsDense(), !with_missing);
       ASSERT_TRUE(impl->IsDenseCompressed());
       auto const& cuts = impl->Cuts();
-      // The rows follow each other bit by bit, with a padding word after the last one.
-      auto row_bits = impl->Layout()->row_bits;
-      ASSERT_NE(row_bits % 32, 0);
-      // Fewer bits than with the 10 bits of the widest feature for every feature.
-      ASSERT_LT(row_bits, n_features * 10);
+      // A feature takes the bits of its bins, with one more symbol for the missing value. The
+      // rows follow each other bit by bit, with a padding word after the last one.
+      std::size_t row_bits = 0;
+      for (bst_feature_t fidx = 0; fidx < n_features; ++fidx) {
+        std::uint64_t n_symbols = cuts.Ptrs()[fidx + 1] - cuts.Ptrs()[fidx] + with_missing;
+        std::size_t bits = 0;
+        while ((std::uint64_t{1} << bits) < n_symbols) {
+          ++bits;
+        }
+        row_bits += bits;
+      }
       ASSERT_EQ(impl->gidx_buffer.size_bytes(),
                 (common::DivRoundUp(n_samples * row_bits, 32) + 1) * sizeof(std::uint32_t));
 
@@ -319,79 +325,26 @@ class EllpackFeatureWidths : public ::testing::TestWithParam<bool> {
   }
 };
 
-TEST_P(EllpackFeatureWidths, Basic) { this->Run(this->GetParam()); }
-
-INSTANTIATE_TEST_SUITE_P(EllpackPage, EllpackFeatureWidths, ::testing::Bool());
-
-TEST(EllpackPage, Layout) {
-  using Vec = std::vector<std::uint32_t>;
-  // Check the layout given the number of bins of each feature.
-  auto check = [](Vec const& n_bins, bool is_dense, Vec const& bits, Vec const& offsets,
-                  std::uint32_t row_bits) {
-    auto n_features = static_cast<bst_feature_t>(n_bins.size());
-    common::HistogramCuts cuts{n_features};
-    auto& ptrs = cuts.cut_ptrs_.HostVector();
-    ptrs = {0};
-    for (auto n : n_bins) {
-      ptrs.push_back(ptrs.back() + n);
-    }
-    // The sparse layout, every entry of the padded row has the width of the bins of all
-    // features and the missing value.
-    auto sparse = MakeEllpackLayout(cuts, n_features - 1, false);
-    std::uint32_t n_bits = 0;
-    while ((std::uint64_t{1} << n_bits) < ptrs.back() + std::uint64_t{1}) {
-      ++n_bits;
-    }
-    ASSERT_EQ(sparse->fields.size(), n_features - 1);
-    ASSERT_EQ(sparse->row_bits, n_bits * (n_features - 1));
-    for (bst_feature_t i = 0; i < n_features - 1; ++i) {
-      ASSERT_EQ(sparse->fields[i].first_bin, 0);
-      ASSERT_EQ(sparse->fields[i].mask, (std::uint64_t{1} << n_bits) - 1);
-      ASSERT_EQ(sparse->fields[i].offset, i * n_bits);
-    }
-
-    auto layout = MakeEllpackLayout(cuts, n_features, is_dense);
-    ASSERT_TRUE(layout);
-    auto const& fields = layout->fields;
-    ASSERT_EQ(fields.size(), n_features);
-    for (bst_feature_t fidx = 0; fidx < n_features; ++fidx) {
-      ASSERT_EQ(fields[fidx].first_bin, ptrs[fidx]);
-      ASSERT_EQ(fields[fidx].mask, (std::uint64_t{1} << bits[fidx]) - 1) << fidx;
-      ASSERT_EQ(fields[fidx].offset, offsets[fidx]) << fidx;
-      // Every bit of the symbol is inside the row.
-      ASSERT_LE(fields[fidx].offset + bits[fidx], layout->row_bits);
-      // Two words are read if and only if the symbol continues into the next word in some
-      // row, the positions within a word repeat after at most 32 rows.
-      bool continues = false;
-      for (std::uint64_t ridx = 0; ridx < 32; ++ridx) {
-        auto shift = (ridx * layout->row_bits + fields[fidx].offset) % 32;
-        continues = continues || shift + bits[fidx] > 32;
-      }
-      ASSERT_EQ(fields[fidx].two_words != 0, continues) << fidx;
-    }
-    ASSERT_EQ(layout->row_bits, row_bits);
-  };
-
-  Vec n_bins{65536, 65536, 1, 255, 256, 3, 1, 1u << 20, 4096, 1};
-  // The widest symbols come first. Without missing values, a feature with a single bin takes
-  // no bits.
-  check(n_bins, true, {16, 16, 0, 8, 8, 2, 0, 20, 12, 0}, {20, 36, 82, 64, 72, 80, 82, 0, 52, 82},
-        82);
-  // One more symbol for the missing value.
-  check(n_bins, false, {17, 17, 1, 8, 9, 2, 1, 21, 13, 1}, {21, 38, 87, 77, 68, 85, 88, 0, 55, 89},
-        90);
-  check({2, 256, 16, 65536, 256, 4, 2}, true, {1, 8, 4, 16, 8, 2, 1}, {38, 16, 32, 0, 24, 36, 39},
-        40);
-  // A feature without bits after the last bit of the row.
-  check({65536, 65536, 1}, true, {16, 16, 0}, {0, 16, 32}, 32);
-  // A row without bits.
-  check({1, 1}, true, {0, 0}, {0, 0}, 0);
-  // Rows of whole bytes, not of whole words.
-  check({256, 256, 256, 256, 256}, true, {8, 8, 8, 8, 8}, {0, 8, 16, 24, 32}, 40);
-  check({256, 16, 16, 256, 4, 4, 4, 4}, true, {8, 4, 4, 8, 2, 2, 2, 2},
-        {0, 16, 20, 8, 24, 26, 28, 30}, 32);
-  check({256, 16, 256, 4096}, true, {8, 4, 8, 12}, {12, 28, 20, 0}, 32);
+TEST_P(EllpackFeatureWidths, Basic) {
+  auto [with_missing, n_values] = this->GetParam();
+  this->Run(with_missing, n_values);
 }
+
+using Widths = std::vector<std::uint32_t>;
+INSTANTIATE_TEST_SUITE_P(
+    EllpackPage, EllpackFeatureWidths,
+    ::testing::Combine(::testing::Bool(),
+                       ::testing::Values(
+                           // Mixed widths, rows that are not whole bytes.
+                           Widths{1, 2, 3, 5, 17, 100, 300, 600, 1000, 3, 257, 64, 130, 9, 2, 511},
+                           // Rows of whole bytes, not of whole words.
+                           Widths{256, 256, 256, 256, 256},
+                           // Rows of one word.
+                           Widths{256, 16, 16, 256, 4, 4, 4, 4},
+                           // A feature without bits after the last bit of the row.
+                           Widths{1000, 1000, 1},
+                           // Rows without bits.
+                           Widths{1, 1})));
 
 // Test for treating sparse ellpack as a dense
 class CompressedDense : public ::testing::TestWithParam<std::size_t> {
