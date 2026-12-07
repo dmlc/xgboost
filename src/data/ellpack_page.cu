@@ -59,25 +59,36 @@ struct EllpackLayout {
   // The number of bits in a row.
   std::uint32_t row_bits{0};
 
+  // The layout on the host, which is enough for the size of the buffer.
+  EllpackLayout(common::HistogramCuts const& cuts, bst_idx_t row_stride, bool is_dense);
+  // The layout of a page, with the fields on its device as well.
+  EllpackLayout(Context const* ctx, common::HistogramCuts const& cuts, bst_idx_t row_stride,
+                bool is_dense)
+      : EllpackLayout{cuts, row_stride, is_dense} {
+    curt::SetDevice(ctx->Ordinal());
+    dh::CopyTo(this->fields, &this->d_fields, ctx->CUDACtx()->Stream());
+  }
+
   // The size of the buffer of a page in bytes.
   [[nodiscard]] std::size_t BufferBytes(bst_idx_t n_rows) const {
     // The accessor multiplies a 32-bit row index by the bits of a row.
     CHECK_LE(n_rows, std::numeric_limits<std::uint32_t>::max());
-    // A symbol is read from two words, the buffer ends with a padding word.
+    // A field of zero bits lies at the end of its row and reads the word there, the buffer
+    // ends with a padding word.
     auto n_words = (n_rows * this->row_bits + 31) / 32 + 1;
     return n_words * sizeof(std::uint32_t);
   }
 };
 
 // Writes the symbols of a page under construction. The buffer must be zero-initialised.
-class EllpackWriter {
+class EllpackPageImpl::Writer {
   unsigned int* words_;
   EllpackField const* fields_;
   std::uint32_t row_bits_;
   std::uint32_t null_;
 
  public:
-  explicit EllpackWriter(EllpackPageImpl* page)
+  explicit Writer(EllpackPageImpl* page)
       : words_{reinterpret_cast<unsigned int*>(page->gidx_buffer.data())},
         fields_{page->layout_->d_fields.data().get()},
         row_bits_{page->layout_->row_bits},
@@ -106,7 +117,7 @@ class EllpackWriter {
 // Bin each input data entry, store the bin indices in compressed form.
 template <bool HasNoMissing, bool kDenseCompressed>
 __global__ void CompressBinEllpackKernel(
-    EllpackWriter wr,
+    EllpackPageImpl::Writer wr,
     const size_t* __restrict__ row_ptrs,    // row offset of input data
     const Entry* __restrict__ entries,      // One batch of input data
     const float* __restrict__ cuts,         // HistogramCuts::cut_values_
@@ -226,15 +237,11 @@ __global__ void CompressBinEllpackKernel(
   }
 }
 
-namespace {
-[[nodiscard]] std::shared_ptr<EllpackLayout> MakeEllpackLayout(common::HistogramCuts const& cuts,
-                                                               bst_idx_t row_stride,
-                                                               bool is_dense) {
+EllpackLayout::EllpackLayout(common::HistogramCuts const& cuts, bst_idx_t row_stride,
+                             bool is_dense) {
   auto const& ptrs = cuts.cut_ptrs_.ConstHostVector();
   bool dense_layout = row_stride == cuts.NumFeatures();
   auto n_fields = static_cast<bst_feature_t>(row_stride);
-  auto layout = std::make_shared<EllpackLayout>();
-  auto& fields = layout->fields;
   fields.resize(n_fields);
 
   constexpr std::uint32_t kWordBits = 32;
@@ -261,34 +268,17 @@ namespace {
     // A feature with a single symbol takes no bits, its mask is zero.
     auto mask = static_cast<std::uint32_t>((std::uint64_t{1} << bits[fidx]) - 1);
     auto first_bin = dense_layout ? ptrs[fidx] : 0u;
-    fields[fidx] = EllpackField{first_bin, mask, static_cast<std::uint32_t>(n_bits), 0u};
+    fields[fidx] = EllpackField{first_bin, mask, static_cast<std::uint32_t>(n_bits), bits[fidx]};
     n_bits += bits[fidx];
   }
   CHECK_LE(n_bits, std::numeric_limits<std::uint32_t>::max());
-  layout->row_bits = static_cast<std::uint32_t>(n_bits);
-  auto g = std::gcd(n_bits, std::uint64_t{kWordBits});
-  for (bst_feature_t fidx = 0; fidx < n_fields; ++fidx) {
-    auto inside = (fields[fidx].offset % g) + bits[fidx] <= g;
-    fields[fidx].two_words = inside ? 0u : 1u;
-  }
-  return layout;
+  this->row_bits = static_cast<std::uint32_t>(n_bits);
 }
-}  // anonymous namespace
 
 [[nodiscard]] std::size_t EllpackBufferBytes(common::HistogramCuts const& cuts,
                                              bst_idx_t row_stride, bool is_dense,
                                              bst_idx_t n_rows) {
-  return MakeEllpackLayout(cuts, row_stride, is_dense)->BufferBytes(n_rows);
-}
-
-void EllpackPageImpl::InitLayout(Context const* ctx) {
-  CHECK(this->cuts_);
-  auto layout = MakeEllpackLayout(*this->cuts_, this->info.row_stride, this->is_dense);
-  if (ctx->IsCUDA()) {
-    curt::SetDevice(ctx->Ordinal());
-    dh::CopyTo(layout->fields, &layout->d_fields, ctx->CUDACtx()->Stream());
-  }
-  this->layout_ = std::move(layout);
+  return EllpackLayout{cuts, row_stride, is_dense}.BufferBytes(n_rows);
 }
 
 // Construct an ELLPACK matrix with the given number of empty rows.
@@ -348,7 +338,7 @@ EllpackPageImpl::EllpackPageImpl(Context const* ctx, DMatrix* p_fmat, const Batc
 
 template <typename AdapterBatchT, typename IterT>
 struct WriteCompressedEllpackFunctor {
-  WriteCompressedEllpackFunctor(const EllpackWriter& writer, AdapterBatchT batch,
+  WriteCompressedEllpackFunctor(const EllpackPageImpl::Writer& writer, AdapterBatchT batch,
                                 EllpackAccessorImpl<IterT> accessor,
                                 common::Span<FeatureType const> feature_types,
                                 const data::IsValidFunctor& is_valid)
@@ -358,7 +348,7 @@ struct WriteCompressedEllpackFunctor {
         feature_types(std::move(feature_types)),
         is_valid(is_valid) {}
 
-  EllpackWriter writer;
+  EllpackPageImpl::Writer writer;
   AdapterBatchT batch;
   EllpackAccessorImpl<IterT> accessor;
   common::Span<FeatureType const> feature_types;
@@ -427,7 +417,7 @@ void CopyDataToEllpack(Context const* ctx, const AdapterBatchT& batch,
   CHECK(valid) << error::InfInData();
 
   auto cnt = dh::make_counting_iterator(0llu);
-  EllpackWriter writer{dst};
+  EllpackPageImpl::Writer writer{dst};
 
   auto get_ridx = [=] __device__(std::size_t idx) {
     return batch.GetElement(idx).row_idx;
@@ -470,7 +460,7 @@ void WriteNullValues(Context const* ctx, EllpackPageImpl* dst,
                      common::Span<size_t const> row_counts) {
   // Write the null values
   auto null = dst->NullValue();
-  EllpackWriter writer{dst};
+  EllpackPageImpl::Writer writer{dst};
   auto row_stride = dst->info.row_stride;
   auto n = row_stride * dst->n_rows;
   dh::LaunchN(n, ctx->CUDACtx()->Stream(), [=] __device__(bst_idx_t idx) mutable {
@@ -517,7 +507,7 @@ template <typename T>
 void CopyGHistToEllpack(Context const* ctx, GHistIndexMatrix const& page,
                         common::Span<bst_idx_t const> d_row_ptr, bst_idx_t row_stride,
                         bst_bin_t null, common::Span<bst_feature_t const> d_cut_ptrs,
-                        EllpackWriter writer) {
+                        EllpackPageImpl::Writer writer) {
   dh::device_vector<uint8_t> data(page.index.begin(), page.index.end());
   auto d_data = dh::ToSpan(data);
 
@@ -594,18 +584,32 @@ EllpackPageImpl::EllpackPageImpl(Context const* ctx, GHistIndexMatrix const& pag
     common::DispatchBinType(page.index.GetBinTypeSize(), [&](auto t) {
       using T = decltype(t);
       CopyGHistToEllpack<T>(ctx, page, d_row_ptr, this->info.row_stride, accessor.NullValue(),
-                            this->cuts_->cut_ptrs_.ConstDeviceSpan(), EllpackWriter{this});
+                            this->cuts_->cut_ptrs_.ConstDeviceSpan(), Writer{this});
     });
   });
   this->monitor_.Stop("CopyGHistToEllpack");
 }
+
+// Construct an ELLPACK matrix from the members and the buffer of a page read from a cache file.
+EllpackPageImpl::EllpackPageImpl(Context const* ctx,
+                                 std::shared_ptr<common::HistogramCuts const> cuts, bool is_dense,
+                                 bst_idx_t row_stride, bst_idx_t n_symbols, bst_idx_t n_rows,
+                                 bst_idx_t base_rowid,
+                                 common::RefResourceView<common::CompressedByteT> gidx_buffer)
+    : cuts_{std::move(cuts)},
+      layout_{std::make_shared<EllpackLayout>(ctx, *this->cuts_, row_stride, is_dense)},
+      is_dense{is_dense},
+      base_rowid{base_rowid},
+      n_rows{n_rows},
+      gidx_buffer{std::move(gidx_buffer)},
+      info{row_stride, n_symbols} {}
 
 EllpackPageImpl::~EllpackPageImpl() noexcept(false) = default;
 
 // A functor that copies the data from one EllpackPage to another.
 template <typename IterT>
 struct CopyPage {
-  EllpackWriter writer;
+  EllpackPageImpl::Writer writer;
   EllpackAccessorImpl<IterT> src;
   // The number of elements to skip.
   size_t offset;
@@ -644,7 +648,8 @@ void EllpackPageImpl::SetCuts(std::shared_ptr<common::HistogramCuts const> cuts)
 // Initialize the buffer to stored compressed features.
 void EllpackPageImpl::InitCompressedData(Context const* ctx) {
   monitor_.Start(__func__);
-  this->InitLayout(ctx);
+  this->layout_ =
+      std::make_shared<EllpackLayout>(ctx, *this->cuts_, this->info.row_stride, this->is_dense);
   // Required buffer size for storing data matrix in ELLPack format.
   std::size_t compressed_size_bytes = this->layout_->BufferBytes(this->n_rows);
   auto init = static_cast<common::CompressedByteT>(0);
@@ -670,7 +675,7 @@ void EllpackPageImpl::CreateHistIndices(Context const* ctx, const SparsePage& ro
                static_cast<size_t>(row_batch.Size()));
 
   size_t gpu_nbatches = common::DivRoundUp(row_batch.Size(), gpu_batch_nrows);
-  EllpackWriter writer{this};
+  Writer writer{this};
 
   for (size_t gpu_batch = 0; gpu_batch < gpu_nbatches; ++gpu_batch) {
     size_t batch_row_begin = gpu_batch * gpu_batch_nrows;

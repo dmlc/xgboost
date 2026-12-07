@@ -62,14 +62,8 @@ struct alignas(16) EllpackField {
   std::uint32_t mask;
   /** @brief The first bit of the symbol within the row. */
   std::uint32_t offset;
-  /**
-   * @brief Whether the symbol continues into the next word in some row. The first bit of a
-   *        symbol within a word takes the values `offset % g + k * g`, where g is the greatest
-   *        common divisor of the row bits and the word bits: a symbol that fits between two
-   *        multiples of g never continues into the next word. With rows of whole bytes, the
-   *        symbols that lie inside a byte are such symbols.
-   */
-  std::uint32_t two_words;
+  /** @brief The width of the symbol in bits. */
+  std::uint32_t bits;
 };
 
 /**
@@ -194,10 +188,9 @@ struct EllpackAccessorImpl {
     auto word = bit >> 5;
     auto shift = static_cast<std::uint32_t>(bit) & 31u;
     auto symbol = this->gidx_iter_[word] >> shift;
-    if (field.two_words != 0) {
-      // The buffer ends with a padding word, the next word can always be read. Shifted in two
-      // steps, the shift is zero when the symbol begins at the word.
-      symbol |= (this->gidx_iter_[word + 1] << 1) << (31u - shift);
+    if (shift + field.bits > 32u) {
+      // The symbol continues into the next word.
+      symbol |= this->gidx_iter_[word + 1] << (32u - shift);
     }
     symbol &= field.mask;
     if (!this->IsDense() && symbol == field.mask) {
@@ -269,9 +262,8 @@ using DoubleEllpackAccessor = EllpackAccessorImpl<DoubleEllpackWords>;
 using EllpackAccessor = std::variant<EllpackDeviceAccessor, DoubleEllpackAccessor>;
 
 class GHistIndexMatrix;
-// The layout of the rows and the writer of the symbols are internal to the page.
+// The layout of the rows is internal to the page.
 struct EllpackLayout;
-class EllpackWriter;
 
 /**
  * @brief This is either an Ellpack format matrix or a dense matrix.
@@ -325,6 +317,13 @@ class EllpackPageImpl {
    */
   explicit EllpackPageImpl(Context const* ctx, GHistIndexMatrix const& page,
                            common::Span<FeatureType const> ft);
+  /**
+   * @brief Constructor from the members and the buffer of a page read from a cache file.
+   */
+  EllpackPageImpl(Context const* ctx, std::shared_ptr<common::HistogramCuts const> cuts,
+                  bool is_dense, bst_idx_t row_stride, bst_idx_t n_symbols, bst_idx_t n_rows,
+                  bst_idx_t base_rowid,
+                  common::RefResourceView<common::CompressedByteT> gidx_buffer);
 
   EllpackPageImpl(EllpackPageImpl const& that) = delete;
   EllpackPageImpl& operator=(EllpackPageImpl const& that) = delete;
@@ -392,11 +391,6 @@ class EllpackPageImpl {
     this->layout_ = page->layout_;
   }
   /**
-   * @brief Set the layout of the rows from the cuts and the shape of the page. For a page
-   *        whose members are set by a reader.
-   */
-  void InitLayout(Context const* ctx);
-  /**
    * @brief Get an accessor backed by the device storage.
    */
   EllpackAccessor GetDeviceEllpack(Context const* ctx,
@@ -450,6 +444,10 @@ class EllpackPageImpl {
    */
   [[nodiscard]] bst_idx_t NumNonMissing(Context const* ctx,
                                         common::Span<FeatureType const> feature_types) const;
+  /**
+   * @brief Writes the symbols of a page under construction, internal to the page.
+   */
+  class Writer;
 
  private:
   /**
@@ -467,7 +465,6 @@ class EllpackPageImpl {
   std::shared_ptr<common::HistogramCuts const> cuts_;
   // Depends only on the cuts and on the shape of the page, pages can share it.
   std::shared_ptr<EllpackLayout const> layout_;
-  friend class EllpackWriter;
 
  public:
   bool is_dense{false};
