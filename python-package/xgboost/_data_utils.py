@@ -320,27 +320,25 @@ def _arrow_buf_inf(
     return jaif
 
 
-def _arrow_cat_names_inf(cats: "pa.StringArray") -> Tuple[StringArray, Any]:
+def _arrow_cat_names_inf(
+    cats: Union["pa.StringArray", "pa.LargeStringArray"],
+) -> Tuple[StringArray, Any]:
     if not TYPE_CHECKING:
         pa = import_pyarrow()
 
-    # Categories should not have missing values.
-    if cats.null_count != 0:
+    if cats.offset != 0:
+        raise ValueError(
+            "Arrow dictionary category names with a non-zero array offset are not "
+            "supported. Materialize the category names before passing them to XGBoost."
+        )
+
+    mask, offset, data = cats.buffers()
+    if mask is not None and cats.null_count != 0:
         raise ValueError("Categories should not contain missing values.")
     if isinstance(cats, pa.LargeStringArray):
-        import pyarrow.compute as pc
-
-        n_bytes = pc.sum(pc.binary_length(cats), min_count=0).as_py()
-        if n_bytes > np.iinfo(np.int32).max:
-            # Reject unsupported ranges before copying. Arrow supplies the
-            # narrowing error without inspecting the string payload.
-            cats.cast(pa.string())
-
-    # Let Arrow materialize the logical strings and convert their offsets to
-    # the 32-bit representation XGBoost uses.
-    cats = pa.concat_arrays([cats]).cast(pa.string())
-    buffers: List[pa.Buffer] = cats.buffers()
-    mask, offset, data = buffers
+        # Arrow narrows the offsets, validates the range, and keeps the string data.
+        cats = cats.cast(pa.string())
+        mask, offset, data = cats.buffers()
     assert offset.is_cpu
     off_len = len(cats) + 1
 
@@ -388,7 +386,7 @@ def _arrow_array_inf(
 
 
 def arrow_cat_inf(  # pylint: disable=too-many-locals
-    cats: "pa.StringArray",
+    cats: Union["pa.StringArray", "pa.LargeStringArray"],
     codes: Union[_ArrayLikeArg, _CudaArrayLikeArg, "pa.IntegerArray"],
 ) -> Tuple[StringArray, ArrayInf, Tuple]:
     """Get the array interface representation of a string-based category array."""
