@@ -398,6 +398,7 @@ __device__ bst_feature_t BestSplitIndex(common::Span<DeviceSplitCandidate const>
 __device__ void SetNodeWeights(EvaluateSplitInputs const &input,
                                EvaluateSplitSharedInputs const &shared,
                                TreeEvaluator::SplitEvaluator<EvalParam> evaluator,
+                               common::Span<GradientPairInt64 const> child_sum,
                                GPUHistEvaluator::NodeWeightBuffer weights, GPUExpandEntry *entry) {
   auto nidx = input.nidx;
   auto base_weight = weights.Base(nidx);
@@ -407,12 +408,12 @@ __device__ void SetNodeWeights(EvaluateSplitInputs const &input,
     auto const &rounding = shared.roundings[t];
     auto parent = rounding.ToFloatingPoint(input.parent_sum[t]);
     base_weight[t] = evaluator.CalcWeight(nidx, t, shared.param, parent);
-    if (entry->child_sum.empty()) {
+    if (child_sum.empty()) {
       // A node without a split keeps its total Hessian in left_hess.
       entry->left_hess += parent.GetHess();
       continue;
     }
-    auto sum = entry->child_sum[t];
+    auto sum = child_sum[t];
     auto child = rounding.ToFloatingPoint(sum);
     auto sibling = rounding.ToFloatingPoint(input.parent_sum[t] - sum);
     auto const &left = entry->split.dir == kRightDir ? child : sibling;
@@ -440,13 +441,13 @@ __global__ __launch_bounds__(kBlockThreads) void FinalizeSplitsKernel(
   auto node_splits = d_splits.subspan(nidx_in_set * n_features, n_features);
   auto best = BestSplitIndex<kBlockThreads>(node_splits);
   GPUExpandEntry entry{input.nidx, input.depth};
+  common::Span<GradientPairInt64> split_sum;
   if (best < node_splits.size() && node_splits[best].bin >= 0) {
     auto const split = node_splits[best];
     auto fidx = input.feature_set[best];
     auto begin = static_cast<bst_bin_t>(shared.feature_segments[fidx]);
     auto n_targets = shared.Targets();
-    auto split_sum =
-        d_split_sums.subspan(static_cast<std::size_t>(input.nidx) * n_targets, n_targets);
+    split_sum = d_split_sums.subspan(static_cast<std::size_t>(input.nidx) * n_targets, n_targets);
     common::Span<bst_bin_t const> node_sorted_idx;
     if (split.kind == SplitKind::kPartition) {
       auto n_bins = shared.n_total_bins_per_target;
@@ -459,31 +460,15 @@ __global__ __launch_bounds__(kBlockThreads) void FinalizeSplitsKernel(
     if (threadIdx.x == 0) {
       entry.split = split;
       entry.findex = fidx;
-      entry.child_sum = split_sum;
       SetSplitValue(shared, node_sorted_idx, d_split_cats, &entry);
     }
   }
   if (threadIdx.x == 0) {
-    SetNodeWeights(input, shared, evaluator, d_weights, &entry);
+    SetNodeWeights(input, shared, evaluator, split_sum, d_weights, &entry);
     out_splits[nidx_in_set] = entry;
   }
 }
 }  // anonymous namespace
-
-GPUExpandEntry GPUHistEvaluator::EvaluateSingleSplit(
-    Context const *ctx, EvaluateSplitInputs const &input,
-    EvaluateSplitSharedInputs const &shared_inputs) {
-  dh::CachingDeviceUVector<EvaluateSplitInputs> inputs(1);
-  dh::safe_cuda(cudaMemcpyAsync(inputs.data(), &input, sizeof(input), cudaMemcpyDefault,
-                                ctx->CUDACtx()->Stream()));
-  dh::CachingDeviceUVector<GPUExpandEntry> outputs(1);
-  this->EvaluateSplits(ctx, dh::ToSpan(inputs), shared_inputs, input.nidx, dh::ToSpan(outputs));
-  GPUExpandEntry entry;
-  dh::safe_cuda(cudaMemcpyAsync(&entry, outputs.data(), sizeof(entry), cudaMemcpyDefault,
-                                ctx->CUDACtx()->Stream()));
-  ctx->CUDACtx()->Stream().Sync();
-  return entry;
-}
 
 void GPUHistEvaluator::EvaluateSplits(Context const *ctx,
                                       common::Span<EvaluateSplitInputs const> d_inputs,
@@ -583,8 +568,7 @@ void GPUHistEvaluator::ApplyTreeSplit(Context const *ctx, RegTree const *p_tree,
                                                                        weights.Right(s.nidx)[t]};
                                    });
 
-  // Assign the node sums for the next evaluation. Use the persistent split sums instead of
-  // the candidate's child sum, which can be stale in the loss-guide policy.
+  // Assign the child node sums for the next evaluation.
   this->AllocNodeSum(max_nidx);
   auto node_sums = dh::ToSpan(this->node_sums_);
   auto split_sums = dh::ToSpan(this->split_sums_);

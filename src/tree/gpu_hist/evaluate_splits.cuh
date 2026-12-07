@@ -17,7 +17,6 @@
 #include "../../common/device_helpers.cuh"       // for PinnedMemory
 #include "../../common/device_vector.cuh"        // for DeviceUVector, CachingDeviceUVector
 #include "../split_evaluator.h"                  // for TreeEvaluator, EvalParam
-#include "../updater_gpu_common.cuh"             // for DeviceSplitCandidate
 #include "expand_entry.cuh"                      // for GPUExpandEntry
 #include "quantiser.cuh"                         // for GradientQuantiser
 #include "xgboost/base.h"                        // for GradientPairInt64
@@ -28,17 +27,6 @@ namespace xgboost {
 class RegTree;
 
 namespace tree {
-// Butterfly all-reduce within a warp. Every lane receives the full sum.
-XGBOOST_DEV_INLINE
-GradientPairInt64 WarpSum(GradientPairInt64 v) {
-  for (std::int32_t offset = dh::WarpThreads() / 2; offset > 0; offset >>= 1) {
-    auto g = __shfl_xor_sync(dh::WarpFullMask(), v.GetQuantisedGrad(), offset);
-    auto h = __shfl_xor_sync(dh::WarpFullMask(), v.GetQuantisedHess(), offset);
-    v += GradientPairInt64{g, h};
-  }
-  return v;
-}
-
 // Input for evaluation kernel for each tree node.
 struct EvaluateSplitInputs {
   bst_node_t nidx;
@@ -68,9 +56,6 @@ struct EvaluateSplitSharedInputs {
   bool is_dense{false};
 
   [[nodiscard]] XGBOOST_DEVICE bst_target_t Targets() const { return roundings.size(); }
-  [[nodiscard]] XGBOOST_DEVICE bst_feature_t Features() const {
-    return this->feature_segments.size() - 1;
-  }
   [[nodiscard]] XGBOOST_DEVICE bool IsCategorical(bst_feature_t fidx) const {
     return common::IsCat(this->feature_types, fidx);
   }
@@ -137,7 +122,7 @@ class GPUHistEvaluator {
   // Buffer for node gradient sums. Nodes stored in this buffer are valid nodes (exist in
   // the output tree) instead of candidates. Shape: [n_nodes, n_targets]
   dh::DeviceUVector<GradientPairInt64> node_sums_;
-  // Buffer for split sums (child_sum at split point), indexed by node id. This temporary
+  // Buffer for gradient sums of the child without missing values, indexed by parent node ID. This
   // buffer is needed because we don't have the child node index during evaluation, which
   // is only available after applying split to the tree.
   dh::DeviceUVector<GradientPairInt64> split_sums_;
@@ -176,13 +161,7 @@ class GPUHistEvaluator {
   [[nodiscard]] auto GetEvaluator() const { return tree_evaluator_->GetEvaluator<EvalParam>(); }
 
   /**
-   * @brief Run evaluation for the root node.
-   */
-  [[nodiscard]] GPUExpandEntry EvaluateSingleSplit(Context const* ctx,
-                                                   EvaluateSplitInputs const& input,
-                                                   EvaluateSplitSharedInputs const& shared_inputs);
-  /**
-   * @brief Run evaluation for multiple nodes.
+   * @brief Evaluate a batch of nodes.
    *
    * @param max_nidx Maximum node ID among the nodes being evaluated. Used to allocate
    *                 weight storage on demand.
@@ -197,6 +176,11 @@ class GPUHistEvaluator {
   void AllocNodeSum(bst_node_t nidx) { Grow(&this->node_sums_, nidx, this->Targets()); }
   [[nodiscard]] common::Span<GradientPairInt64> GetNodeSum(bst_node_t nidx) {
     return dh::ToSpan(this->node_sums_).subspan(nidx * this->Targets(), this->Targets());
+  }
+  [[nodiscard]] common::Span<GradientPairInt64 const> GetSplitSum(bst_node_t nidx) const {
+    auto n_targets = this->Targets();
+    return dh::ToSpan(this->split_sums_).subspan(static_cast<std::size_t>(nidx) * n_targets,
+                                                n_targets);
   }
   [[nodiscard]] NodeWeightBuffer GetNodeWeights() {
     return NodeWeightBuffer{dh::ToSpan(this->node_weights_), this->Targets()};
@@ -225,46 +209,6 @@ class GPUHistEvaluator {
                       common::Span<GPUExpandEntry const> h_candidates);
 };
 
-// Input for evaluation kernel for each tree node.
-struct MultiEvaluateSplitInputs {
-  bst_node_t nidx;
-  bst_node_t depth;
-  common::Span<GradientPairInt64 const> parent_sum;
-  common::Span<bst_feature_t const> feature_set;
-  common::Span<GradientPairInt64 const> histogram;
-};
-
-// Input for evaluation kernel that can be shared by multiple tree nodes.
-struct MultiEvaluateSplitSharedInputs {
-  // len == n_targets
-  common::Span<GradientQuantiser const> roundings;
-  // cut pointers
-  common::Span<std::uint32_t const> feature_segments;
-  // cut values
-  float const *feature_values;
-  common::Span<FeatureType const> feature_types;
-  // Number of bit-field storage elements required for one categorical split.
-  std::size_t cat_storage_size{0};
-  // Number of histogram bins for one target, across all features.
-  bst_bin_t n_total_bins_per_tar;
-  bst_feature_t max_active_feature;
-  EvalParam param;
-
-  // Used for testing
-  enum OnePass {
-    kNone,      // normal
-    kForward,   // only perform the forward pass
-    kBackward,  // only perform the backward pass
-  } one_pass{kNone};
-
-  [[nodiscard]] XGBOOST_DEVICE bst_target_t Targets() const { return roundings.size(); }
-  [[nodiscard]] XGBOOST_DEVICE bst_feature_t Features() const {
-    return this->feature_segments.size() - 1;
-  }
-  [[nodiscard]] XGBOOST_DEVICE bool IsCategorical(bst_feature_t fidx) const {
-    return common::IsCat(this->feature_types, fidx);
-  }
-};
 }  // namespace tree
 }  // namespace xgboost
 
