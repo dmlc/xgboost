@@ -394,7 +394,8 @@ __device__ bst_feature_t BestSplitIndex(common::Span<DeviceSplitCandidate const>
   return best_fidx;
 }
 
-// Thread 0 writes the node weights and totals the child Hessians across targets.
+// Each thread computes weights for its targets; thread zero receives the child Hessian totals.
+template <std::int32_t kBlockThreads>
 __device__ void SetNodeWeights(EvaluateSplitInputs const &input,
                                EvaluateSplitSharedInputs const &shared,
                                TreeEvaluator::SplitEvaluator<EvalParam> evaluator,
@@ -404,13 +405,15 @@ __device__ void SetNodeWeights(EvaluateSplitInputs const &input,
   auto base_weight = weights.Base(nidx);
   auto left_weight = weights.Left(nidx);
   auto right_weight = weights.Right(nidx);
-  for (bst_target_t t = 0; t < shared.Targets(); ++t) {
+  double2 hess{0.0, 0.0};
+  auto targets = shared.Targets();
+  for (bst_target_t t = threadIdx.x; t < targets; t += kBlockThreads) {
     auto const &rounding = shared.roundings[t];
     auto parent = rounding.ToFloatingPoint(input.parent_sum[t]);
     base_weight[t] = evaluator.CalcWeight(nidx, t, shared.param, parent);
     if (child_sum.empty()) {
       // A node without a split keeps its total Hessian in left_hess.
-      entry->left_hess += parent.GetHess();
+      hess.x += parent.GetHess();
       continue;
     }
     auto sum = child_sum[t];
@@ -421,8 +424,18 @@ __device__ void SetNodeWeights(EvaluateSplitInputs const &input,
     auto [lw, rw] = evaluator.CalcSplitWeights(shared.param, nidx, entry->findex, t, left, right);
     left_weight[t] = lw;
     right_weight[t] = rw;
-    entry->left_hess += left.GetHess();
-    entry->right_hess += right.GetHess();
+    hess.x += left.GetHess();
+    hess.y += right.GetHess();
+  }
+  if (targets > 1) {
+    using Reduce = cub::BlockReduce<double2, kBlockThreads>;
+    __shared__ typename Reduce::TempStorage storage;
+    hess = Reduce{storage}.Reduce(
+        hess, [] __device__(double2 a, double2 b) { return double2{a.x + b.x, a.y + b.y}; });
+  }
+  if (threadIdx.x == 0) {
+    entry->left_hess = hess.x;
+    entry->right_hess = hess.y;
   }
 }
 
@@ -457,14 +470,14 @@ __global__ __launch_bounds__(kBlockThreads) void FinalizeSplitsKernel(
                                shared.feature_segments[fidx + 1], node_sorted_idx.data(),
                                split_sum);
     __syncthreads();
+    entry.split = split;
+    entry.findex = fidx;
     if (threadIdx.x == 0) {
-      entry.split = split;
-      entry.findex = fidx;
       SetSplitValue(shared, node_sorted_idx, d_split_cats, &entry);
     }
   }
+  SetNodeWeights<kBlockThreads>(input, shared, evaluator, split_sum, d_weights, &entry);
   if (threadIdx.x == 0) {
-    SetNodeWeights(input, shared, evaluator, split_sum, d_weights, &entry);
     out_splits[nidx_in_set] = entry;
   }
 }
