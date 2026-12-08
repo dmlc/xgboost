@@ -182,6 +182,8 @@ bool SliceTrees(bst_layer_t begin, bst_layer_t end, bst_layer_t step, GBTreeMode
 // gradient boosted trees
 /**
  * \brief Cached predictions owned by GBTree.
+ *
+ * The cache is the sum of the tree outputs, without the base score or the base margin.
  */
 struct PredictionCacheEntry {
   HostDeviceVector<float> predictions;

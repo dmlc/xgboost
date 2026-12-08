@@ -279,3 +279,47 @@ def run_tweedie_degenerate(device: Device) -> None:
     predt = bst.predict(dtrain)
     assert np.isfinite(predt).all()
     np.testing.assert_allclose(predt, 0.0, atol=1e-3)
+
+
+def run_large_intercept(tree_method: str, device: Device) -> None:
+    """Small leaf values should not be lost when the intercept is large."""
+    rng = np.random.default_rng(2026)
+    X = rng.uniform(size=(1024, 4)).astype(np.float32)
+    # Multiples of 0.0625 are exact in float32 after adding the offset.
+    y = np.round((10.0 * X[:, 0] + 5.0 * X[:, 1]) * 16.0) / 16.0
+    offset = 2.0**20
+    params = {
+        "tree_method": tree_method,
+        "device": device,
+        "eta": 0.01,
+        "max_depth": 4,
+    }
+
+    def rmse(predt: np.ndarray, shift: float) -> float:
+        return float(np.sqrt(np.mean((predt.astype(np.float64) - shift - y) ** 2)))
+
+    Xy = DMatrix(X, y)
+    centred = rmse(train(params, Xy, num_boost_round=512).predict(Xy), 0.0)
+
+    Xy = DMatrix(X, y + offset)
+    margin = np.full(y.shape, fill_value=offset, dtype=np.float32)
+    X_inplace = X
+    if device == "cuda":
+        import cupy as cp  # pylint: disable=import-error
+
+        # Use the GPU implementation of inplace prediction.
+        X_inplace = cp.array(X)
+    Xy_margin = DMatrix(X, y + offset, base_margin=margin)
+    for dtrain in (Xy, Xy_margin):
+        booster = train(params, dtrain, num_boost_round=512)
+        base_margin = margin if dtrain is Xy_margin else None
+        # Cached, not cached, and inplace prediction.
+        cached = booster.predict(dtrain)
+        fresh = booster.predict(DMatrix(X, base_margin=base_margin))
+        inplace = booster.inplace_predict(X_inplace, base_margin=base_margin)
+        if hasattr(inplace, "get"):
+            inplace = inplace.get()
+        assert rmse(cached, offset) < centred + 0.05
+        # One unit of float32 spacing at the offset.
+        np.testing.assert_allclose(cached, fresh, rtol=0, atol=0.125)
+        np.testing.assert_allclose(cached, inplace, rtol=0, atol=0.125)

@@ -559,6 +559,9 @@ void DispatchedInplacePredict(Context const* ctx, std::shared_ptr<Adapter> m,
                                  pred_weights);
       },
       &type_error);
+  if (!type_error) {
+    AddIntercept(ctx, p_m->Info(), *out_preds, out_preds, model);
+  }
   return !type_error;
 }
 

@@ -3,11 +3,15 @@
  */
 #include <dmlc/registry.h>  // for DMLC_REGISTRY_LINK_TAG
 
-#include <cstdint>  // for int32_t
-#include <string>   // for string, to_string
+#include <algorithm>  // for min
+#include <cstddef>    // for size_t
+#include <cstdint>    // for int32_t
+#include <string>     // for string, to_string
 
+#include "../common/common.h"  // for DivRoundUp
 #include "../common/kernel.h"
-#include "../gbm/gbtree_model.h"  // for GBTreeModel
+#include "../common/threading_utils.h"  // for ParallelFor
+#include "../gbm/gbtree_model.h"        // for GBTreeModel
 #include "prediction_kernel.h"
 #include "xgboost/base.h"                // for bst_group_t, bst_idx_t
 #include "xgboost/context.h"             // for Context
@@ -29,17 +33,49 @@ void ValidateBaseMarginShape(linalg::Tensor<float, D> const& margin, bst_idx_t n
   CHECK_EQ(margin.Shape(1), n_groups) << expected;
 }
 
-void InitBaseScoreCPU(Context const* ctx, linalg::VectorView<float const> base_score,
-                      linalg::MatrixView<float> predt) {
-  common::ParallelFor(predt.Shape(0), ctx->Threads(), [&](auto i) {
-    for (std::size_t j = 0, m = predt.Shape(1); j < m; ++j) {
-      predt(i, j) = base_score(j);
+void AddInterceptCPU(Context const* ctx, linalg::MatrixView<float const> intercept,
+                     linalg::MatrixView<float const> tree_sum, linalg::MatrixView<float> predt) {
+  CHECK(tree_sum.CContiguous());
+  CHECK(predt.CContiguous());
+  CHECK(intercept.CContiguous());
+  auto const n_samples = predt.Shape(0);
+  auto const n_outputs = predt.Shape(1);
+  bool const per_row = intercept.Shape(0) != 1;
+  bool const per_output = intercept.Shape(1) != 1;
+  auto const* in = intercept.Values().data();
+  auto const* sum = tree_sum.Values().data();
+  auto* out = predt.Values().data();
+
+  // This runs in every boosting iteration, use plain loops that can be vectorized.
+  std::size_t constexpr kBlockOfRowsSize = 4096;
+  auto const n_blocks = common::DivRoundUp(n_samples, kBlockOfRowsSize);
+  auto const n_threads =
+      static_cast<std::int32_t>(std::min(static_cast<std::size_t>(ctx->Threads()), n_blocks));
+  common::ParallelFor(n_blocks, n_threads, [&](auto block) {
+    auto const begin = block * kBlockOfRowsSize;
+    auto const end = std::min(begin + kBlockOfRowsSize, n_samples);
+    if (per_row) {
+      // Base margin, the shape is the same as the prediction.
+      for (std::size_t i = begin * n_outputs; i < end * n_outputs; ++i) {
+        out[i] = sum[i] + in[i];
+      }
+    } else if (per_output) {
+      for (std::size_t i = begin; i < end; ++i) {
+        for (std::size_t j = 0; j < n_outputs; ++j) {
+          out[i * n_outputs + j] = sum[i * n_outputs + j] + in[j];
+        }
+      }
+    } else {
+      auto const value = in[0];
+      for (std::size_t i = begin * n_outputs; i < end * n_outputs; ++i) {
+        out[i] = sum[i] + value;
+      }
     }
   });
 }
 
-common::KernelRegistration<InitBaseScoreKernel> const kInitBaseScoreCPU{DeviceOrd::kCPU,
-                                                                        &InitBaseScoreCPU};
+common::KernelRegistration<AddInterceptKernel> const kAddInterceptCPU{DeviceOrd::kCPU,
+                                                                      &AddInterceptCPU};
 }  // namespace
 
 void InitOutPredictions(Context const* ctx, MetaInfo const& info,
@@ -54,27 +90,36 @@ void InitOutPredictions(Context const* ctx, MetaInfo const& info,
   auto n = static_cast<size_t>(model.learner_model_state->OutputLength() * info.num_row_);
   out_preds->Resize(n);
 
-  HostDeviceVector<float> const* base_margin = info.base_margin_.Data();
-  if (!base_margin->Empty()) {
+  out_preds->Fill(0.0f);
+
+  if (!info.base_margin_.Empty()) {
     ValidateBaseMarginShape(info.base_margin_, info.num_row_,
                             model.learner_model_state->OutputLength());
-    out_preds->Copy(*base_margin);
+  }
+}
+
+void AddIntercept(Context const* ctx, MetaInfo const& info, HostDeviceVector<float> const& tree_sum,
+                  HostDeviceVector<float>* out_preds, gbm::GBTreeModel const& model) {
+  out_preds->SetDevice(ctx->Device());
+  out_preds->Resize(tree_sum.Size());
+  if (out_preds->Empty()) {
     return;
   }
-
-  auto base_score = model.learner_model_state->BaseScore(ctx->Device());
-  if (base_score.Size() == 1) {
-    // Fill a scalar
-    out_preds->Fill(model.learner_model_state->BaseScore(DeviceOrd::CPU())(0));
-    return;
-  }
-
-  // Handle multi-output models where base_score is a vector.
-  auto predt = linalg::MakeTensorView(ctx, out_preds, info.num_row_,
-                                      model.learner_model_state->OutputLength());
+  auto const n_outputs = model.learner_model_state->OutputLength();
+  auto sum = linalg::MakeTensorView(ctx, &tree_sum, info.num_row_, n_outputs);
+  auto predt = linalg::MakeTensorView(ctx, out_preds, info.num_row_, n_outputs);
   CHECK_EQ(predt.Size(), out_preds->Size());
 
-  common::DispatchKernel<InitBaseScoreKernel>(ctx, base_score, predt);
+  if (!info.base_margin_.Empty()) {
+    common::DispatchKernel<AddInterceptKernel>(ctx, info.base_margin_.View(ctx->Device()), sum,
+                                               predt);
+    return;
+  }
+
+  // The base score is either a scalar or a vector with one value for each output.
+  auto base_score = model.learner_model_state->BaseScore(ctx->Device());
+  common::DispatchKernel<AddInterceptKernel>(
+      ctx, linalg::MakeTensorView(ctx, base_score.Values(), 1, base_score.Size()), sum, predt);
 }
 
 // List of files that will be force linked in static links.

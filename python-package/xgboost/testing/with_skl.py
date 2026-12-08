@@ -111,7 +111,9 @@ def run_boost_from_prediction_multi_clasas(
         predictions_1 = predictions_1.get()
     if hasattr(predictions_2, "get"):
         predictions_2 = predictions_2.get()
-    np.testing.assert_allclose(predictions_1, predictions_2, atol=1e-6)
+    # The margin is rounded to float32 between the two models.
+    atol = 4.0 * np.spacing(np.abs(predictions_2).max())
+    np.testing.assert_allclose(predictions_1, predictions_2, rtol=0, atol=atol)
 
 
 def run_housing_rf_regression(tree_method: str, device: Device) -> None:

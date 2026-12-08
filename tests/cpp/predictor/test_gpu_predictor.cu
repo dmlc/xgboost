@@ -122,6 +122,7 @@ void TestDecisionStumpExternalMemory(Context const* ctx, bst_feature_t n_feature
     InitOutPredictions(ctx, p_fmat->Info(), &out_predictions, model);
     common::DispatchKernel<predictor::PredictBatchKernel>(ctx, p_fmat.get(), &out_predictions,
                                                           model, 0, 0, nullptr);
+    AddIntercept(ctx, p_fmat->Info(), out_predictions, &out_predictions, model);
     ASSERT_EQ(out_predictions.Size(), p_fmat->Info().num_row_ * n_classes);
     auto const& h_predt = out_predictions.ConstHostVector();
     for (size_t i = 0; i < h_predt.size() / n_classes; i++) {

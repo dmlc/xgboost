@@ -46,14 +46,30 @@ struct InplacePredictKernel {
                          bst_tree_t tree_end);
 };
 
-/** \brief Initialize predictions from base margins or the model base score. */
+/**
+ * \brief Resize the output and fill it with zeros, ready to accumulate tree outputs.
+ *
+ * The base margin or the base score is not included, see @ref AddIntercept.
+ */
 void InitOutPredictions(Context const* ctx, MetaInfo const& info,
                         HostDeviceVector<float>* out_preds, gbm::GBTreeModel const& model);
 
-/** \brief Broadcast a vector base score across the rows of an output view. */
-struct InitBaseScoreKernel {
-  using Signature = void(Context const*, linalg::VectorView<float const>,
-                         linalg::MatrixView<float>);
+/**
+ * \brief Add the base margins or the model base score to the accumulated tree outputs.
+ *
+ * The intercept is added after the trees. Leaf values can be much smaller than the intercept and
+ * would be rounded away if they were added to it one by one.
+ *
+ * \param tree_sum  Accumulated tree outputs. It can be the same vector as the output.
+ * \param out_preds Resized to the size of `tree_sum` and overwritten.
+ */
+void AddIntercept(Context const* ctx, MetaInfo const& info, HostDeviceVector<float> const& tree_sum,
+                  HostDeviceVector<float>* out_preds, gbm::GBTreeModel const& model);
+
+/** \brief Write `tree_sum + intercept`. Intercept dimensions of size 1 are broadcast. */
+struct AddInterceptKernel {
+  using Signature = void(Context const*, linalg::MatrixView<float const> intercept,
+                         linalg::MatrixView<float const> tree_sum, linalg::MatrixView<float> predt);
 };
 
 /**

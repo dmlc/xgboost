@@ -40,14 +40,18 @@ namespace predictor {
 DMLC_REGISTRY_FILE_TAG(predictor_sycl);
 
 namespace {
-void InitBaseScoreSYCL(Context const*, xgboost::linalg::VectorView<float const> base_score,
-                       xgboost::linalg::MatrixView<float> predt) {
-  linalg::ElementWiseKernel(
-      predt, [=](std::size_t i, std::size_t j) mutable { predt(i, j) = base_score(j); });
+void AddInterceptSYCL(Context const*, xgboost::linalg::MatrixView<float const> intercept,
+                      xgboost::linalg::MatrixView<float const> tree_sum,
+                      xgboost::linalg::MatrixView<float> predt) {
+  bool const per_row = intercept.Shape(0) != 1;
+  bool const per_output = intercept.Shape(1) != 1;
+  linalg::ElementWiseKernel(predt, [=](std::size_t i, std::size_t j) mutable {
+    predt(i, j) = tree_sum(i, j) + intercept(per_row ? i : 0, per_output ? j : 0);
+  });
 }
 
-common::KernelRegistration<xgboost::predictor::InitBaseScoreKernel> const kInitBaseScoreSYCL{
-    {DeviceOrd::kSyclDefault, DeviceOrd::kSyclCPU, DeviceOrd::kSyclGPU}, &InitBaseScoreSYCL};
+common::KernelRegistration<xgboost::predictor::AddInterceptKernel> const kAddInterceptSYCL{
+    {DeviceOrd::kSyclDefault, DeviceOrd::kSyclCPU, DeviceOrd::kSyclGPU}, &AddInterceptSYCL};
 
 void PredictFromLeafIdsSYCL(Context const* ctx,
                             common::Span<HostDeviceVector<bst_node_t> const> leaf_ids,

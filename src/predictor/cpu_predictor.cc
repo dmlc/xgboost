@@ -540,6 +540,9 @@ void PredictFromLeafIdsCPU(Context const *ctx,
 
   bool type_error = false;
   data::cpu_impl::DispatchAny<false>(proxy, dispatch, &type_error);
+  if (!type_error) {
+    AddIntercept(ctx, p_m->Info(), *out_preds, out_preds, model);
+  }
   return !type_error;
 }
 

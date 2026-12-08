@@ -107,6 +107,39 @@ TEST(GBTree, PredictionCache) {
   ASSERT_EQ(out_predictions.HostVector(), first_iter);
 }
 
+TEST(GBTree, PredictionCacheLargeBaseScore) {
+  // The spacing of float at the base score is 0.0625, each leaf is smaller than half of it.
+  size_t constexpr kRows = 16, kCols = 4, kIters = 128;
+  float constexpr kBaseScore = 1e6f, kLeaf = 0.015625f;
+  Context ctx;
+  LearnerModelState mparam{MakeMP(kCols, kBaseScore, 1)};
+
+  std::unique_ptr<GradientBooster> p_gbm{GradientBooster::Create("gbtree", &ctx, &mparam)};
+  auto& gbtree = dynamic_cast<gbm::GBTree&>(*p_gbm);
+  gbtree.Configure({{"tree_method", "hist"}, {"eta", "1"}, {"lambda", "0"}});
+  auto p_m = RandomDataGenerator{kRows, kCols, 0}.GenerateDMatrix();
+
+  // Constant gradient, every tree is a single leaf.
+  GradientContainer gpair;
+  gpair.gpair = linalg::Matrix<GradientPair>{{kRows, static_cast<std::size_t>(1)}, ctx.Device()};
+  gpair.gpair.Data()->Fill(GradientPair{-kLeaf, 1.0f});
+
+  HostDeviceVector<float> cached;
+  for (std::size_t i = 0; i < kIters; ++i) {
+    gbtree.DoBoost(p_m, &gpair, nullptr);
+    gbtree.PredictBatch(p_m, &cached, false, 0, 0);
+  }
+  ASSERT_EQ(gbtree.PredictionCache(p_m.get()).version, kIters);
+
+  // A DMatrix without a cache.
+  auto p_new = RandomDataGenerator{kRows, kCols, 0}.GenerateDMatrix();
+  HostDeviceVector<float> fresh;
+  gbtree.PredictBatch(p_new, &fresh, false, 0, 0);
+
+  ASSERT_EQ(cached.ConstHostVector(), std::vector<float>(kRows, kBaseScore + kLeaf * kIters));
+  ASSERT_EQ(cached.ConstHostVector(), fresh.ConstHostVector());
+}
+
 TEST(GBTree, PredictionCacheWithBaseMargin) {
   size_t constexpr kRows = 16, kCols = 4;
   Context ctx;

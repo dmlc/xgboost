@@ -715,9 +715,7 @@ std::vector<bst_ulong> GBTree::PredictBatch(std::shared_ptr<DMatrix> p_fmat,
     cache->Update(layer_end - cache_version);
   }
 
-  out_preds->SetDevice(ctx_->Device());
-  out_preds->Resize(cache->predictions.Size());
-  out_preds->Copy(cache->predictions);
+  predictor::AddIntercept(ctx_, p_fmat->Info(), cache->predictions, out_preds, model_);
   return {p_fmat->Info().num_row_, model_.learner_model_state->OutputLength()};
 }
 
@@ -737,6 +735,7 @@ std::vector<bst_ulong> GBTree::InplacePredict(std::shared_ptr<DMatrix> p_m, floa
       common::DispatchKernel<predictor::PredictBatchKernel>(ctx_, p_fmat.get(), out_preds, model_,
                                                             tree_begin, tree_end, nullptr);
     }
+    predictor::AddIntercept(ctx_, p_fmat->Info(), *out_preds, out_preds, model_);
     return {p_m->Info().num_row_, model_.learner_model_state->OutputLength()};
   }
 

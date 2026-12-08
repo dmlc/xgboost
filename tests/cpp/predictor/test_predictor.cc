@@ -46,6 +46,8 @@ void TestInitOutPredictions(Context const *ctx) {
                                  : std::vector<float>(6, 0.5f);
     for (int repeat = 0; repeat < 2; ++repeat) {
       predictor::InitOutPredictions(ctx, info, &predictions, model);
+      EXPECT_EQ(predictions.ConstHostVector(), std::vector<float>(6, 0.0f));
+      predictor::AddIntercept(ctx, info, predictions, &predictions, model);
       EXPECT_EQ(predictions.ConstHostVector(), expected);
       EXPECT_EQ(predictions.Device(), ctx->Device());
       predictions.Fill(-1.0f);
@@ -53,6 +55,7 @@ void TestInitOutPredictions(Context const *ctx) {
 
     info.base_margin_ = linalg::Matrix<float>{{1, 2, 3, 4, 5, 6}, {2, 3}, ctx->Device()};
     predictor::InitOutPredictions(ctx, info, &predictions, model);
+    predictor::AddIntercept(ctx, info, predictions, &predictions, model);
     EXPECT_EQ(predictions.ConstHostVector(), (std::vector<float>{1, 2, 3, 4, 5, 6}));
 
     // Equal element counts must not hide an incorrect margin shape.
@@ -62,6 +65,7 @@ void TestInitOutPredictions(Context const *ctx) {
     info.base_margin_ = linalg::Matrix<float>{};
     info.num_row_ = 0;
     predictor::InitOutPredictions(ctx, info, &predictions, model);
+    predictor::AddIntercept(ctx, info, predictions, &predictions, model);
     EXPECT_TRUE(predictions.Empty());
   }
 }
@@ -530,6 +534,7 @@ void TestCategoricalPrediction(bool use_gpu) {
   predictor::InitOutPredictions(&ctx, m->Info(), &out_predictions, model);
   common::DispatchKernel<predictor::PredictBatchKernel>(&ctx, m.get(), &out_predictions, model, 0,
                                                         0, nullptr);
+  predictor::AddIntercept(&ctx, m->Info(), out_predictions, &out_predictions, model);
   auto score = mparam.BaseScore(DeviceOrd::CPU())(0);
   ASSERT_EQ(out_predictions.Size(), 1ul);
   ASSERT_EQ(out_predictions.HostVector()[0],
@@ -541,6 +546,7 @@ void TestCategoricalPrediction(bool use_gpu) {
   predictor::InitOutPredictions(&ctx, m->Info(), &out_predictions, model);
   common::DispatchKernel<predictor::PredictBatchKernel>(&ctx, m.get(), &out_predictions, model, 0,
                                                         0, nullptr);
+  predictor::AddIntercept(&ctx, m->Info(), out_predictions, &out_predictions, model);
   ASSERT_EQ(out_predictions.HostVector()[0], left_weight + score);
 }
 
@@ -701,6 +707,7 @@ void TestVectorLeafPrediction(Context const *ctx) {
     ASSERT_EQ(predt_cache.Size(), kRows * mparam.LeafLength());
     common::DispatchKernel<predictor::PredictBatchKernel>(ctx, p_fmat.get(), &predt_cache, model, 0,
                                                           1, nullptr);
+    predictor::AddIntercept(ctx, p_fmat->Info(), predt_cache, &predt_cache, model);
     auto const &h_predt = predt_cache.HostVector();
     for (auto v : h_predt) {
       ASSERT_EQ(v, expected);
@@ -759,6 +766,7 @@ void TestVectorLeafPrediction(Context const *ctx) {
     predictor::InitOutPredictions(ctx, p_fmat->Info(), &predt_cache, model);
     common::DispatchKernel<predictor::PredictBatchKernel>(ctx, p_fmat.get(), &predt_cache, model, 0,
                                                           1, nullptr);
+    predictor::AddIntercept(ctx, p_fmat->Info(), predt_cache, &predt_cache, model);
     auto const &h_predt = predt_cache.HostVector();
     // the smallest v uses the min_value from histogram cuts, which leads to a left leaf
     // during prediction.
