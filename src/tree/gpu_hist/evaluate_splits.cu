@@ -234,10 +234,7 @@ struct EvaluateSplitAgent {
   }
   __device__ void Partition() {
     this->Enumerate<SplitKind::kPartition, kLeftDir>();
-    // On dense data a full forward scan already evaluated every sorted partition.
-    if (!shared.is_dense || end - begin > shared.param.max_cat_threshold) {
-      this->Enumerate<SplitKind::kPartition, kRightDir>();
-    }
+    this->Enumerate<SplitKind::kPartition, kRightDir>();
   }
   __device__ void Numerical() {
     this->Enumerate<SplitKind::kNumerical, kRightDir>();
