@@ -327,6 +327,19 @@ class GpuHistEvaluatorTargets : public ::testing::TestWithParam<bst_target_t> {
   }
 };
 
+TEST_P(GpuHistEvaluatorTargets, DensePartitionScanLimit) {
+  auto param = ZeroParam();
+  param.max_cat_to_onehot = 1;
+  for (auto limit : {3, 4}) {
+    param.max_cat_threshold = limit;
+    EvalHelper eval{&ctx_, param, {0, 4}, {0, 1, 2, 3}, {kCat}, n_targets_};
+    // Isolating category 3 requires a three-category prefix or a one-category suffix.
+    auto r = eval.EvaluateOne({0, {-11, 4}, {{-1, 1}, {-1, 1}, {-1, 1}, {-8, 1}}}, {0}, true);
+    EXPECT_EQ(r.cats, std::bitset<32>(0xe0000000u));
+    EXPECT_EQ(r.entry.split.dir, limit == 3 ? kRightDir : kLeftDir);
+  }
+}
+
 TEST_P(GpuHistEvaluatorTargets, OneHotDense) {
   auto eval = this->MakeEval({0, 2, 4}, {1.0, 2.0, 11.0, 12.0}, {kCat, kCat});
   for (bool is_dense : {false, true}) {
