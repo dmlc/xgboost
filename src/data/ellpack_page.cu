@@ -268,7 +268,7 @@ EllpackLayout::EllpackLayout(common::HistogramCuts const& cuts, bst_idx_t row_st
     // A feature with a single symbol takes no bits, its mask is zero.
     auto mask = static_cast<std::uint32_t>((std::uint64_t{1} << bits[fidx]) - 1);
     auto first_bin = dense_layout ? ptrs[fidx] : 0u;
-    fields[fidx] = EllpackField{first_bin, mask, static_cast<std::uint32_t>(n_bits), bits[fidx]};
+    fields[fidx] = EllpackField{first_bin, mask, static_cast<std::uint32_t>(n_bits)};
     n_bits += bits[fidx];
   }
   CHECK_LE(n_bits, std::numeric_limits<std::uint32_t>::max());

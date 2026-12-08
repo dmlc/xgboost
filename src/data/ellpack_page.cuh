@@ -53,17 +53,15 @@ class DoubleEllpackWords {
  * - Sparse layout: a field for each entry of the padded row, all of the same width. A symbol
  *   is the index of the bin among the bins of all features, the first bin of a field is zero.
  *
- * Aligned to its size, so that a field is read with a single load on the device.
+ * Aligned to 16 bytes, so that a field is read with a single load on the device.
  */
 struct alignas(16) EllpackField {
   /** @brief The bin of the first symbol among the bins of all features. */
   std::uint32_t first_bin;
-  /** @brief The mask of the symbol. */
+  /** @brief The mask of the symbol: its width in bits, as ones. */
   std::uint32_t mask;
   /** @brief The first bit of the symbol within the row. */
   std::uint32_t offset;
-  /** @brief The width of the symbol in bits. */
-  std::uint32_t bits;
 };
 
 /**
@@ -188,8 +186,8 @@ struct EllpackAccessorImpl {
     auto word = bit >> 5;
     auto shift = static_cast<std::uint32_t>(bit) & 31u;
     auto symbol = this->gidx_iter_[word] >> shift;
-    if (shift + field.bits > 32u) {
-      // The symbol continues into the next word.
+    if (field.mask > (std::numeric_limits<std::uint32_t>::max() >> shift)) {
+      // The mask is wider than the bits left in this word, the symbol continues into the next.
       symbol |= this->gidx_iter_[word + 1] << (32u - shift);
     }
     symbol &= field.mask;
