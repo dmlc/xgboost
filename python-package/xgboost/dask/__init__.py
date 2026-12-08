@@ -1812,6 +1812,10 @@ class DaskXGBClassifier(XGBClassifierMixIn, DaskScikitLearnBase):
             base_margin=base_margin,
             iteration_range=iteration_range,
         )
+        if self.objective == "binary:logitraw":
+            # Same as `XGBClassifier`, turn the raw margin into a probability before
+            # expanding it into two columns.
+            predts = 1.0 / (1.0 + numpy.exp(-predts))
         vstack = update_wrapper(
             partial(da.vstack, allow_unknown_chunksizes=True), da.vstack
         )

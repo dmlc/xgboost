@@ -728,6 +728,19 @@ def test_dask_classifier_objective(
     np.testing.assert_array_equal(proba.argmax(axis=1), expected)
 
 
+def test_dask_classifier_logitraw_proba(client: "Client") -> None:
+    X, y = make_classification(n_samples=256, random_state=1994)
+    dX, dy = da.from_array(X, chunks=64), da.from_array(y, chunks=64)
+    clf = dxgb.DaskXGBClassifier(objective="binary:logitraw", n_estimators=4)
+    clf.client = client
+    clf.fit(dX, dy)
+
+    margin = clf.get_booster().inplace_predict(X)
+    proba = clf.predict_proba(dX).compute()
+    np.testing.assert_allclose(proba[:, 1], 1.0 / (1.0 + np.exp(-margin)), rtol=1e-6)
+    np.testing.assert_allclose(proba.sum(axis=1), 1.0, rtol=1e-6)
+
+
 def test_empty_dmatrix_training_continuation(client: "Client") -> None:
     kRows, kCols = 1, 97
     X = dd.from_array(np.random.randn(kRows, kCols))
