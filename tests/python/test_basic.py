@@ -22,6 +22,22 @@ class TestBasic:
         assert lazy_isinstance(a, "numpy", "ndarray")
         assert not lazy_isinstance(a, "numpy", "dataframe")
 
+    def test_concat_sparse(self) -> None:
+        import scipy.sparse as sp
+
+        from xgboost.compat import concat
+
+        X = np.arange(12, dtype=np.float32).reshape(4, 3)
+        for cls in (sp.csr_matrix, sp.csr_array, sp.csc_matrix, sp.csc_array):
+            result = concat([cls(X[:2]), cls(X[2:])])
+            assert sp.issparse(result)
+            assert result.format == cls((1, 1)).format
+            np.testing.assert_equal(result.toarray(), X)
+        for cls in (sp.coo_matrix, sp.coo_array):
+            result = concat([cls(X[:2]), cls(X[2:])])
+            assert result.format == "csr"
+            np.testing.assert_equal(result.toarray(), X)
+
     def test_basic(self, tmp_path: Path) -> None:
         dtrain, dtest = tm.load_agaricus(__file__)
         param = {"max_depth": 2, "eta": 1, "objective": "binary:logistic"}

@@ -203,6 +203,20 @@ def test_dask_sparse(client: "Client") -> None:
     )
 
 
+def test_dask_sparse_array(client: "Client") -> None:
+    # A DaskDMatrix concatenates the partitions, which must work for scipy sparse
+    # arrays as well as sparse matrices.
+    X_, y_ = make_regression(n_samples=200, n_features=4, random_state=0)
+    y = da.from_array(y_, chunks=50)
+    predts = []
+    for cls in (scipy.sparse.csr_matrix, scipy.sparse.csr_array):
+        X = da.from_array(X_, chunks=(50, 4)).map_blocks(cls)
+        Xy = dxgb.DaskDMatrix(client, X, y)
+        booster = dxgb.train(client, {}, Xy, num_boost_round=4)["booster"]
+        predts.append(booster.predict(xgb.DMatrix(X_)))
+    np.testing.assert_allclose(predts[0], predts[1])
+
+
 def run_categorical(
     client: "Client",
     tree_method: str,

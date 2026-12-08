@@ -244,13 +244,11 @@ def concat(value: Sequence[_T]) -> _T:  # pylint: disable=too-many-return-statem
         value_arr = cast(Sequence[np.ndarray], value)
         return cast(_T, np.concatenate(value_arr, axis=0))
     ss = import_scipy_sparse(required=False)
-    if ss and isinstance(value[0], ss.csr_matrix):
-        return ss.vstack(value, format="csr")
-    if ss and isinstance(value[0], ss.csc_matrix):
-        return ss.vstack(value, format="csc")
-    if ss and isinstance(value[0], ss.spmatrix):
-        # other sparse format will be converted to CSR.
-        return ss.vstack(value, format="csr")
+    if ss and ss.issparse(value[0]):
+        # Sparse matrices and sparse arrays alike. CSC stays CSC, other sparse
+        # formats are converted to CSR.
+        fmt = "csc" if getattr(value[0], "format", None) == "csc" else "csr"
+        return ss.vstack(value, format=fmt)
     if _is_pandas_df(value[0]) or _is_pandas_series(value[0]):
         import pandas as pd
         from pandas import concat as pd_concat
