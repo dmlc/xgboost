@@ -54,23 +54,24 @@ namespace {
 [[nodiscard]] bool EllpackPageRawFormat::Read(EllpackPage* page,
                                               common::AlignedResourceReadStream* fi) {
   xgboost_NVTX_FN_RANGE();
-  auto* impl = page->Impl();
+  bst_idx_t n_rows{0}, row_stride{0}, base_rowid{0}, n_symbols{0};
+  bool is_dense{false};
+  common::RefResourceView<common::CompressedByteT> gidx_buffer;
 
-  RET_IF_NOT(fi->Read(&impl->n_rows));
-  RET_IF_NOT(fi->Read(&impl->is_dense));
-  RET_IF_NOT(fi->Read(&impl->info.row_stride));
+  RET_IF_NOT(fi->Read(&n_rows));
+  RET_IF_NOT(fi->Read(&is_dense));
+  RET_IF_NOT(fi->Read(&row_stride));
 
   if (this->param_.prefetch_copy || !has_hmm_ats_) {
-    RET_IF_NOT(ReadDeviceVec(ctx_, fi, pool_, &impl->gidx_buffer));
+    RET_IF_NOT(ReadDeviceVec(ctx_, fi, pool_, &gidx_buffer));
   } else {
-    RET_IF_NOT(common::ReadVec(fi, &impl->gidx_buffer));
+    RET_IF_NOT(common::ReadVec(fi, &gidx_buffer));
   }
-  RET_IF_NOT(fi->Read(&impl->base_rowid));
-  bst_idx_t n_symbols{0};
+  RET_IF_NOT(fi->Read(&base_rowid));
   RET_IF_NOT(fi->Read(&n_symbols));
-  impl->SetNumSymbols(n_symbols);
 
-  impl->SetCuts(this->cuts_);
+  *page->Impl() = EllpackPageImpl{ctx_,      this->cuts_, is_dense,   row_stride,
+                                  n_symbols, n_rows,      base_rowid, std::move(gidx_buffer)};
 
   ctx_->CUDACtx()->Stream().Sync();
   return true;
