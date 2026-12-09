@@ -62,27 +62,36 @@ class TestGPUUpdaters:
         note(str(result))
         assert tm.non_increasing(result["train"][dataset.metric])
 
-    @pytest.mark.parametrize("tree_method", ["approx", "hist"])
-    def test_cache_size(self, tree_method: str) -> None:
+    @pytest.mark.parametrize(
+        "tree_method,n_targets", [("approx", 1), ("hist", 1), ("hist", 3)]
+    )
+    @pytest.mark.parametrize("grow_policy", ["depthwise", "lossguide"])
+    def test_cache_size(
+        self, tree_method: str, n_targets: int, grow_policy: str
+    ) -> None:
         from sklearn.datasets import make_regression
 
-        X, y = make_regression(n_samples=4096, n_features=64, random_state=1994)
+        X, y = make_regression(
+            n_samples=4096, n_features=64, n_targets=n_targets, random_state=1994
+        )
         Xy = xgb.DMatrix(X, y)
-        results = []
+        params = {
+            "tree_method": tree_method,
+            "device": "cuda",
+            "grow_policy": grow_policy,
+            "multi_strategy": "multi_output_tree"
+            if n_targets > 1
+            else "one_output_per_tree",
+            "colsample_bynode": 0.75,
+            "max_leaves": 43,
+        }
+        models = []
         for cache_size in [1, 3, 2048]:
-            params: Dict[str, Any] = {"tree_method": tree_method, "device": "cuda"}
-            params["max_cached_hist_node"] = cache_size
-            evals_result: Dict[str, Dict[str, list]] = {}
-            xgb.train(
-                params,
-                Xy,
-                num_boost_round=4,
-                evals=[(Xy, "Train")],
-                evals_result=evals_result,
+            booster = xgb.train(
+                {**params, "max_cached_hist_node": cache_size}, Xy, num_boost_round=4
             )
-            results.append(evals_result["Train"]["rmse"])
-        for i in range(1, len(results)):
-            np.testing.assert_allclose(results[0], results[i])
+            models.append(booster.save_raw())
+        assert models[0] == models[1] == models[2]
 
     @given(
         exact_parameter_strategy,

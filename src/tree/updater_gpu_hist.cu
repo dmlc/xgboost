@@ -503,21 +503,15 @@ struct GPUHistMakerDevice {
     auto expand_set = driver.Pop();
     while (!expand_set.empty()) {
       this->ApplySplit(expand_set, p_tree);
-      // Get the candidates we are allowed to expand further
-      // e.g. We do not bother further processing nodes whose children are beyond max depth
-      std::vector<GPUExpandEntry> valid_candidates;
-      std::copy_if(
-          expand_set.begin(), expand_set.end(), std::back_inserter(valid_candidates),
-          [&](auto const& e) { return driver.IsChildValid(e, e.left_hess, e.right_hess); });
-
-      // Allocaate children nodes.
-      auto new_candidates = pinned.GetSpan(valid_candidates.size() * 2, GPUExpandEntry{});
-
-      this->PartitionAndBuildHist(p_fmat, expand_set, valid_candidates, p_tree);
-
-      this->EvaluateSplits(p_fmat, *p_tree, valid_candidates, new_candidates);
-
-      driver.Push(new_candidates.begin(), new_candidates.end());
+      cuda_impl::EvaluateChildBatches(
+          expand_set, param.grow_policy == TrainParam::kLossGuide, &driver, &histogram_,
+          [&](auto const& e) { return driver.IsChildValid(e, e.left_hess, e.right_hess); },
+          [&](auto const& expanded, auto const& parents) {
+            auto children = pinned.GetSpan(parents.size() * 2, GPUExpandEntry{});
+            this->PartitionAndBuildHist(p_fmat, expanded, parents, p_tree);
+            this->EvaluateSplits(p_fmat, *p_tree, parents, children);
+            return children;
+          });
       expand_set = driver.Pop();
     }
     // Row partitioner can have lesser nodes than the tree since we skip some leaf

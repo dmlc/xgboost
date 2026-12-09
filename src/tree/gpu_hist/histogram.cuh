@@ -6,7 +6,10 @@
 #include <cstddef>       // for size_t
 #include <cstdint>       // for int32_t
 #include <cuda/std/bit>  // for bit_cast
+#include <map>           // for map
 #include <memory>        // for unique_ptr
+#include <set>           // for set
+#include <utility>       // for pair
 #include <vector>        // for vector
 
 #include "../../common/cuda_context.cuh"    // for CUDAContext
@@ -46,9 +49,6 @@ XGBOOST_DEV_INLINE void AtomicAdd64As32(uint32_t* y_low, uint32_t* y_high, int64
 }
 
 namespace cuda_impl {
-// Start with about 16mb
-std::size_t constexpr DftReserveSize() { return 1 << 22; }
-
 // An entry is one stored ELLPACK bin index or missing marker.
 // A segment contains one node's entries for one feature group, shared across targets.
 // A sub-segment is a contiguous range of entries processed by a single CUDA block.
@@ -81,109 +81,43 @@ inline constexpr std::size_t kMaxFlushPercent = 25;
 
 }  // namespace cuda_impl
 
-/**
- * @brief Data storage for node histograms on device. Automatically expands.
- *
- * @author  Rory
- * @date    28/07/2018
- */
+/** @brief Reusable contiguous runs of histogram slots. Live histograms never move. */
 class DeviceHistogramStorage {
- private:
-  using GradientSumT = GradientPairInt64;
-  std::size_t stop_growing_size_{0};
-  /** @brief Map nidx to starting index of its histogram. */
-  std::map<int, size_t> nidx_map_;
-  // Large buffer caching histograms. Histograms are zeroed when allocated, not on reset.
-  dh::device_vector<typename GradientSumT::ValueT> data_;
-  // If we run out of storage allocate one histogram at a time in overflow. Not cached,
-  // overwritten when a new histogram is requested
-  dh::device_vector<typename GradientSumT::ValueT> overflow_;
-  std::map<int, size_t> overflow_nidx_map_;
-  // The total number of bins across all features and targets
-  bst_bin_t n_total_bins_;
-  static constexpr std::size_t kNumItemsInGradientSum =
-      sizeof(GradientSumT) / sizeof(typename GradientSumT::ValueT);
-  static_assert(kNumItemsInGradientSum == 2, "Number of items in gradient type should be 2.");
+  struct Block {
+    dh::DeviceUVector<GradientPairInt64> data;
+    std::size_t slots;
+    // Free runs, indexed by first slot. Adjacent runs are coalesced on release.
+    std::map<std::size_t, std::size_t> free;
+    explicit Block(std::size_t slots, std::size_t bins)
+        : data{slots * bins}, slots{slots}, free{{0, slots}} {}
+    [[nodiscard]] bool Empty() const { return free.size() == 1 && free.begin()->second == slots; }
+  };
+  struct Location {
+    Block* block;
+    std::size_t slot;
+    float priority{0};
+  };
+
+  std::vector<std::unique_ptr<Block>> blocks_;
+  std::map<bst_node_t, Location> nodes_;
+  // Lowest priority first. On ties retain the earlier node.
+  std::set<std::pair<float, bst_node_t>> retained_;
+  std::size_t allocated_{0}, max_slots_{0}, max_cached_{0};
+  bst_bin_t bins_{0};
+
+  [[nodiscard]] std::size_t MaxContiguousSlots() const;
 
  public:
-  explicit DeviceHistogramStorage() { data_.reserve(cuda_impl::DftReserveSize()); }
-
-  void Reset(bst_bin_t n_total_bins, std::size_t max_cached_nodes) {
-    this->n_total_bins_ = n_total_bins;
-    nidx_map_.clear();
-    overflow_nidx_map_.clear();
-
-    auto max_cached_bin_values =
-        static_cast<std::size_t>(n_total_bins) * max_cached_nodes * kNumItemsInGradientSum;
-    this->stop_growing_size_ = max_cached_bin_values;
-  }
-
-  [[nodiscard]] bool HistogramExists(bst_node_t nidx) const {
-    return nidx_map_.find(nidx) != nidx_map_.cend() ||
-           overflow_nidx_map_.find(nidx) != overflow_nidx_map_.cend();
-  }
-  [[nodiscard]] int Bins() const { return n_total_bins_; }
-  [[nodiscard]] size_t HistogramSize() const { return n_total_bins_ * kNumItemsInGradientSum; }
-  dh::device_vector<typename GradientSumT::ValueT>& Data() { return data_; }
-
-  void AllocateHistograms(Context const* ctx, std::vector<bst_node_t> const& new_nidxs) {
-    for (int nidx : new_nidxs) {
-      CHECK(!HistogramExists(nidx));
-    }
-    // Number of items currently used in data
-    const size_t used_size = nidx_map_.size() * HistogramSize();
-    const size_t new_used_size = used_size + HistogramSize() * new_nidxs.size();
-    CHECK_GE(this->stop_growing_size_, kNumItemsInGradientSum);
-    if (used_size >= this->stop_growing_size_) {
-      // Use overflow
-      // Delete previous entries
-      overflow_nidx_map_.clear();
-      overflow_.resize(HistogramSize() * new_nidxs.size());
-      // Zero memory
-      auto d_data = overflow_.data().get();
-      dh::LaunchN(overflow_.size(), ctx->CUDACtx()->Stream(),
-                  [=] __device__(size_t idx) { d_data[idx] = 0.0; });
-      // Append new histograms
-      for (int nidx : new_nidxs) {
-        overflow_nidx_map_[nidx] = overflow_nidx_map_.size() * HistogramSize();
-      }
-    } else {
-      CHECK_GE(data_.size(), used_size);
-      // Expand if necessary
-      if (data_.size() < new_used_size) {
-        data_.resize(std::max(data_.size() * 2, new_used_size));
-      }
-      // Append new histograms
-      for (int nidx : new_nidxs) {
-        nidx_map_[nidx] = nidx_map_.size() * HistogramSize();
-      }
-      // Zero memory
-      auto d_data = data_.data().get() + used_size;
-      dh::LaunchN(HistogramSize() * new_nidxs.size(), ctx->CUDACtx()->Stream(),
-                  [=] __device__(size_t idx) { d_data[idx] = 0.0; });
-    }
-
-    CHECK_GE(data_.size(), nidx_map_.size() * HistogramSize());
-  }
-
-  /**
-   * \summary   Return pointer to histogram memory for a given node.
-   * \param nidx    Tree node index.
-   * \return    hist pointer.
-   */
-  common::Span<GradientSumT> GetNodeHistogram(int nidx) {
-    CHECK(this->HistogramExists(nidx));
-
-    if (nidx_map_.find(nidx) != nidx_map_.cend()) {
-      // Fetch from normal cache
-      auto ptr = data_.data().get() + nidx_map_.at(nidx);
-      return {reinterpret_cast<GradientSumT*>(ptr), static_cast<std::size_t>(n_total_bins_)};
-    } else {
-      // Fetch from overflow
-      auto ptr = overflow_.data().get() + overflow_nidx_map_.at(nidx);
-      return {reinterpret_cast<GradientSumT*>(ptr), static_cast<std::size_t>(n_total_bins_)};
-    }
-  }
+  void Reset(bst_bin_t bins, std::size_t max_cached, std::size_t workspace_bytes);
+  [[nodiscard]] bool HistogramExists(bst_node_t nidx) const { return nodes_.count(nidx) != 0; }
+  [[nodiscard]] bst_bin_t Bins() const { return bins_; }
+  // Make room for children, evicting lower-priority leaves under pressure. Returns the
+  // number of parents to process together.
+  [[nodiscard]] std::size_t PrepareBatch(std::size_t parents);
+  void AllocateHistograms(Context const* ctx, std::vector<bst_node_t> const& nodes);
+  void Release(bst_node_t nidx);
+  void Retain(bst_node_t nidx, float priority);
+  [[nodiscard]] common::Span<GradientPairInt64> GetNodeHistogram(bst_node_t nidx) const;
 };
 
 struct HistKernel;
@@ -218,6 +152,12 @@ class DeviceHistogramBuilder {
                       std::vector<common::Span<GradientPairInt64>> const& hists);
 
   [[nodiscard]] auto GetNodeHistogram(bst_node_t nidx) { return hist_.GetNodeHistogram(nidx); }
+
+  [[nodiscard]] std::size_t PrepareBatch(std::size_t parents) {
+    return hist_.PrepareBatch(parents);
+  }
+  void Release(bst_node_t nidx) { hist_.Release(nidx); }
+  void Retain(bst_node_t nidx, float priority) { hist_.Retain(nidx, priority); }
 
   // num histograms is the number of contiguous histograms in memory to reduce over
   void AllReduceHist(Context const* ctx, bst_node_t nidx, std::size_t num_histograms);

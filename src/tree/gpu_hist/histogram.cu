@@ -6,6 +6,8 @@
 #include <cstdint>               // uint32_t, int32_t
 #include <cuda/std/bit>          // for bit_cast
 #include <cuda/std/type_traits>  // for alignment_of_v, true_type, false_type
+#include <iterator>              // for prev
+#include <limits>                // for numeric_limits
 #include <memory>                // for unique_ptr
 #include <vector>                // for vector
 
@@ -549,6 +551,147 @@ struct HistKernel {
   }
 };
 
+void DeviceHistogramStorage::Reset(bst_bin_t bins, std::size_t max_cached,
+                                   std::size_t workspace_bytes) {
+  // Three slots allow the root and its two children even for a very wide histogram.
+  auto slots = std::max<std::size_t>(
+      3, workspace_bytes / sizeof(GradientPairInt64) / std::max<bst_bin_t>(bins, 1));
+  nodes_.clear();
+  retained_.clear();
+  if (bins != bins_ || allocated_ > slots) {
+    blocks_.clear();
+    allocated_ = 0;
+  }
+  for (auto& block : blocks_) {
+    block->free = {{0, block->slots}};
+  }
+  bins_ = bins;
+  max_slots_ = slots;
+  max_cached_ = max_cached;
+}
+
+std::size_t DeviceHistogramStorage::MaxContiguousSlots() const {
+  auto reclaimable = max_slots_ - allocated_;
+  std::size_t largest = 0;
+  for (auto const& block : blocks_) {
+    if (block->Empty()) {
+      reclaimable += block->slots;
+    } else {
+      for (auto const& run : block->free) {
+        largest = std::max(largest, run.second);
+      }
+    }
+  }
+  return std::max(largest, reclaimable);
+}
+
+std::size_t DeviceHistogramStorage::PrepareBatch(std::size_t parents) {
+  if (parents <= (max_slots_ - allocated_) / 2) {
+    return parents;
+  }
+  // Budget one parent and two children per split when fragmentation would force smaller
+  // batches. Use a larger contiguous run if one is already available.
+  auto target = std::min(parents, max_slots_ / 3);
+  auto available = this->MaxContiguousSlots();
+  while (available / 2 < target) {
+    CHECK(!retained_.empty());
+    this->Release(-retained_.begin()->second);
+    available = this->MaxContiguousSlots();
+  }
+  return std::min(parents, available / 2);
+}
+
+void DeviceHistogramStorage::AllocateHistograms(Context const* ctx,
+                                                std::vector<bst_node_t> const& nodes) {
+  if (nodes.empty()) {
+    return;
+  }
+  CHECK_GT(bins_, 0);
+  auto n = nodes.size();
+  Block* selected = nullptr;
+  std::size_t offset = 0;
+  std::size_t best = std::numeric_limits<std::size_t>::max();
+  for (auto const& block : blocks_) {
+    for (auto [start, length] : block->free) {
+      if (length >= n && length < best) {
+        selected = block.get();
+        offset = start;
+        best = length;
+      }
+    }
+  }
+  if (!selected) {
+    if (n > max_slots_ - allocated_) {
+      // Empty allocations can be combined into a larger contiguous batch. Release them
+      // before allocating its replacement so both allocations never count against the budget.
+      blocks_.erase(std::remove_if(blocks_.begin(), blocks_.end(),
+                                   [&](auto const& block) {
+                                     if (!block->Empty()) {
+                                       return false;
+                                     }
+                                     allocated_ -= block->slots;
+                                     return true;
+                                   }),
+                    blocks_.end());
+    }
+    CHECK_LE(n, max_slots_ - allocated_);
+    // Grow in independent blocks. Existing histograms remain at stable addresses.
+    best = std::min(max_slots_ - allocated_, std::max(n, allocated_ / 2));
+    blocks_.push_back(std::make_unique<Block>(best, bins_));
+    selected = blocks_.back().get();
+    allocated_ += best;
+  }
+
+  selected->free.erase(offset);
+  if (best > n) {
+    selected->free.emplace(offset + n, best - n);
+  }
+  auto ptr = selected->data.data() + offset * bins_;
+  dh::safe_cuda(cudaMemsetAsync(ptr, 0, n * bins_ * sizeof(*ptr), ctx->CUDACtx()->Stream()));
+  for (auto node : nodes) {
+    CHECK(nodes_.emplace(node, Location{selected, offset++}).second);
+  }
+}
+
+void DeviceHistogramStorage::Release(bst_node_t nidx) {
+  auto it = nodes_.find(nidx);
+  if (it == nodes_.end()) {
+    return;  // It may already have been evicted.
+  }
+  auto [block, slot, priority] = it->second;
+  retained_.erase({priority, -nidx});
+  nodes_.erase(it);
+
+  auto& free = block->free;
+  auto next = free.lower_bound(slot);
+  std::size_t length = 1;
+  if (next != free.end() && next->first == slot + 1) {
+    length += next->second;
+    next = free.erase(next);
+  }
+  if (next != free.begin()) {
+    auto prev = std::prev(next);
+    if (prev->first + prev->second == slot) {
+      prev->second += length;
+      return;
+    }
+  }
+  free.emplace_hint(next, slot, length);
+}
+
+void DeviceHistogramStorage::Retain(bst_node_t nidx, float priority) {
+  nodes_.at(nidx).priority = priority;
+  retained_.emplace(priority, -nidx);
+  if (retained_.size() > max_cached_) {
+    this->Release(-retained_.begin()->second);
+  }
+}
+
+common::Span<GradientPairInt64> DeviceHistogramStorage::GetNodeHistogram(bst_node_t nidx) const {
+  auto const& loc = nodes_.at(nidx);
+  return {loc.block->data.data() + loc.slot * bins_, static_cast<std::size_t>(bins_)};
+}
+
 DeviceHistogramBuilder::DeviceHistogramBuilder() { monitor_.Init(__func__); }
 
 DeviceHistogramBuilder::~DeviceHistogramBuilder() = default;
@@ -557,7 +700,9 @@ void DeviceHistogramBuilder::Reset(Context const* ctx, std::size_t max_cached_hi
                                    bst_bin_t n_total_bins, bool force_global_memory) {
   this->monitor_.Start(__func__);
   this->p_impl_ = std::make_unique<HistKernel>(ctx, force_global_memory);
-  this->hist_.Reset(n_total_bins, max_cached_hist_nodes);
+  // Shared by retained parents and the contiguous child histograms for the current batch.
+  constexpr std::size_t kWorkspaceBytes = std::size_t{256} << 20;
+  this->hist_.Reset(n_total_bins, max_cached_hist_nodes, kWorkspaceBytes);
   this->monitor_.Stop(__func__);
 }
 

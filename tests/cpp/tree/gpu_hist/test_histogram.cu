@@ -56,43 +56,46 @@ TEST(Histogram, ChooseSubsegmentSize) {
 }
 
 TEST(Histogram, DeviceHistogramStorage) {
-  // Ensures that node allocates correctly after reaching `kStopGrowingSize`.
   auto ctx = MakeCUDACtx(0);
-  constexpr size_t kNBins = 128;
-  constexpr int kNNodes = 4;
-  constexpr size_t kStopGrowing = kNNodes * kNBins * 2u;
-  DeviceHistogramStorage histogram{};
-  histogram.Reset(kNBins, kNNodes);
-  for (int i = 0; i < kNNodes; ++i) {
-    histogram.AllocateHistograms(&ctx, {i});
+  constexpr std::size_t bins = 128;
+  constexpr auto bytes = bins * sizeof(GradientPairInt64);
+  DeviceHistogramStorage hist;
+  hist.Reset(bins, 2, 6 * bytes);
+  hist.AllocateHistograms(&ctx, {0, 1});
+  auto* first = hist.GetNodeHistogram(0).data();
+  hist.Retain(0, 3);
+  hist.Retain(1, 1);
+  ASSERT_EQ(hist.PrepareBatch(2), 2);
+  hist.AllocateHistograms(&ctx, {2, 3, 4, 5});
+  auto* batch = hist.GetNodeHistogram(2).data();
+  ASSERT_EQ(hist.GetNodeHistogram(5).data(), batch + 3 * bins);
+  hist.Release(0);
+  hist.Retain(2, 4);
+  hist.Retain(3, 2);
+  hist.Release(4);
+  hist.Release(5);
+  ASSERT_FALSE(hist.HistogramExists(1));  // The lower-priority queued leaf was evicted.
+  ASSERT_EQ(hist.PrepareBatch(1), 1);
+  hist.AllocateHistograms(&ctx, {6, 7});
+  ASSERT_EQ(hist.GetNodeHistogram(6).data(), first);  // Reuse the two coalesced slots.
+  ASSERT_EQ(hist.GetNodeHistogram(2).data(), batch);  // A queued parent did not move.
+  hist.Reset(bins, 2, 6 * bytes);
+  ASSERT_FALSE(hist.HistogramExists(2));
+  ASSERT_EQ(hist.PrepareBatch(3), 3);
+  hist.AllocateHistograms(&ctx, {0, 1, 2, 3, 4, 5});  // Combine the empty blocks.
+  ASSERT_EQ(hist.GetNodeHistogram(5).data(), hist.GetNodeHistogram(0).data() + 5 * bins);
+
+  // With no free slots, make a contiguous child batch and preserve the next two parents.
+  hist.Reset(bins, 6, 6 * bytes);
+  hist.AllocateHistograms(&ctx, {0, 1, 2, 3, 4, 5});
+  for (bst_node_t i = 0; i < 6; ++i) {
+    hist.Retain(i, 0);
   }
-  ASSERT_EQ(histogram.Data().size(), kStopGrowing);
-  histogram.Reset(kNBins, kNNodes);
-
-  // Use allocated memory but do not erase nidx_map.
-  for (int i = 0; i < kNNodes; ++i) {
-    histogram.AllocateHistograms(&ctx, {i});
-  }
-  for (int i = 0; i < kNNodes; ++i) {
-    ASSERT_TRUE(histogram.HistogramExists(i));
-  }
-
-  // Add two new nodes
-  histogram.AllocateHistograms(&ctx, {kNNodes});
-  histogram.AllocateHistograms(&ctx, {kNNodes + 1});
-
-  // Old cached nodes should still exist
-  for (int i = 0; i < kNNodes; ++i) {
-    ASSERT_TRUE(histogram.HistogramExists(i));
-  }
-
-  // Should be deleted
-  ASSERT_FALSE(histogram.HistogramExists(kNNodes));
-  // Most recent node should exist
-  ASSERT_TRUE(histogram.HistogramExists(kNNodes + 1));
-
-  // Add same node again - should fail
-  EXPECT_ANY_THROW(histogram.AllocateHistograms(&ctx, {kNNodes + 1}););
+  ASSERT_EQ(hist.PrepareBatch(3), 2);
+  hist.AllocateHistograms(&ctx, {6, 7, 8, 9});
+  ASSERT_TRUE(hist.HistogramExists(0));
+  ASSERT_TRUE(hist.HistogramExists(1));
+  ASSERT_FALSE(hist.HistogramExists(2));
 }
 
 TEST(Histogram, SubtractionTrick) {
@@ -100,7 +103,7 @@ TEST(Histogram, SubtractionTrick) {
   bst_bin_t n_bins = 16;
 
   DeviceHistogramBuilder histogram;
-  // Only the root is cached, the other nodes are in the overflow buffer.
+  // Retain at most one queued leaf between batches.
   histogram.Reset(&ctx, /*max_cached_hist_nodes=*/1, n_bins, false);
   histogram.AllocateHistograms(&ctx, {0});
   histogram.AllocateHistograms(&ctx, {1}, {2});
@@ -122,13 +125,16 @@ TEST(Histogram, SubtractionTrick) {
     ASSERT_EQ(v, (GradientPairInt64{7, 16}));
   }
 
-  // Allocating the next level clears the overflow buffer, the parents are no longer available.
+  // Recycle the consumed parent and retain only the higher-priority child.
+  histogram.Release(0);
+  histogram.Retain(1, 2);
+  histogram.Retain(2, 1);
   histogram.AllocateHistograms(&ctx, {3, 5}, {4, 6});
   std::vector<GPUExpandEntry> candidates(2);
   candidates[0].nidx = 1;
   candidates[1].nidx = 2;
   need_build = histogram.SubtractHist(&ctx, candidates, {3, 5}, {4, 6});
-  ASSERT_EQ(need_build, (std::vector<bst_node_t>{4, 6}));
+  ASSERT_EQ(need_build, (std::vector<bst_node_t>{6}));
 }
 
 TEST(Histogram, ZeroOnAllocate) {

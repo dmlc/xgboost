@@ -82,6 +82,10 @@ class Driver {
   }
   void Push(ExpandEntryT const& e) { queue_.push(e); }
 
+  [[nodiscard]] bool IsValid(ExpandEntryT const& entry) const {
+    return IsValidExpandEntry(entry, param_, num_leaves_);
+  }
+
   bool IsEmpty() { return queue_.empty(); }
 
   // Can a child of this entry still be expanded?
@@ -108,7 +112,7 @@ class Driver {
       ExpandEntryT e = queue_.top();
       queue_.pop();
 
-      if (IsValidExpandEntry(e, param_, num_leaves_)) {
+      if (this->IsValid(e)) {
         num_leaves_++;
         return {e};
       } else {
@@ -122,7 +126,7 @@ class Driver {
       int level = e.depth;
       while (e.depth == level && !queue_.empty() && result.size() < max_node_batch_size_) {
         queue_.pop();
-        if (IsValidExpandEntry(e, param_, num_leaves_)) {
+        if (this->IsValid(e)) {
           num_leaves_++;
           result.emplace_back(e);
         }

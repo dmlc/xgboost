@@ -45,6 +45,53 @@ namespace xgboost::tree::cuda_impl {
 inline constexpr std::size_t kMaxNodeBatchSize = 1024;
 using xgboost::cuda_impl::StaticBatch;
 
+// Keep the driver's logical group intact (including its leaf count and feature sampling
+// order). Only partition, build, reduce and evaluate as many children as fit at once.
+template <typename CanExpand, typename Evaluate>
+void EvaluateChildBatches(std::vector<GPUExpandEntry> const& expanded, bool loss_guide,
+                          Driver<GPUExpandEntry>* driver, DeviceHistogramBuilder* histogram,
+                          CanExpand can_expand, Evaluate evaluate) {
+  std::size_t remaining = 0;
+  for (auto const& node : expanded) {
+    if (can_expand(node)) {
+      ++remaining;
+    } else {
+      histogram->Release(node.nidx);
+    }
+  }
+  auto begin = expanded.cbegin();
+  while (begin != expanded.cend()) {
+    auto limit = histogram->PrepareBatch(remaining);
+    std::vector<GPUExpandEntry> parents;
+    auto end = begin;
+    for (; end != expanded.cend(); ++end) {
+      if (can_expand(*end)) {
+        if (parents.size() == limit) {
+          break;
+        }
+        parents.push_back(*end);
+      }
+    }
+
+    auto children = begin == expanded.cbegin() && end == expanded.cend()
+                        ? evaluate(expanded, parents)
+                        : evaluate(std::vector<GPUExpandEntry>{begin, end}, parents);
+    for (auto const& parent : parents) {
+      histogram->Release(parent.nidx);
+    }
+    for (auto const& child : children) {
+      if (driver->IsValid(child) && can_expand(child)) {
+        histogram->Retain(child.nidx, loss_guide ? child.GetLossChange() : 0.0f);
+      } else {
+        histogram->Release(child.nidx);
+      }
+    }
+    driver->Push(children.begin(), children.end());
+    remaining -= parents.size();
+    begin = end;
+  }
+}
+
 inline BatchParam HistBatch(TrainParam const& param) {
   auto p = BatchParam{param.max_bin, TrainParam::DftSparseThreshold()};
   p.prefetch_copy = true;
@@ -319,7 +366,7 @@ class MultiTargetHistMaker {
     CHECK_LT(n_total_bins, std::numeric_limits<bst_bin_t>::max())
         << "Too many histogram bins: n_total_bins = total_bins * n_targets";
     histogram_.Reset(this->ctx_, this->hist_param_->MaxCachedHistNodes(ctx_->Device()),
-                     cuts_->TotalBins() * n_split_targets, force_global);
+                     n_total_bins, force_global);
   }
 
   [[nodiscard]] GPUExpandEntry InitRoot(DMatrix* p_fmat, RegTree* p_tree) {
@@ -641,21 +688,15 @@ class MultiTargetHistMaker {
     auto expand_set = driver.Pop();
     while (!expand_set.empty()) {
       this->ApplySplit(expand_set, p_tree);
-      // Get the candidates we are allowed to expand further
-      // e.g. We do not bother further processing nodes whose children are beyond max depth
-      std::vector<GPUExpandEntry> valid_candidates;
-      std::copy_if(expand_set.begin(), expand_set.end(), std::back_inserter(valid_candidates),
-                   [&](auto const& e) { return driver.IsChildValid(e); });
-
-      // Allocate children nodes.
-      auto new_candidates = pinned_.GetSpan(valid_candidates.size() * 2, GPUExpandEntry{});
-
-      this->PartitionAndBuildHist(p_fmat, expand_set, valid_candidates, p_tree);
-
-      this->EvaluateSplits(p_fmat, *p_tree, valid_candidates, new_candidates);
-
-      driver.Push(new_candidates.begin(), new_candidates.end());
-
+      EvaluateChildBatches(
+          expand_set, param_.grow_policy == TrainParam::kLossGuide, &driver, &histogram_,
+          [&](auto const& e) { return driver.IsChildValid(e); },
+          [&](auto const& expanded, auto const& parents) {
+            auto children = pinned_.GetSpan(parents.size() * 2, GPUExpandEntry{});
+            this->PartitionAndBuildHist(p_fmat, expanded, parents, p_tree);
+            this->EvaluateSplits(p_fmat, *p_tree, parents, children);
+            return children;
+          });
       expand_set = driver.Pop();
     }
 
