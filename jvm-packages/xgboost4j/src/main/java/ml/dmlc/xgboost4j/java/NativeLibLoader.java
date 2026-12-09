@@ -181,9 +181,8 @@ class NativeLibLoader {
               logger.error("You may need to install 'vcomp140.dll' or 'libgomp-1.dll'");
               break;
             case MACOS:
-              logger.error(failureMessageIncludingOpenMPHint);
-              logger.error("You may need to install 'libomp.dylib', via `brew install libomp` " +
-                  "or similar");
+              logger.error("Failed to load " + libName + " for platform " +
+                  getPlatformFor(os, arch));
               break;
             case LINUX:
               logger.error(failureMessageIncludingOpenMPHint);

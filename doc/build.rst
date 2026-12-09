@@ -72,13 +72,9 @@ After obtaining the source code, one builds XGBoost by running CMake:
 The same command applies for both Unix-like systems and Windows. After running the
 build, one should see a shared object under the ``xgboost/lib`` directory.
 
-- Building on MacOS
+- Building on macOS
 
-  On MacOS, one needs to obtain ``libomp`` from `Homebrew <https://brew.sh/>`_ first:
-
-  .. code-block:: bash
-
-    brew install libomp
+  XGBoost uses the built-in thread pool for parallel execution instead of OpenMP: ``-DUSE_OPENMP=OFF -DUSE_THREADPOOL=ON``.
 
 - Visual Studio
 
@@ -191,9 +187,8 @@ install the package from source:
   - ``USE_NCCL`` — build with NCCL for distributed GPU training
   - ``USE_DLOPEN_NCCL`` — load NCCL dynamically at runtime
   - ``HIDE_CXX_SYMBOLS`` — hide all C++ symbols in the shared library
-  - ``USE_OPENMP`` — build with OpenMP (defaults to ON)
-  - ``USE_THREADPOOL`` — use the thread pool instead of OpenMP for parallel execution
-    (defaults to OFF). To enable this option, ``USE_OPENMP`` must be set to ``OFF``.
+  - ``USE_OPENMP`` — build with OpenMP (enabled by default on other platforms and unsupported on macOS)
+  - ``USE_THREADPOOL`` — use the built-in thread pool for parallel execution (defaults to ON on macOS and OFF elsewhere). The two options are mutually exclusive.
 
   .. note:: Verbose flag recommended
 
@@ -277,6 +272,8 @@ simplest way to install the R package after obtaining the source code is:
   cd R-package
   R CMD INSTALL .
 
+The R package uses the built-in thread pool whenever OpenMP is disabled.
+
 Use the environment variable ``CMAKE_BUILD_PARALLEL_LEVEL=$(nproc)`` if you want to speed
 up the build. As an alternative, the package can also be loaded through
 ``devtools::load_all()`` from the same subfolder ``R-package`` in the repository's root,
@@ -358,10 +355,8 @@ If you want to use XGBoost4J-Spark, replace ``xgboost4j`` with ``xgboost4j-spark
 Additional System-dependent Features
 ====================================
 
-- OpenMP on MacOS: See :ref:`running_cmake_and_build` for installing ``openmp``. The flag
-  -``mvn -Duse.openmp=OFF`` can be used to disable OpenMP support.
-- GPU support can be enabled by passing an additional flag to maven ``mvn -Duse.cuda=ON
-  install``. See :ref:`build_gpu_support` for more info.
+- macOS builds use the built-in thread pool. On other platforms, pass ``-Duse.openmp=OFF`` to Maven to disable OpenMP.
+- GPU support can be enabled by passing an additional flag to maven ``mvn -Duse.cuda=ON install``. See :ref:`build_gpu_support` for more info.
 
 **************************
 Building the Documentation
