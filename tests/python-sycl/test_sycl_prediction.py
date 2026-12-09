@@ -92,6 +92,32 @@ class TestSYCLPredict(unittest.TestCase):
         assert np.allclose(predict0, predict1)
         assert np.allclose(predict0, cpu_predict)
 
+    def test_cache_with_negative_hessian(self):
+        # The SYCL updater returns no leaf positions for a group with negative hessian, so
+        # only some groups add the new trees to the prediction cache.
+        n_samples, n_classes = 256, 3
+        X = rng.randn(n_samples, 6).astype(np.float32)
+        for base_margin in [None, rng.randn(n_samples, n_classes).astype(np.float32)]:
+            Xy = xgb.DMatrix(X, base_margin=base_margin)
+            params = {
+                "device": "sycl",
+                "tree_method": "hist",
+                "objective": "multi:softprob",
+                "num_class": n_classes,
+            }
+            booster = xgb.Booster(params, [Xy])
+            for i in range(3):
+                grad = rng.randn(n_samples, n_classes).astype(np.float32)
+                hess = np.ones_like(grad)
+                if i == 1:
+                    hess[:5, 1] = -0.1
+                booster.boost(Xy, i, grad=grad, hess=hess)
+                cached = booster.predict(Xy, output_margin=True)
+                fresh = booster.predict(
+                    xgb.DMatrix(X, base_margin=base_margin), output_margin=True
+                )
+                np.testing.assert_allclose(cached, fresh, rtol=1e-5, atol=1e-6)
+
     @pytest.mark.skipif(**tm.no_sklearn())
     def test_sklearn(self):
         m, n = 15000, 14

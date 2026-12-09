@@ -314,17 +314,24 @@ void GBTree::DoBoost(std::shared_ptr<DMatrix> p_fmat, GradientContainer* in_gpai
     GradientContainer tmp;
     tmp.gpair = linalg::Matrix<GradientPair>{
         {in_gpair->gpair.Shape(0), static_cast<std::size_t>(1ul)}, ctx_->Device()};
-    bool cache_updated{true};
+    bool all_updated{true};
+    bool any_updated{false};
     for (bst_target_t gid = 0; gid < n_groups; ++gid) {
       CopyGradient(ctx_, &in_gpair->gpair, gid, &tmp.gpair);
       TreesOneGroup ret;
       BoostNewTrees(&tmp, p_fmat.get(), gid, &node_position_, &ret);
       auto v_predt = out.Slice(linalg::All(), linalg::Range(gid, gid + 1));
-      cache_updated = predict_from_node_positions(node_position_, ret, v_predt) && cache_updated;
+      bool const updated = predict_from_node_positions(node_position_, ret, v_predt);
+      all_updated = all_updated && updated;
+      any_updated = any_updated || updated;
       new_trees.push_back(std::move(ret));
     }
-    if (cache_updated) {
+    if (all_updated) {
       predt->Update(1);
+    } else if (any_updated) {
+      // Only some groups have the new trees in the cache (the SYCL updater returns no leaf
+      // positions for a group with negative hessian). Rebuild the cache at the next prediction.
+      predt->version = 0;
     }
   }
 
