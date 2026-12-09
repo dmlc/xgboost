@@ -293,8 +293,10 @@ Parameters for Non-Exact Tree Methods
 
   On GPU, the default caches up to 4096 nodes and targets 2 GiB of cached histograms,
   based on the total number of bins and split targets. At least one node can be cached.
-  Active batches and temporary allocations can use additional memory. An explicit value
-  overrides the automatic node limit.
+  A batch that does not fit in the cache uses a separate overflow buffer. Its capacity
+  grows to fit the largest such batch and is reused for smaller batches. This buffer
+  and temporary allocations can use additional GPU memory. An explicit value overrides
+  the automatic node limit.
 
   .. versionadded:: 2.0.0
 

@@ -96,8 +96,7 @@ class DeviceHistogramStorage {
   std::map<int, size_t> nidx_map_;
   // Large buffer caching histograms. Histograms are zeroed when allocated, not on reset.
   dh::device_vector<typename GradientSumT::ValueT> data_;
-  // If we run out of storage allocate one histogram at a time in overflow. Not cached,
-  // overwritten when a new histogram is requested
+  // Reusable scratch space for a batch that does not fit in the persistent cache.
   dh::device_vector<typename GradientSumT::ValueT> overflow_;
   std::map<int, size_t> overflow_nidx_map_;
   // The total number of bins across all features and targets
@@ -121,6 +120,7 @@ class DeviceHistogramStorage {
     return nidx_map_.find(nidx) != nidx_map_.cend() ||
            overflow_nidx_map_.find(nidx) != overflow_nidx_map_.cend();
   }
+  [[nodiscard]] std::size_t OverflowCapacity() const { return overflow_.capacity(); }
   [[nodiscard]] int Bins() const { return n_total_bins_; }
   [[nodiscard]] size_t HistogramSize() const { return n_total_bins_ * kNumItemsInGradientSum; }
   dh::device_vector<typename GradientSumT::ValueT>& Data() { return data_; }
@@ -136,10 +136,13 @@ class DeviceHistogramStorage {
     CHECK_GT(n_total_bins_, 0);
     // Keep the entire batch contiguous for AllReduceHist.
     if (n_nodes > max_cached_nodes_) {
-      // Use overflow
-      // Delete previous entries
       overflow_nidx_map_.clear();
-      overflow_.resize(HistogramSize() * new_nidxs.size());
+      auto batch_size = HistogramSize() * new_nidxs.size();
+      if (batch_size > overflow_.capacity()) {
+        // Discard the obsolete batch before growing to avoid copying it or doubling its capacity.
+        decltype(overflow_){}.swap(overflow_);
+      }
+      overflow_.resize(batch_size);
       // Zero memory
       auto d_data = overflow_.data().get();
       dh::LaunchN(overflow_.size(), ctx->CUDACtx()->Stream(),

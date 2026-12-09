@@ -89,6 +89,20 @@ TEST(Histogram, BatchCrossesCacheLimit) {
   ASSERT_FALSE(histogram.HistogramExists(3));
 }
 
+TEST(Histogram, OverflowCapacity) {
+  auto ctx = MakeCUDACtx(0);
+  DeviceHistogramStorage histogram;
+  histogram.Reset(128, 1);
+  histogram.AllocateHistograms(&ctx, {0});
+  histogram.AllocateHistograms(&ctx, {1, 2});
+  histogram.AllocateHistograms(&ctx, {3, 4, 5});
+  ASSERT_EQ(histogram.OverflowCapacity(), 3 * histogram.HistogramSize());
+  histogram.AllocateHistograms(&ctx, {6, 7});
+  ASSERT_EQ(histogram.OverflowCapacity(), 3 * histogram.HistogramSize());
+  ASSERT_FALSE(histogram.HistogramExists(3));
+  ASSERT_TRUE(histogram.HistogramExists(0));
+}
+
 TEST(Histogram, DeviceHistogramStorage) {
   // Ensures that node allocates correctly after reaching `kStopGrowingSize`.
   auto ctx = MakeCUDACtx(0);
