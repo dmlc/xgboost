@@ -52,10 +52,12 @@ def cmake_config(options: argparse.Namespace) -> dict[str, str]:
     config = DEFAULT_CONFIG.copy()
     use_openmp = options.use_openmp
     if use_openmp == "AUTO":
-        use_openmp = "OFF" if sys.platform == "darwin" else "ON"
+        if sys.platform == "darwin":
+            use_openmp = "OFF"
+            config["USE_THREADPOOL"] = "ON"
+        else:
+            use_openmp = "ON"
     config["USE_OPENMP"] = use_openmp
-    if sys.platform == "darwin" and use_openmp == "AUTO":
-        config["USE_THREADPOOL"] = "ON"
     config["USE_NVTX"] = options.use_nvtx
     config["PLUGIN_RMM"] = options.plugin_rmm
 

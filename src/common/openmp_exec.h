@@ -3,10 +3,6 @@
  */
 #pragma once
 
-#if defined(__APPLE__) && defined(_OPENMP)
-#error "OpenMP support has been removed on macOS. Remove OpenMP compiler flags."
-#endif
-
 #include <dmlc/common.h>  // for OMPException
 #include <dmlc/omp.h>     // for omp_get_thread_num, omp_get_max_threads, omp_in_parallel
 
