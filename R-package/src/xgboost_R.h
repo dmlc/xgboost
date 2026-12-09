@@ -86,7 +86,7 @@ XGB_DLL SEXP XGDMatrixCreateFromDF_R(SEXP df, SEXP missing, SEXP n_threads);
  * \param indptr pointer to column headers
  * \param indices row indices
  * \param data content of the data
- * \param num_row numer of rows (when it's set to 0, then guess from data)
+ * \param num_row number of rows (when it's set to 0, then guess from data)
  * \param missing which value to represent missing value
  * \param n_threads Number of threads used to construct DMatrix from csc matrix.
  * \return created dmatrix
@@ -99,7 +99,7 @@ XGB_DLL SEXP XGDMatrixCreateFromCSC_R(SEXP indptr, SEXP indices, SEXP data, SEXP
  * \param indptr pointer to row headers
  * \param indices column indices
  * \param data content of the data
- * \param num_col numer of columns (when it's set to 0, then guess from data)
+ * \param num_col number of columns (when it's set to 0, then guess from data)
  * \param missing which value to represent missing value
  * \param n_threads Number of threads used to construct DMatrix from csr matrix.
  * \return created dmatrix
@@ -471,7 +471,7 @@ XGB_DLL SEXP XGBoosterSaveModelToRaw_R(SEXP handle, SEXP json_config);
 
 XGB_DLL SEXP XGBoosterSaveJsonConfig_R(SEXP handle);
 /*!
- * \brief Load the JSON string returnd by XGBoosterSaveJsonConfig_R
+ * \brief Load the JSON string returned by XGBoosterSaveJsonConfig_R
  * \param handle handle
  * \param value JSON string
  * \return R_NilValue
@@ -529,7 +529,7 @@ XGB_DLL SEXP XGBoosterGetAttrNames_R(SEXP handle);
  * \brief Get feature scores from the model.
  * \param json_config See `XGBoosterFeatureScore` in xgboost c_api.h
  * \return A vector with the first element as feature names, second element as shape of
- *         feature scores and thrid element as feature scores.
+ *         feature scores and third element as feature scores.
  */
 XGB_DLL SEXP XGBoosterFeatureScore_R(SEXP handle, SEXP json_config);
 

@@ -1,244 +1,214 @@
 /**
  * Copyright 2020-2026, XGBoost Contributors
+ *
+ * @brief Split evaluation shared by the scalar and the vector leaf GPU trees.
  */
 #ifndef EVALUATE_SPLITS_CUH_
 #define EVALUATE_SPLITS_CUH_
-#include <xgboost/span.h>
 
-#include "../../common/categorical.h"
-#include "../../common/cuda_pinned_allocator.h"
-#include "../../common/cuda_stream.h"       // for Stream
-#include "../../common/device_helpers.cuh"  // for WarpThreads
-#include "../split_evaluator.h"
-#include "../updater_gpu_common.cuh"  // for DeviceSplitCandidate
-#include "expand_entry.cuh"
-#include "quantiser.cuh"  // for GradientQuantiser
+#include <algorithm>  // for max
+#include <cstddef>    // for size_t
+#include <cstdint>    // for uint32_t
+#include <memory>     // for unique_ptr
+#include <vector>     // for vector
+
+#include "../../common/categorical.h"            // for IsCat
+#include "../../common/cuda_pinned_allocator.h"  // for PinnedAllocator
+#include "../../common/device_helpers.cuh"       // for PinnedMemory
+#include "../../common/device_vector.cuh"        // for DeviceUVector, CachingDeviceUVector
+#include "../split_evaluator.h"                  // for TreeEvaluator, EvalParam
+#include "expand_entry.cuh"                      // for GPUExpandEntry
+#include "quantiser.cuh"                         // for GradientQuantiser
+#include "xgboost/base.h"                        // for GradientPairInt64
+#include "xgboost/context.h"                     // for Context
+#include "xgboost/span.h"                        // for Span
 
 namespace xgboost {
-namespace common {
-class HistogramCuts;
-}
+class RegTree;
 
 namespace tree {
-// Butterfly all-reduce within a warp. Every lane receives the full sum.
-XGBOOST_DEV_INLINE
-GradientPairInt64 WarpSum(GradientPairInt64 v) {
-  for (std::int32_t offset = dh::WarpThreads() / 2; offset > 0; offset >>= 1) {
-    auto g = __shfl_xor_sync(dh::WarpFullMask(), v.GetQuantisedGrad(), offset);
-    auto h = __shfl_xor_sync(dh::WarpFullMask(), v.GetQuantisedHess(), offset);
-    v += GradientPairInt64{g, h};
-  }
-  return v;
-}
-
-// Inputs specific to each node
+// Input for evaluation kernel for each tree node.
 struct EvaluateSplitInputs {
   bst_node_t nidx;
   bst_node_t depth;
-  GradientPairInt64 parent_sum;
-  common::Span<const bst_feature_t> feature_set;
-  common::Span<const GradientPairInt64> gradient_histogram;
-};
-
-// Inputs necessary for all nodes
-struct EvaluateSplitSharedInputs {
-  EvalParam param;
-  GradientQuantiser rounding;
-  common::Span<FeatureType const> feature_types;
-  common::Span<const uint32_t> feature_segments;
-  common::Span<const float> feature_values;
-  bool is_dense;
-  [[nodiscard]] XGBOOST_DEVICE auto Features() const { return feature_segments.size() - 1; }
-  [[nodiscard]] XGBOOST_DEVICE bool IsCategorical(bst_feature_t fidx) const {
-    return common::IsCat(this->feature_types, fidx);
-  }
-  [[nodiscard]] XGBOOST_DEVICE std::uint32_t FeatureBins(bst_feature_t fidx) const {
-    return feature_segments[fidx + 1] - feature_segments[fidx];
-  }
-  // Whether the feature uses a sort-based partition split.
-  [[nodiscard]] XGBOOST_DEVICE bool IsPartition(bst_feature_t fidx) const {
-    return this->IsCategorical(fidx) &&
-           !common::UseOneHot(this->FeatureBins(fidx), this->param.max_cat_to_onehot);
-  }
-};
-
-// Used to return internal storage regions for categoricals
-// Usable on device
-struct CatAccessor {
-  common::Span<common::CatBitField::value_type> cat_storage;
-  std::size_t node_categorical_storage_size;
-  XGBOOST_DEVICE common::Span<common::CatBitField::value_type> GetNodeCatStorage(bst_node_t nidx) {
-    return this->cat_storage.subspan(nidx * this->node_categorical_storage_size,
-                                     this->node_categorical_storage_size);
-  }
-};
-
-class GPUHistEvaluator {
-  using CatST = common::CatBitField::value_type;  // categorical storage type
-  // use pinned memory to stage the categories, used for sort based splits.
-  using Alloc = xgboost::common::cuda_impl::PinnedAllocator<CatST>;
-
- private:
-  TreeEvaluator tree_evaluator_;
-  // storage for categories for each node, used for sort based splits.
-  dh::device_vector<CatST> split_cats_;
-  // host storage for categories for each node, used for sort based splits.
-  std::vector<CatST, Alloc> h_split_cats_;
-  // stream for copying categories from device back to host for expanding the decision tree.
-  curt::Stream copy_stream_;
-  // storage for sorted index of feature histogram, used for sort based splits.
-  dh::device_vector<bst_bin_t> sorted_idx_;
-  // Feature index for each bin. Empty when no feature needs partition-based evaluation.
-  dh::device_vector<bst_feature_t> feature_idx_;
-  // Training param used for evaluation
-  TrainParam param_;
-  bool has_categoricals_ = false;
-  // Number of elements of categorical storage type
-  // needed to hold categoricals for a single mode
-  std::size_t node_categorical_storage_size_ = 0;
-  DeviceOrd device_;
-
-  // Copy the categories from device to host asynchronously.
-  void CopyToHost(const std::vector<bst_node_t> &nidx);
-
-  /**
-   * \brief Get host category storage of nidx for internal calculation.
-   */
-  auto HostCatStorage(const std::vector<bst_node_t> &nidx) {
-    if (!has_categoricals_) return CatAccessor{};
-    auto max_nidx = *std::max_element(nidx.begin(), nidx.end());
-    std::size_t min_size = (max_nidx + 2) * node_categorical_storage_size_;
-    if (h_split_cats_.size() < min_size) {
-      h_split_cats_.resize(min_size);
-    }
-    return CatAccessor{{h_split_cats_.data(), h_split_cats_.size()},
-                       node_categorical_storage_size_};
-  }
-
-  /**
-   * @brief Get device category storage of nidx for internal calculation.
-   */
-  auto DeviceCatStorage(const std::vector<bst_node_t> &nidx) {
-    if (!has_categoricals_) return CatAccessor{};
-    auto max_nidx = *std::max_element(nidx.begin(), nidx.end());
-    std::size_t min_size = (max_nidx + 2) * node_categorical_storage_size_;
-    if (split_cats_.size() < min_size) {
-      split_cats_.resize(min_size);
-    }
-    return CatAccessor{dh::ToSpan(split_cats_), node_categorical_storage_size_};
-  }
-
- public:
-  GPUHistEvaluator(TrainParam const &param, bst_feature_t n_features, DeviceOrd device)
-      : tree_evaluator_{param, n_features, device, 1u}, param_{param} {}
-  /**
-   * \brief Reset the evaluator, should be called before any use.
-   */
-  void Reset(Context const *ctx, common::HistogramCuts const &cuts,
-             common::Span<FeatureType const> ft, bst_feature_t n_features, TrainParam const &param);
-
-  /**
-   * \brief Get host category storage for nidx.  Different from the internal version, this
-   *        returns strictly 1 node.
-   */
-  [[nodiscard]] common::Span<CatST const> GetHostNodeCats(bst_node_t nidx) const {
-    copy_stream_.View().Sync();
-    auto cats_out = common::Span<CatST const>{h_split_cats_}.subspan(
-        nidx * node_categorical_storage_size_, node_categorical_storage_size_);
-    return cats_out;
-  }
-
-  [[nodiscard]] auto GetDeviceNodeCats(bst_node_t nidx) {
-    if (has_categoricals_) {
-      copy_stream_.View().Sync();
-      CatAccessor accessor = {dh::ToSpan(split_cats_), node_categorical_storage_size_};
-      return common::KCatBitField{accessor.GetNodeCatStorage(nidx)};
-    } else {
-      return common::KCatBitField{};
-    }
-  }
-  /**
-   * \brief Add a split to the internal tree evaluator.
-   */
-  void ApplyTreeSplit(GPUExpandEntry const &candidate, RegTree *p_tree) {
-    auto &tree = *p_tree;
-    // Set up child constraints
-    auto left_child = tree[candidate.nidx].LeftChild();
-    auto right_child = tree[candidate.nidx].RightChild();
-    tree_evaluator_.AddSplit(candidate.nidx, left_child, right_child,
-                             tree[candidate.nidx].SplitIndex(), candidate.left_weight,
-                             candidate.right_weight);
-  }
-
-  auto GetEvaluator() { return tree_evaluator_.GetEvaluator<EvalParam>(); }
-  /**
-   * \brief Sort the histogram based on output to obtain contiguous partitions.
-   */
-  common::Span<bst_bin_t const> SortHistogram(Context const *ctx,
-                                              common::Span<EvaluateSplitInputs const> d_inputs,
-                                              EvaluateSplitSharedInputs const &shared_inputs);
-
-  // impl of evaluate splits, contains CUDA kernels so it's public
-  void LaunchEvaluateSplits(Context const *ctx, bst_feature_t max_active_features,
-                            common::Span<const EvaluateSplitInputs> d_inputs,
-                            EvaluateSplitSharedInputs shared_inputs,
-                            TreeEvaluator::SplitEvaluator<EvalParam> evaluator,
-                            common::Span<DeviceSplitCandidate> out_splits);
-  /**
-   * \brief Evaluate splits for left and right nodes.
-   */
-  void EvaluateSplits(Context const *ctx, const std::vector<bst_node_t> &nidx,
-                      bst_feature_t max_active_features,
-                      common::Span<const EvaluateSplitInputs> d_inputs,
-                      EvaluateSplitSharedInputs shared_inputs,
-                      common::Span<GPUExpandEntry> out_splits);
-  /**
-   * \brief Evaluate splits for root node.
-   */
-  GPUExpandEntry EvaluateSingleSplit(Context const *ctx, EvaluateSplitInputs input,
-                                     EvaluateSplitSharedInputs shared_inputs);
-};
-
-// Input for evaluation kernel for each tree node.
-struct MultiEvaluateSplitInputs {
-  bst_node_t nidx;
-  bst_node_t depth;
+  // len == n_targets
   common::Span<GradientPairInt64 const> parent_sum;
   common::Span<bst_feature_t const> feature_set;
+  // Shape: [n_targets, n_total_bins_per_target]
   common::Span<GradientPairInt64 const> histogram;
 };
 
 // Input for evaluation kernel that can be shared by multiple tree nodes.
-struct MultiEvaluateSplitSharedInputs {
+struct EvaluateSplitSharedInputs {
   // len == n_targets
   common::Span<GradientQuantiser const> roundings;
   // cut pointers
   common::Span<std::uint32_t const> feature_segments;
   // cut values
-  float const *feature_values;
+  float const* feature_values;
   common::Span<FeatureType const> feature_types;
   // Number of bit-field storage elements required for one categorical split.
   std::size_t cat_storage_size{0};
   // Number of histogram bins for one target, across all features.
-  bst_bin_t n_total_bins_per_tar;
+  bst_bin_t n_total_bins_per_target;
   bst_feature_t max_active_feature;
   EvalParam param;
-
-  // Used for testing
-  enum OnePass {
-    kNone,      // normal
-    kForward,   // only perform the forward pass
-    kBackward,  // only perform the backward pass
-  } one_pass{kNone};
+  bool is_dense{false};
 
   [[nodiscard]] XGBOOST_DEVICE bst_target_t Targets() const { return roundings.size(); }
-  [[nodiscard]] XGBOOST_DEVICE bst_feature_t Features() const {
-    return this->feature_segments.size() - 1;
-  }
   [[nodiscard]] XGBOOST_DEVICE bool IsCategorical(bst_feature_t fidx) const {
     return common::IsCat(this->feature_types, fidx);
   }
+  [[nodiscard]] XGBOOST_DEVICE bst_bin_t FeatureBins(bst_feature_t fidx) const {
+    return this->feature_segments[fidx + 1] - this->feature_segments[fidx];
+  }
+  [[nodiscard]] XGBOOST_DEVICE SplitKind FeatSplitKind(bst_feature_t fidx) const {
+    if (!this->IsCategorical(fidx)) {
+      return SplitKind::kNumerical;
+    }
+    return common::UseOneHot(this->FeatureBins(fidx), this->param.max_cat_to_onehot)
+               ? SplitKind::kOneHot
+               : SplitKind::kPartition;
+  }
 };
+
+/** @brief Evaluator for both scalar and vector leaves. */
+class GPUHistEvaluator {
+ public:
+  // Split applied to the tree, with the IDs of the new children.
+  struct NodeSplit {
+    bst_node_t nidx;
+    bst_node_t left_nidx;
+    bst_node_t right_nidx;
+    bst_feature_t fidx;
+    DefaultDirection dir;
+  };
+
+  /** @brief Buffer to access node weights indexed by node id. */
+  struct NodeWeightBuffer {
+    // * 3 because of base, left, right weights per node.
+    constexpr static std::size_t kWeightsPerNode = 3;
+
+    common::Span<float> weights;
+    bst_target_t n_targets;
+
+    // Get the base weight buffer for a node
+    [[nodiscard]] XGBOOST_DEVICE common::Span<float> Base(bst_node_t nidx) const {
+      return weights.subspan(nidx * n_targets * kWeightsPerNode, n_targets);
+    }
+    // Get the left child weight buffer for a node
+    [[nodiscard]] XGBOOST_DEVICE common::Span<float> Left(bst_node_t nidx) const {
+      return weights.subspan(nidx * n_targets * kWeightsPerNode + n_targets, n_targets);
+    }
+    // Get the right child weight buffer for a node
+    [[nodiscard]] XGBOOST_DEVICE common::Span<float> Right(bst_node_t nidx) const {
+      return weights.subspan(nidx * n_targets * kWeightsPerNode + n_targets * 2, n_targets);
+    }
+  };
+
+ private:
+  using CatAlloc = common::cuda_impl::PinnedAllocator<CatWordT>;
+
+  [[nodiscard]] bst_target_t Targets() const { return this->tree_evaluator_->Targets(); }
+
+  std::unique_ptr<TreeEvaluator> tree_evaluator_{nullptr};
+  // The caller synchronizes the stream after ApplyTreeSplit before the buffers are reused.
+  dh::PinnedMemory h_splits_;
+  dh::CachingDeviceUVector<NodeSplit> d_splits_;
+  // Persistent buffer for node weights, indexed by node id.
+  dh::DeviceUVector<float> node_weights_;
+  // Evaluation workspace, indexed by (node in batch, sampled feature, target).
+  dh::DeviceUVector<GradientPairInt64> scan_sums_;
+  // Buffer for node gradient sums. Nodes stored in this buffer are valid nodes (exist in
+  // the output tree) instead of candidates. Shape: [n_nodes, n_targets]
+  dh::DeviceUVector<GradientPairInt64> node_sums_;
+  // Buffer for gradient sums of the child without missing values, indexed by parent node ID. This
+  // buffer is needed because we don't have the child node index during evaluation, which
+  // is only available after applying split to the tree.
+  dh::DeviceUVector<GradientPairInt64> split_sums_;
+  // Category bit fields for evaluated nodes, indexed by node id. They must remain valid
+  // while candidates are waiting in the loss-guide queue.
+  dh::DeviceUVector<CatWordT> split_cats_;
+  std::size_t node_cat_storage_size_{0};
+  // Host copies of node weights and categories for the scalar tree.
+  std::vector<float> h_node_weights_;
+  std::vector<CatWordT, CatAlloc> h_split_cats_;
+  // Node-local bin indices sorted by the category score, used by partition-based splits.
+  dh::DeviceUVector<bst_bin_t> sorted_idx_;
+  // Feature index for each bin. Empty when no feature needs partition-based evaluation.
+  dh::DeviceUVector<bst_feature_t> feature_idx_;
+
+  // Grow a buffer indexed by node ID to hold up to max_nidx. The size is at least doubled to
+  // amortize the allocation for the loss-guide policy, which adds a few nodes at a time.
+  template <typename T>
+  static void Grow(dh::DeviceUVector<T>* vec, bst_node_t max_nidx, std::size_t n_per_node) {
+    auto required = static_cast<std::size_t>(max_nidx + 1) * n_per_node;
+    if (vec->size() < required) {
+      // Both growth and host transfers can copy slots for unevaluated nodes.
+      vec->resize(std::max(required, vec->size() * 2), T{});
+    }
+  }
+
+ public:
+  // Only the bin ranges for partition-based features contain sorted indices.
+  common::Span<bst_bin_t const> SortHistogram(Context const* ctx,
+                                              common::Span<EvaluateSplitInputs const> d_inputs,
+                                              EvaluateSplitSharedInputs const& shared_inputs);
+  void Reset(Context const* ctx, common::Span<std::uint32_t const> feature_segments,
+             bst_bin_t n_total_bins, common::Span<FeatureType const> feature_types,
+             bool has_categorical, TrainParam const& param, bst_target_t n_targets);
+
+  [[nodiscard]] auto GetEvaluator() const { return tree_evaluator_->GetEvaluator<EvalParam>(); }
+
+  /**
+   * @brief Evaluate a batch of nodes.
+   *
+   * @param max_nidx Maximum node ID among the nodes being evaluated. Used to allocate
+   *                 weight storage on demand.
+   */
+  void EvaluateSplits(Context const* ctx, common::Span<EvaluateSplitInputs const> d_inputs,
+                      EvaluateSplitSharedInputs const& shared_inputs, bst_node_t max_nidx,
+                      common::Span<GPUExpandEntry> out_splits);
+
+  /**
+   * @brief Allocate storage for node sums up to the given node ID.
+   */
+  void AllocNodeSum(bst_node_t nidx) { Grow(&this->node_sums_, nidx, this->Targets()); }
+  [[nodiscard]] common::Span<GradientPairInt64> GetNodeSum(bst_node_t nidx) {
+    return dh::ToSpan(this->node_sums_).subspan(nidx * this->Targets(), this->Targets());
+  }
+  [[nodiscard]] common::Span<GradientPairInt64 const> GetSplitSum(bst_node_t nidx) const {
+    auto n_targets = this->Targets();
+    return dh::ToSpan(this->split_sums_).subspan(static_cast<std::size_t>(nidx) * n_targets,
+                                                n_targets);
+  }
+  [[nodiscard]] NodeWeightBuffer GetNodeWeights() {
+    return NodeWeightBuffer{dh::ToSpan(this->node_weights_), this->Targets()};
+  }
+  [[nodiscard]] common::Span<CatWordT const> GetNodeCats(bst_node_t nidx) const {
+    return dh::ToSpan(this->split_cats_)
+        .subspan(nidx * this->node_cat_storage_size_, this->node_cat_storage_size_);
+  }
+
+  /**
+   * @brief Copy node weights and categories in [first_nidx, last_nidx] to the host. The
+   *        copy is ordered on the CUDA stream of the context.
+   */
+  void CopyToHost(Context const* ctx, bst_node_t first_nidx, bst_node_t last_nidx);
+  [[nodiscard]] NodeWeightBuffer GetHostNodeWeights() {
+    common::Span<float> weights{this->h_node_weights_.data(), this->h_node_weights_.size()};
+    return NodeWeightBuffer{weights, this->Targets()};
+  }
+  [[nodiscard]] common::Span<CatWordT const> GetHostNodeCats(bst_node_t nidx) const {
+    return common::Span{this->h_split_cats_.data(), this->h_split_cats_.size()}.subspan(
+        nidx * this->node_cat_storage_size_, this->node_cat_storage_size_);
+  }
+
+  // Update the tree evaluator state and track child gradient sums after the tree expansion.
+  void ApplyTreeSplit(Context const* ctx, RegTree const* p_tree,
+                      common::Span<GPUExpandEntry const> h_candidates);
+};
+
 }  // namespace tree
 }  // namespace xgboost
 

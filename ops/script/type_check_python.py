@@ -45,11 +45,16 @@ class TypeCheckPaths:
         "tests/python-gpu/",
         "tests/test_distributed/test_with_dask/",
         "tests/test_distributed/test_with_spark/test_data.py",
+        "tests/test_distributed/test_with_spark/utils.py",
         "tests/test_distributed/test_gpu_with_dask/",
+        "tests/cross-platform/test_cross_platform_model.py",
         # demo
         "demo/dask/",
         "demo/guide-python/",
-        "demo/aft_survival/aft_survival_viz_demo.py",
+        "demo/aft_survival/",
+        "demo/multiclass_classification/train.py",
+        "demo/kaggle-higgs/",
+        "demo/rmm_plugin/",
         # CI
         "ops/",
     )

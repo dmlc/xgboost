@@ -5,6 +5,7 @@ import pytest
 import xgboost as xgb
 from xgboost.testing.interaction_constraints import (
     run_interaction_constraints,
+    run_reconfigure_interaction_constraints,
     training_accuracy,
 )
 
@@ -16,6 +17,10 @@ class TestGPUInteractionConstraints:
 
     def test_hist_multi_interaction_constraints(self) -> None:
         run_interaction_constraints(tree_method="hist", device="cuda", n_targets=3)
+
+    @pytest.mark.parametrize("tree_method", ["hist", "approx"])
+    def test_reconfigure_interaction_constraints(self, tree_method: str) -> None:
+        run_reconfigure_interaction_constraints(tree_method=tree_method, device="cuda")
 
     @pytest.mark.parametrize("strategy", ["one_output_per_tree", "multi_output_tree"])
     def test_sampled_siblings(self, strategy: str) -> None:

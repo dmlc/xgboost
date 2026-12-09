@@ -6,38 +6,59 @@
 #include <thrust/reduce.h>   // for reduce_by_key
 #include <thrust/version.h>  // for THRUST_MAJOR_VERSION
 
-#include <algorithm>  // for copy_if, max, transform
-#include <memory>     // for shared_ptr, unique_ptr
-#include <vector>     // for vector
+#include <algorithm>    // for copy_if, max, min, transform
+#include <limits>       // for numeric_limits
+#include <memory>       // for shared_ptr, unique_ptr
+#include <type_traits>  // for is_trivially_copyable_v
+#include <vector>       // for vector
 
-#include "../collective/aggregator.h"          // for GlobalSum
-#include "../collective/communicator-inl.h"    // for IsDistributed
-#include "../common/categorical.h"             // for CatBitField
-#include "../common/device_helpers.cuh"        // for MakeTransformIterator
-#include "../common/nvtx_utils.h"              // for xgboost_NVTX_FN_RANGE
-#include "../common/random.h"                  // for ColumnSampler
-#include "constraints.cuh"                     // for FeatureInteractionConstraintDevice
-#include "driver.h"                            // for Driver
-#include "gpu_hist/feature_groups.cuh"         // for FeatureGroups
-#include "gpu_hist/histogram.cuh"              // for DeviceHistogramBuilder
-#include "gpu_hist/leaf_sum.cuh"               // for LeafGradSum
-#include "gpu_hist/multi_evaluate_splits.cuh"  // for MultiHistEvaluator
-#include "gpu_hist/row_partitioner.cuh"        // for RowPartitioner
-#include "gpu_hist/sampler.cuh"                // for GradientBasedSampler
-#include "hist/hist_param.h"                   // for HistMakerTrainParam
-#include "sample_position.h"                   // for SamplePosition
-#include "tree_view.h"                         // for MultiTargetTreeView
-#include "xgboost/base.h"                      // for bst_idx_t
-#include "xgboost/collective/result.h"         // for SafeColl
-#include "xgboost/context.h"                   // for Context
-#include "xgboost/gradient.h"                  // for GradientContainer
-#include "xgboost/host_device_vector.h"        // for HostDeviceVector
-#include "xgboost/tree_model.h"                // for RegTree
+#include "../collective/aggregator.h"        // for GlobalSum
+#include "../collective/communicator-inl.h"  // for IsDistributed
+#include "../common/categorical.h"           // for CatBitField
+#include "../common/device_helpers.cuh"      // for MakeTransformIterator
+#include "../common/nvtx_utils.h"            // for xgboost_NVTX_FN_RANGE
+#include "../common/random.h"                // for ColumnSampler
+#include "../data/batch_utils.h"             // for DftPrefetchBatches, StaticBatch
+#include "constraints.cuh"                   // for FeatureInteractionConstraintDevice
+#include "driver.h"                          // for Driver
+#include "gpu_hist/evaluate_splits.cuh"      // for GPUHistEvaluator
+#include "gpu_hist/feature_groups.cuh"       // for FeatureGroups
+#include "gpu_hist/histogram.cuh"            // for DeviceHistogramBuilder
+#include "gpu_hist/leaf_sum.cuh"             // for LeafGradSum
+#include "gpu_hist/row_partitioner.cuh"      // for RowPartitioner
+#include "gpu_hist/sampler.cuh"              // for GradientBasedSampler
+#include "hist/hist_param.h"                 // for HistMakerTrainParam
+#include "param.h"                           // for TrainParam
+#include "sample_position.h"                 // for SamplePosition
+#include "xgboost/base.h"                    // for bst_idx_t
+#include "xgboost/collective/result.h"       // for SafeColl
+#include "xgboost/context.h"                 // for Context
+#include "xgboost/data.h"                    // for BatchParam, DMatrix
+#include "xgboost/gradient.h"                // for GradientContainer
+#include "xgboost/host_device_vector.h"      // for HostDeviceVector
+#include "xgboost/span.h"                    // for Span
+#include "xgboost/task.h"                    // for ObjInfo
+#include "xgboost/tree_model.h"              // for RegTree
 
 namespace xgboost::tree::cuda_impl {
 // Use a large number to handle external memory with deep trees.
 inline constexpr std::size_t kMaxNodeBatchSize = 1024;
 using xgboost::cuda_impl::StaticBatch;
+
+inline BatchParam HistBatch(TrainParam const& param) {
+  auto p = BatchParam{param.max_bin, TrainParam::DftSparseThreshold()};
+  p.prefetch_copy = true;
+  p.n_prefetch_batches = ::xgboost::cuda_impl::DftPrefetchBatches();
+  return p;
+}
+
+inline BatchParam ApproxBatch(TrainParam const& p, common::Span<float const> hess,
+                              ObjInfo const& task) {
+  auto batch = BatchParam{p.max_bin, hess, !task.const_hess};
+  batch.prefetch_copy = true;
+  batch.n_prefetch_batches = ::xgboost::cuda_impl::DftPrefetchBatches();
+  return batch;
+}
 
 template <typename GoLeftOp>
 struct GoLeftWrapperOp {
@@ -59,10 +80,9 @@ struct EncodeOp {
 };
 
 // Some nodes we will manually compute histograms, others we will do by subtraction
-template <typename TreeView, typename ExpandEntry, typename HessComp>
-void AssignNodes(TreeView const& tree, std::vector<ExpandEntry> const& candidates,
-                 common::Span<bst_node_t> nodes_to_build, common::Span<bst_node_t> nodes_to_sub,
-                 HessComp&& compare_hess) {
+inline void AssignNodes(RegTree const& tree, std::vector<GPUExpandEntry> const& candidates,
+                        common::Span<bst_node_t> nodes_to_build,
+                        common::Span<bst_node_t> nodes_to_sub) {
   std::size_t nidx_in_set{0};
   auto p_build_nidx = nodes_to_build.data();
   auto p_sub_nidx = nodes_to_sub.data();
@@ -71,8 +91,7 @@ void AssignNodes(TreeView const& tree, std::vector<ExpandEntry> const& candidate
     // a heuristic to select node with fewest training instances This optimization is for
     // distributed training to avoid an allreduce call for synchronizing the number of
     // instances for each node.
-    bool fewer_right = compare_hess(e);
-    if (fewer_right) {
+    if (e.right_hess < e.left_hess) {
       p_build_nidx[nidx_in_set] = tree.RightChild(e.nidx);
       p_sub_nidx[nidx_in_set] = tree.LeftChild(e.nidx);
     } else {
@@ -109,6 +128,78 @@ inline void CalcRootSum(Context const* ctx, linalg::MatrixView<GradientPairInt64
 }
 
 /**
+ * @brief Evaluate the root or the children of the candidates. Copy the results to the host
+ *        and synchronize the stream before returning.
+ */
+inline void EvaluateSplits(Context const* ctx, DMatrix const* p_fmat,
+                           common::HistogramCuts const& cuts,
+                           GradientQuantiserGroup const& quantiser, TrainParam const& param,
+                           common::ColumnSampler* column_sampler,
+                           FeatureInteractionConstraintDevice* interaction_constraints,
+                           DeviceHistogramBuilder* histogram, GPUHistEvaluator* evaluator,
+                           RegTree const& tree, std::vector<GPUExpandEntry> const& candidates,
+                           common::Span<GPUExpandEntry> h_out) {
+  auto stream = ctx->CUDACtx()->Stream();
+  if (h_out.empty()) {
+    CHECK(candidates.empty());
+    // No children to evaluate. Finish the copy from ApplyTreeSplit's pinned host
+    // buffer before the next batch can overwrite it.
+    stream.Sync();
+    return;
+  }
+  std::vector<EvaluateSplitInputs> h_inputs;
+  // Keep the feature sets alive until the kernel is finished.
+  std::vector<std::shared_ptr<HostDeviceVector<bst_feature_t>>> feature_sets;
+  bst_node_t min_nidx = std::numeric_limits<bst_node_t>::max(), max_nidx = 0;
+  auto push = [&](bst_node_t nidx, bst_node_t depth) {
+    feature_sets.emplace_back(column_sampler->GetFeatureSet(ctx, depth));
+    feature_sets.back()->SetDevice(ctx->Device());
+    auto feature_set = feature_sets.back()->ConstDeviceSpan();
+    // The node sum is calculated in the last apply tree split.
+    h_inputs.push_back(
+        {nidx, depth, evaluator->GetNodeSum(nidx), feature_set, histogram->GetNodeHistogram(nidx)});
+    min_nidx = std::min(min_nidx, nidx);
+    max_nidx = std::max(max_nidx, nidx);
+  };
+  if (candidates.empty()) {
+    push(RegTree::kRoot, 0);
+  }
+  for (auto const& c : candidates) {
+    push(tree.LeftChild(c.nidx), c.depth + 1);
+    push(tree.RightChild(c.nidx), c.depth + 1);
+  }
+  CHECK_EQ(h_inputs.size(), h_out.size());
+
+  dh::CachingDeviceUVector<EvaluateSplitInputs> d_inputs(h_inputs.size());
+  dh::CachingDeviceUVector<GPUExpandEntry> d_out(h_inputs.size());
+  auto max_active_feature =
+      interaction_constraints->Query(ctx, common::Span{h_inputs}, dh::ToSpan(d_inputs));
+  std::size_t cat_storage_size = 0;
+  if (cuts.HasCategorical()) {
+    cat_storage_size =
+        common::CatBitField::ComputeStorageSize(common::AsCat(cuts.MaxCategory()) + 1);
+  }
+  EvaluateSplitSharedInputs shared{quantiser.DeviceSpan(),
+                                   cuts.cut_ptrs_.ConstDeviceSpan(),
+                                   cuts.cut_values_.ConstDevicePointer(),
+                                   p_fmat->Info().feature_types.ConstDeviceSpan(),
+                                   cat_storage_size,
+                                   static_cast<bst_bin_t>(cuts.TotalBins()),
+                                   max_active_feature,
+                                   EvalParam{param},
+                                   p_fmat->IsDense() && !collective::IsDistributed()};
+  evaluator->EvaluateSplits(ctx, dh::ToSpan(d_inputs), shared, max_nidx, dh::ToSpan(d_out));
+  dh::safe_cuda(
+      cudaMemcpyAsync(h_out.data(), d_out.data(), h_out.size_bytes(), cudaMemcpyDefault, stream));
+  if (!tree.IsMultiTarget()) {
+    // The scalar tree is expanded on the host.
+    evaluator->CopyToHost(ctx, min_nidx, max_nidx);
+  }
+  // Synchronize before the input buffer goes out of scope.
+  stream.Sync();
+}
+
+/**
  * @brief Implementation for vector leaf.
  */
 class MultiTargetHistMaker {
@@ -128,12 +219,9 @@ class MultiTargetHistMaker {
   std::unique_ptr<GradientQuantiserGroup> split_quantizer_;
   std::unique_ptr<GradientQuantiserGroup> value_quantizer_;
 
-  MultiHistEvaluator evaluator_;
+  GPUHistEvaluator evaluator_;
   std::shared_ptr<common::ColumnSampler> column_sampler_;
   std::shared_ptr<FeatureInteractionConstraintDevice> interaction_constraints_;
-  // Feature types on device for categorical detection, cached in Reset. Empty when there
-  // are no categorical features.
-  common::Span<FeatureType const> feature_types_;
 
   // Gradient used for building the tree structure
   linalg::Matrix<GradientPairInt64> split_gpair_;
@@ -173,22 +261,13 @@ class MultiTargetHistMaker {
                                     h_hists);
   }
 
-  auto MakeSharedInputs(bst_feature_t max_active_feature) const {
-    common::Span<GradientQuantiser const> d_roundings = this->split_quantizer_->DeviceSpan();
-    EvalParam d_param{this->param_};
-    std::size_t cat_storage_size = 0;
-    if (this->cuts_->HasCategorical()) {
-      cat_storage_size =
-          common::CatBitField::ComputeStorageSize(common::AsCat(this->cuts_->MaxCategory()) + 1);
-    }
-    return MultiEvaluateSplitSharedInputs{d_roundings,
-                                          this->cuts_->cut_ptrs_.ConstDeviceSpan(),
-                                          this->cuts_->cut_values_.ConstDevicePointer(),
-                                          this->feature_types_,
-                                          cat_storage_size,
-                                          this->cuts_->TotalBins(),
-                                          max_active_feature,
-                                          d_param};
+  void EvaluateSplits(DMatrix const* p_fmat, RegTree const& tree,
+                      std::vector<GPUExpandEntry> const& candidates,
+                      common::Span<GPUExpandEntry> h_out) {
+    cuda_impl::EvaluateSplits(this->ctx_, p_fmat, *this->cuts_, *this->split_quantizer_,
+                              this->param_, this->column_sampler_.get(),
+                              this->interaction_constraints_.get(), &this->histogram_,
+                              &this->evaluator_, tree, candidates, h_out);
   }
 
  public:
@@ -204,14 +283,12 @@ class MultiTargetHistMaker {
     this->interaction_constraints_->Reset(this->ctx_, param_,
                                           static_cast<bst_feature_t>(info.num_col_));
 
-    // Cache feature types on device for categorical split detection.
-    p_fmat->Info().feature_types.SetDevice(ctx_->Device());
-    this->feature_types_ = p_fmat->Info().feature_types.ConstDeviceSpan();
-
     /**
      * Evaluator
      */
-    this->evaluator_.Reset(ctx_, this->cuts_->cut_ptrs_.ConstDeviceSpan(), this->feature_types_,
+    info.feature_types.SetDevice(ctx_->Device());
+    this->evaluator_.Reset(ctx_, this->cuts_->cut_ptrs_.ConstDeviceSpan(), this->cuts_->TotalBins(),
+                           info.feature_types.ConstDeviceSpan(), this->cuts_->HasCategorical(),
                            this->param_, gpair_all->Shape(1));
 
     /**
@@ -245,20 +322,14 @@ class MultiTargetHistMaker {
                      cuts_->TotalBins() * n_split_targets, force_global);
   }
 
-  [[nodiscard]] MultiExpandEntry InitRoot(DMatrix* p_fmat, RegTree* p_tree) {
+  [[nodiscard]] GPUExpandEntry InitRoot(DMatrix* p_fmat, RegTree* p_tree) {
     xgboost_NVTX_FN_RANGE();
-
-    auto d_gpair = split_gpair_.View(ctx_->Device());
-    auto n_targets = d_gpair.Shape(1);
-
-    // Calculate the root sum
-    this->evaluator_.AllocNodeSum(RegTree::kRoot, n_targets);
-    auto d_root_sum = this->evaluator_.GetNodeSum(RegTree::kRoot, n_targets);
-    CalcRootSum(this->ctx_, d_gpair, d_root_sum);
+    this->evaluator_.AllocNodeSum(RegTree::kRoot);
+    CalcRootSum(this->ctx_, this->split_gpair_.View(ctx_->Device()),
+                this->evaluator_.GetNodeSum(RegTree::kRoot));
 
     // Build the root histogram.
     histogram_.AllocateHistograms(ctx_, {RegTree::kRoot});
-
     CHECK_EQ(p_fmat->NumBatches(), this->partitioners_.Size());
     std::int32_t k = 0;
     for (auto const& page : p_fmat->GetBatches<EllpackPage>(ctx_, StaticBatch(true))) {
@@ -267,33 +338,22 @@ class MultiTargetHistMaker {
     }
     this->histogram_.AllReduceHist(ctx_, RegTree::kRoot, 1);
 
-    // Evaluate root split
-    auto node_hist = this->histogram_.GetNodeHistogram(RegTree::kRoot);
-    auto sampled_features = column_sampler_->GetFeatureSet(ctx_, 0);
-    auto feature_set = sampled_features->ConstDeviceSpan();
-    MultiEvaluateSplitInputs input{RegTree::kRoot, 0, d_root_sum, feature_set, node_hist};
-
-    auto shared_inputs = MakeSharedInputs(static_cast<bst_feature_t>(feature_set.size()));
-    auto entry = this->evaluator_.EvaluateSingleSplit(ctx_, input, shared_inputs);
-    auto weights = this->evaluator_.GetNodeWeights(n_targets);
+    auto entry = this->pinned_.GetSpan<GPUExpandEntry>(1);
+    this->EvaluateSplits(p_fmat, *p_tree, {}, entry);
     // Root's sum_hess is the sum of left and right child hessians
-    float root_sum_hess = static_cast<float>(entry.left_sum + entry.right_sum);
-    auto base_weight = weights.Base(RegTree::kRoot);
+    float root_sum_hess = static_cast<float>(entry[0].left_hess + entry[0].right_hess);
+    auto base_weight = this->evaluator_.GetNodeWeights().Base(RegTree::kRoot);
     p_tree->SetRoot(linalg::MakeVec(this->ctx_->Device(), base_weight), root_sum_hess);
-
-    return entry;
+    return entry[0];
   }
 
-  void ApplySplit(std::vector<MultiExpandEntry> const& h_candidates, RegTree* p_tree) {
+  void ApplySplit(std::vector<GPUExpandEntry> const& h_candidates, RegTree* p_tree) {
     xgboost_NVTX_FN_RANGE();
 
     CHECK(!h_candidates.empty());
-    auto n_targets = this->split_gpair_.Shape(1);
-    this->evaluator_.PrepareTreeSplit(this->ctx_, h_candidates);
-
     // Candidate spans can become stale while entries wait in the loss-guide queue, so
     // look up the persistent weight storage by node ID.
-    auto weights = this->evaluator_.GetNodeWeights(n_targets);
+    auto weights = this->evaluator_.GetNodeWeights();
 
     ExpandBatch batch;
 
@@ -303,32 +363,31 @@ class MultiTargetHistMaker {
       auto right_weight = weights.Right(candidate.nidx);
 
       common::Span<CatWordT const> cat_bits;
-      if (candidate.split.is_cat) {
-        auto fidx = candidate.split.findex;
+      if (candidate.split.IsCategorical()) {
+        auto fidx = candidate.findex;
         auto node_cats = this->evaluator_.GetNodeCats(candidate.nidx);
         auto n_bins_feature = this->cuts_->FeatureBins(fidx);
         auto n_words = common::CatBitField::ComputeStorageSize(n_bins_feature);
         CHECK_LE(n_words, node_cats.size());
         cat_bits = node_cats.subspan(0, n_words);
       }
-      batch.push_back({{candidate.nidx, static_cast<bst_feature_t>(candidate.split.findex),
-                        candidate.split.fvalue, candidate.split.dir == kLeftDir, cat_bits},
-                       {base_weight, candidate.left_sum + candidate.right_sum},
-                       {left_weight, candidate.left_sum},
-                       {right_weight, candidate.right_sum},
+      batch.push_back({{candidate.nidx, static_cast<bst_feature_t>(candidate.findex),
+                        candidate.fvalue, candidate.split.dir == kLeftDir, cat_bits},
+                       {base_weight, candidate.left_hess + candidate.right_hess},
+                       {left_weight, candidate.left_hess},
+                       {right_weight, candidate.right_hess},
                        candidate.split.loss_chg});
     }
 
     p_tree->Expand(this->ctx_, batch);
 
     for (auto const& candidate : h_candidates) {
-      interaction_constraints_->Split(this->ctx_, candidate.nidx, candidate.split.findex,
+      interaction_constraints_->Split(this->ctx_, candidate.nidx, candidate.findex,
                                       p_tree->LeftChild(candidate.nidx),
                                       p_tree->RightChild(candidate.nidx));
     }
 
-    this->evaluator_.ApplyTreeSplit(this->ctx_, p_tree,
-                                    common::Span<MultiExpandEntry const>{h_candidates}, n_targets);
+    this->evaluator_.ApplyTreeSplit(this->ctx_, p_tree, h_candidates);
   }
   /**
    * @brief Calculate output weights using value gradients and finalize prediction leaves.
@@ -391,8 +450,13 @@ class MultiTargetHistMaker {
   }
 
   struct NodeSplitData {
-    bst_node_t nidx;
+    bst_feature_t fidx;
+    float fvalue;
+    bool default_left;
+    bool is_cat;
+    common::KCatBitField cats;
   };
+  static_assert(std::is_trivially_copyable_v<NodeSplitData>);
 
   struct PartitionNodes {
     std::vector<bst_node_t> nidx;
@@ -408,7 +472,7 @@ class MultiTargetHistMaker {
   };
 
   PartitionNodes CreatePartitionNodes(RegTree const* p_tree,
-                                      std::vector<MultiExpandEntry> const& candidates) {
+                                      std::vector<GPUExpandEntry> const& candidates) {
     PartitionNodes nodes(candidates.size());
     auto split_types = p_tree->GetSplitTypes(DeviceOrd::CPU());
     for (std::size_t i = 0, n = candidates.size(); i < n; i++) {
@@ -416,42 +480,35 @@ class MultiTargetHistMaker {
       nodes.nidx.at(i) = e.nidx;
       nodes.left_nidx[i] = p_tree->LeftChild(e.nidx);
       nodes.right_nidx[i] = p_tree->RightChild(e.nidx);
-      nodes.split_data[i] = NodeSplitData{e.nidx};
+      // Look up the categories by node ID, as the entry may have waited in the loss-guide
+      // queue.
+      nodes.split_data[i] = NodeSplitData{
+          static_cast<bst_feature_t>(e.findex), e.fvalue, e.split.dir == kLeftDir,
+          e.split.IsCategorical(), common::KCatBitField{this->evaluator_.GetNodeCats(e.nidx)}};
 
-      CHECK_EQ(split_types[e.nidx] == FeatureType::kCategorical, e.split.is_cat);
+      CHECK_EQ(split_types[e.nidx] == FeatureType::kCategorical, e.split.IsCategorical());
     }
     return nodes;
   }
 
-  // TODO(jiamingy): Merge this with the single target version. Make sure copying tree
-  // data doesn't block external memory execution.
-  //
-  // Pulling in the device view has negative performance impact as we need to resize the
-  // tree internal buffers repeatedly, which invokes many small data copies and memory
-  // allocations.
+  // TODO(jiamingy): Merge this with the single target version.
   template <typename Accessor>
   struct GoLeftOp {
     Accessor d_matrix;
-    MultiTargetTreeView tree;
     __device__ bool operator()(RowIndexT ridx, NodeSplitData const& data) const {
-      // Given a global row index, returns the node id it belongs to
-      float cut_value = d_matrix.GetFvalue(ridx, tree.SplitIndex(data.nidx));
+      float cut_value = d_matrix.GetFvalue(ridx, data.fidx);
       // Missing value
-      bool go_left = true;
       if (isnan(cut_value)) {
-        go_left = tree.DefaultLeft(data.nidx);
-      } else {
-        if (tree.SplitType(data.nidx) == FeatureType::kCategorical) {
-          go_left = common::Decision(tree.NodeCats(data.nidx), cut_value);
-        } else {
-          go_left = cut_value <= tree.SplitCond(data.nidx);
-        }
+        return data.default_left;
       }
-      return go_left;
+      if (data.is_cat) {
+        return common::Decision(data.cats.Bits(), cut_value);
+      }
+      return cut_value <= data.fvalue;
     }
   };
 
-  void ReduceHist(DMatrix* p_fmat, std::vector<MultiExpandEntry> const& candidates,
+  void ReduceHist(DMatrix* p_fmat, std::vector<GPUExpandEntry> const& candidates,
                   std::vector<bst_node_t> const& build_nidx,
                   std::vector<bst_node_t> const& subtraction_nidx) {
     if (candidates.empty()) {
@@ -481,9 +538,8 @@ class MultiTargetHistMaker {
     }
   }
 
-  void PartitionAndBuildHist(DMatrix* p_fmat, std::vector<MultiExpandEntry> const& expand_set,
-                             std::vector<MultiExpandEntry> const& candidates,
-                             RegTree const* p_tree) {
+  void PartitionAndBuildHist(DMatrix* p_fmat, std::vector<GPUExpandEntry> const& expand_set,
+                             std::vector<GPUExpandEntry> const& candidates, RegTree const* p_tree) {
     if (expand_set.empty()) {
       return;
     }
@@ -499,18 +555,12 @@ class MultiTargetHistMaker {
 
     std::vector<bst_node_t> build_nidx(candidates.size());
     std::vector<bst_node_t> subtraction_nidx(candidates.size());
-    AssignNodes(*p_tree, candidates, build_nidx, subtraction_nidx, [](MultiExpandEntry const& e) {
-      bool fewer_right = e.right_sum < e.left_sum;
-      return fewer_right;
-    });
+    AssignNodes(*p_tree, candidates, build_nidx, subtraction_nidx);
 
     // TODO(jiamingy): Define threshold for deep trees.
     bool prefetch_copy = !build_nidx.empty();
 
     histogram_.AllocateHistograms(this->ctx_, build_nidx, subtraction_nidx);
-
-    // Pull to device (stats not needed for partitioning)
-    auto mt_tree = MultiTargetTreeView{this->ctx_->Device(), false, p_tree};
 
     std::int32_t k{0};
     for (auto const& page :
@@ -518,7 +568,7 @@ class MultiTargetHistMaker {
       page.Impl()->Visit(this->ctx_, {}, [&](auto&& d_acc) {
         using Acc = std::remove_reference_t<decltype(d_acc)>;
         using GoLeft = GoLeftOp<Acc>;
-        auto go_left = GoLeft{d_acc, mt_tree};
+        auto go_left = GoLeft{d_acc};
 
         // Partition rows.
         partitioners_.UpdatePositionBatch(this->ctx_, k, nodes.nidx, nodes.left_nidx,
@@ -534,64 +584,6 @@ class MultiTargetHistMaker {
     }
 
     this->ReduceHist(p_fmat, candidates, build_nidx, subtraction_nidx);
-  }
-
-  void EvaluateSplits(std::vector<MultiExpandEntry> const& candidates, RegTree const& tree,
-                      common::Span<MultiExpandEntry> pinned_candidates_out) {
-    if (candidates.empty()) {
-      return;
-    }
-    xgboost_NVTX_FN_RANGE();
-
-    dh::DeviceUVector<MultiEvaluateSplitInputs> inputs(2 * candidates.size());
-    dh::DeviceUVector<MultiExpandEntry> outputs(2 * candidates.size());
-
-    std::vector<MultiEvaluateSplitInputs> h_node_inputs(inputs.size());
-
-    // Store the feature set ptrs so they don't go out of scope before the kernel is called
-    std::vector<std::shared_ptr<HostDeviceVector<bst_feature_t>>> feature_sets;
-
-    auto n_targets = this->split_gpair_.Shape(1);
-    // Track max node ID for buffer allocation
-    bst_node_t max_nidx = 0;
-
-    for (std::size_t i = 0; i < candidates.size(); i++) {
-      auto candidate = candidates.at(i);
-      bst_node_t left_nidx = tree.LeftChild(candidate.nidx);
-      bst_node_t right_nidx = tree.RightChild(candidate.nidx);
-
-      auto child_depth = candidate.depth + 1;
-      auto left_sampled_features = column_sampler_->GetFeatureSet(ctx_, child_depth);
-      feature_sets.emplace_back(left_sampled_features);
-      auto left_feature_set = left_sampled_features->ConstDeviceSpan();
-
-      auto right_sampled_features = column_sampler_->GetFeatureSet(ctx_, child_depth);
-      feature_sets.emplace_back(right_sampled_features);
-      auto right_feature_set = right_sampled_features->ConstDeviceSpan();
-
-      // Make sure no allocation is happening.
-      // The parent sum is calculated in the last apply tree split.
-      auto left = MultiEvaluateSplitInputs{
-          left_nidx, candidate.depth + 1, this->evaluator_.GetNodeSum(left_nidx, n_targets),
-          left_feature_set, histogram_.GetNodeHistogram(left_nidx)};
-      auto right = MultiEvaluateSplitInputs{
-          right_nidx, candidate.depth + 1, this->evaluator_.GetNodeSum(right_nidx, n_targets),
-          right_feature_set, histogram_.GetNodeHistogram(right_nidx)};
-      h_node_inputs[i * 2] = left;
-      h_node_inputs[i * 2 + 1] = right;
-
-      max_nidx = std::max({max_nidx, left_nidx, right_nidx});
-    }
-    auto max_active_feature =
-        interaction_constraints_->Query(ctx_, common::Span{h_node_inputs}, dh::ToSpan(inputs));
-
-    // An all-empty batch still needs one invalid candidate per node to finalize its leaf weight.
-    auto shared_inputs = MakeSharedInputs(std::max<bst_feature_t>(1, max_active_feature));
-    this->evaluator_.EvaluateSplits(this->ctx_, dh::ToSpan(inputs), shared_inputs, max_nidx,
-                                    dh::ToSpan(outputs));
-    dh::safe_cuda(cudaMemcpyAsync(pinned_candidates_out.data(), outputs.data(),
-                                  pinned_candidates_out.size_bytes(), cudaMemcpyDefault,
-                                  ctx_->CUDACtx()->Stream()));
   }
 
   void FinalizePosition(DMatrix* p_fmat, RegTree const* p_tree,
@@ -639,7 +631,7 @@ class MultiTargetHistMaker {
   void GrowTree(linalg::Matrix<GradientPair>* split_gpair, DMatrix* p_fmat, ObjInfo const*,
                 RegTree* p_tree, HostDeviceVector<bst_node_t>* p_out_position) {
     xgboost_NVTX_FN_RANGE();
-    Driver<MultiExpandEntry> driver{
+    Driver<GPUExpandEntry> driver{
         ScaleMinSplitLoss(param_, split_gpair->Shape(1), p_tree->NumTargets()), kMaxNodeBatchSize};
 
     this->Reset(split_gpair, p_fmat);
@@ -651,17 +643,16 @@ class MultiTargetHistMaker {
       this->ApplySplit(expand_set, p_tree);
       // Get the candidates we are allowed to expand further
       // e.g. We do not bother further processing nodes whose children are beyond max depth
-      std::vector<MultiExpandEntry> valid_candidates;
+      std::vector<GPUExpandEntry> valid_candidates;
       std::copy_if(expand_set.begin(), expand_set.end(), std::back_inserter(valid_candidates),
                    [&](auto const& e) { return driver.IsChildValid(e); });
 
       // Allocate children nodes.
-      auto new_candidates = pinned_.GetSpan(valid_candidates.size() * 2, MultiExpandEntry{});
+      auto new_candidates = pinned_.GetSpan(valid_candidates.size() * 2, GPUExpandEntry{});
 
       this->PartitionAndBuildHist(p_fmat, expand_set, valid_candidates, p_tree);
 
-      this->EvaluateSplits(valid_candidates, *p_tree, new_candidates);
-      this->ctx_->CUDACtx()->Stream().Sync();
+      this->EvaluateSplits(p_fmat, *p_tree, valid_candidates, new_candidates);
 
       driver.Push(new_candidates.begin(), new_candidates.end());
 
