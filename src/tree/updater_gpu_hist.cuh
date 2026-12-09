@@ -6,7 +6,7 @@
 #include <thrust/reduce.h>   // for reduce_by_key
 #include <thrust/version.h>  // for THRUST_MAJOR_VERSION
 
-#include <algorithm>    // for copy_if, max, min, transform
+#include <algorithm>    // for copy_if, transform
 #include <limits>       // for numeric_limits
 #include <memory>       // for shared_ptr, unique_ptr
 #include <type_traits>  // for is_trivially_copyable_v
@@ -147,8 +147,6 @@ inline void EvaluateSplits(Context const* ctx, DMatrix const* p_fmat,
   std::vector<EvaluateSplitInputs> h_inputs;
   // Keep the feature sets alive until the kernel is finished.
   std::vector<std::shared_ptr<HostDeviceVector<bst_feature_t>>> feature_sets;
-  bst_node_t min_nidx = std::numeric_limits<bst_node_t>::max(), max_nidx = 0;
-  bst_feature_t max_active_feature = 0;
   auto push = [&](bst_node_t nidx, bst_node_t depth, bst_node_t parent) {
     feature_sets.emplace_back(column_sampler->GetFeatureSet(ctx, depth));
     feature_sets.back()->SetDevice(ctx->Device());
@@ -156,10 +154,6 @@ inline void EvaluateSplits(Context const* ctx, DMatrix const* p_fmat,
     // The node sum is calculated in the last apply tree split.
     h_inputs.push_back({nidx, depth, parent, evaluator->GetNodeSum(nidx), feature_set,
                         histogram->GetNodeHistogram(nidx)});
-    max_active_feature =
-        std::max(max_active_feature, static_cast<bst_feature_t>(feature_set.size()));
-    min_nidx = std::min(min_nidx, nidx);
-    max_nidx = std::max(max_nidx, nidx);
   };
   if (candidates.empty()) {
     push(RegTree::kRoot, 0, RegTree::kInvalidNodeId);
@@ -178,21 +172,24 @@ inline void EvaluateSplits(Context const* ctx, DMatrix const* p_fmat,
     cat_storage_size =
         common::CatBitField::ComputeStorageSize(common::AsCat(cuts.MaxCategory()) + 1);
   }
+  // Column sampling selects the same number of features for every node.
   EvaluateSplitSharedInputs shared{quantiser.DeviceSpan(),
                                    cuts.cut_ptrs_.ConstDeviceSpan(),
                                    cuts.cut_values_.ConstDevicePointer(),
                                    p_fmat->Info().feature_types.ConstDeviceSpan(),
                                    cat_storage_size,
                                    static_cast<bst_bin_t>(cuts.TotalBins()),
-                                   max_active_feature,
+                                   static_cast<bst_feature_t>(h_inputs.front().feature_set.size()),
                                    EvalParam{param},
                                    p_fmat->IsDense() && !collective::IsDistributed()};
-  evaluator->EvaluateSplits(ctx, dh::ToSpan(d_inputs), shared, max_nidx, dh::ToSpan(d_out));
+  // Expansion appends child IDs in candidate order, which filtering preserves.
+  auto last_nidx = h_inputs.back().nidx;
+  evaluator->EvaluateSplits(ctx, dh::ToSpan(d_inputs), shared, last_nidx, dh::ToSpan(d_out));
   dh::safe_cuda(
       cudaMemcpyAsync(h_out.data(), d_out.data(), h_out.size_bytes(), cudaMemcpyDefault, stream));
   if (!tree.IsMultiTarget()) {
     // The scalar tree is expanded on the host.
-    evaluator->CopyToHost(ctx, min_nidx, max_nidx);
+    evaluator->CopyToHost(ctx, h_inputs.front().nidx, last_nidx);
   }
   // Synchronize before the input buffer goes out of scope.
   stream.Sync();
