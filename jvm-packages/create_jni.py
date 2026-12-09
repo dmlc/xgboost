@@ -15,7 +15,6 @@ ROOT = Path(__file__).resolve().parents[1]
 JVM_PACKAGES = Path(__file__).resolve().parent
 
 DEFAULT_CONFIG = {
-    "USE_OPENMP": "ON",
     "USE_CUDA": "OFF",
     "USE_NCCL": "OFF",
     "JVM_BINDINGS": "ON",
@@ -51,7 +50,12 @@ def copy_glob(pattern: str, target: Path) -> None:
 def cmake_config(options: argparse.Namespace) -> dict[str, str]:
     """Create CMake configuration from CLI options."""
     config = DEFAULT_CONFIG.copy()
-    config["USE_OPENMP"] = options.use_openmp
+    use_openmp = options.use_openmp
+    if use_openmp == "AUTO":
+        use_openmp = "OFF" if sys.platform == "darwin" else "ON"
+    config["USE_OPENMP"] = use_openmp
+    if sys.platform == "darwin" and use_openmp == "AUTO":
+        config["USE_THREADPOOL"] = "ON"
     config["USE_NVTX"] = options.use_nvtx
     config["PLUGIN_RMM"] = options.plugin_rmm
 
@@ -215,7 +219,7 @@ if __name__ == "__main__":
         "--log-capi-invocation", type=str, choices=["ON", "OFF"], default="OFF"
     )
     parser.add_argument("--use-cuda", type=str, choices=["ON", "OFF"], default="OFF")
-    parser.add_argument("--use-openmp", type=str, choices=["ON", "OFF"], default="ON")
+    parser.add_argument("--use-openmp", choices=["AUTO", "ON", "OFF"], default="AUTO")
     parser.add_argument("--use-debug", type=str, choices=["ON", "OFF"], default="OFF")
     parser.add_argument("--use-nvtx", type=str, choices=["ON", "OFF"], default="OFF")
     parser.add_argument("--plugin-rmm", type=str, choices=["ON", "OFF"], default="OFF")

@@ -36,10 +36,5 @@ else
     exit 2
 fi
 
-# Tell delocate-wheel to not vendor libomp.dylib into the wheel
-export CIBW_REPAIR_WHEEL_COMMAND_MACOS="delocate-wheel --require-archs {delocate_archs} -w {dest_dir} -v {wheel} --exclude libomp.dylib"
-
-brew unlink llvm@18 || true
-
 python -m pip install cibuildwheel
 python -m cibuildwheel python-package --output-dir wheelhouse
