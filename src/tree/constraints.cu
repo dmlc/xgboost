@@ -10,6 +10,7 @@
 #include "../common/device_helpers.cuh"
 #include "constraints.cuh"
 #include "constraints.h"
+#include "gpu_hist/evaluate_splits.cuh"
 #include "param.h"
 #include "xgboost/logging.h"
 #include "xgboost/span.h"
@@ -39,14 +40,16 @@ FeatureInteractionConstraintDevice::State::State(Context const* ctx, std::string
   }
 
   std::vector<GroupId> h_groups;
-  feature_ptr.reserve(by_feature.size() + 1);
-  feature_ptr.push_back(0);
+  std::vector<std::size_t> h_feature_ptr;
+  h_feature_ptr.reserve(by_feature.size() + 1);
+  h_feature_ptr.push_back(0);
   for (auto const& ids : by_feature) {
     h_groups.insert(h_groups.end(), ids.begin(), ids.end());
-    feature_ptr.push_back(h_groups.size());
+    h_feature_ptr.push_back(h_groups.size());
   }
 
   auto stream = ctx->CUDACtx()->Stream();
+  dh::CopyTo(h_feature_ptr, &feature_ptr, stream);
   dh::CopyTo(h_members, &members, stream);
   dh::CopyTo(h_group_ptr, &group_ptr, stream);
   dh::CopyTo(h_groups, &groups, stream);
@@ -75,64 +78,60 @@ void FeatureInteractionConstraintDevice::Reset(Context const* ctx, tree::TrainPa
   state_->node_groups.clear();
 }
 
-// One block per group containing the split feature. Children inherit only groups that
-// also contained every earlier split feature on this path.
-__global__ void InteractionConstraintSplitKernel(
-    bst_feature_t split_feature, bool is_root,
+// Each block writes one winner's outgoing mask. Nodes in a batch are independent.
+__global__ void UpdateInteractionConstraints(
+    common::Span<tree::EvaluateSplitInputs const> inputs,
+    common::Span<tree::GPUExpandEntry const> winners, common::Span<std::size_t const> feature_ptr,
     common::Span<FeatureInteractionConstraintDevice::GroupId const> groups,
-    common::Span<bst_feature_t const> members, common::Span<std::size_t const> group_ptr,
-    LBitField64 parent_groups, LBitField64 groups_out, LBitField64 features_out) {
-  auto group_idx_in_set = blockIdx.x;  // ID for IC groups that a feature belongs to
-  if (group_idx_in_set == 0 && threadIdx.x == 0) {
-    // A feature outside all groups can still be used repeatedly.
-    features_out.Set(split_feature);
-  }
-  if (group_idx_in_set >= groups.size()) {
+    common::Span<std::size_t const> group_ptr, common::Span<bst_feature_t const> members,
+    detail::NodeBitFields group_masks, detail::NodeBitFields feature_masks) {
+  auto const& winner = winners[blockIdx.x];
+  if (!(winner.split.loss_chg > 0.0f)) {
     return;
   }
-  auto ic_group_idx = groups[group_idx_in_set];  // The actual IC group ID.
-  if (!is_root && !parent_groups.Check(ic_group_idx)) {
-    return;
-  }
+  auto feature = winner.findex;
+  auto parent = inputs[blockIdx.x].parent;
+  auto features_out = feature_masks[winner.nidx];
   if (threadIdx.x == 0) {
-    // The current group becomes valid for the left and right child
-    groups_out.Set(ic_group_idx);
+    // A feature outside all groups can still be used repeatedly.
+    features_out.Set(feature);
   }
-  auto end = group_ptr[ic_group_idx + 1];
-  for (auto i = group_ptr[ic_group_idx] + threadIdx.x; i < end; i += blockDim.x) {
-    // Enable each feature in the group.
-    features_out.Set(members[i]);
+  auto groups_out = group_masks[winner.nidx];
+  for (auto i = feature_ptr[feature]; i < feature_ptr[feature + 1]; ++i) {
+    auto group = groups[i];
+    if (parent >= 0 && !group_masks[parent].Check(group)) {
+      continue;
+    }
+    if (threadIdx.x == 0) {
+      groups_out.Set(group);
+    }
+    for (auto j = group_ptr[group] + threadIdx.x; j < group_ptr[group + 1]; j += blockDim.x) {
+      features_out.Set(members[j]);
+    }
   }
 }
 
-void FeatureInteractionConstraintDevice::Split(Context const* ctx, bst_node_t parent,
-                                               bst_node_t nidx, bst_feature_t feature_id) {
-  if (!state_) {
+void FeatureInteractionConstraintDevice::Update(
+    Context const* ctx, common::Span<tree::EvaluateSplitInputs const> inputs,
+    common::Span<tree::GPUExpandEntry const> winners, bst_node_t max_nidx) {
+  if (!state_ || inputs.empty()) {
     return;
   }
   auto& state = *state_;
-  CHECK_GE(nidx, 0);
-  CHECK_LT(nidx, state.n_nodes);
-  CHECK_NE(parent, nidx);
-  CHECK_LT(parent, state.n_nodes);
+  CHECK_EQ(inputs.size(), winners.size());
+  CHECK_LT(max_nidx, state.n_nodes);
+  auto stream = ctx->CUDACtx()->Stream();
   auto n_words = LBitField64::ComputeStorageSize(state.group_ptr.size() - 1);
-  auto required = (static_cast<std::size_t>(nidx) + 1) * n_words;
+  auto required = (static_cast<std::size_t>(max_nidx) + 1) * n_words;
   if (state.node_groups.size() < required) {
     auto max_words = static_cast<std::size_t>(state.n_nodes) * n_words;
-    auto new_size = std::clamp(state.node_groups.size() * 2, required, max_words);
-    state.node_groups.resize(new_size, 0, ctx->CUDACtx()->Stream());
+    state.node_groups.resize(std::clamp(state.node_groups.size() * 2, required, max_words), 0,
+                             stream);
   }
   detail::NodeBitFields group_masks{dh::ToSpan(state.node_groups), n_words};
-  auto feature_masks = this->FeatureMasks();
-  auto begin = state.feature_ptr.at(feature_id);
-  auto s_sets = dh::ToSpan(state.groups);
-  auto groups = s_sets.subspan(begin, state.feature_ptr.at(feature_id + 1) - begin);
-  // A single block handles the split feature itself when it belongs to no group.
-  CHECK_LE(groups.size(), std::numeric_limits<GroupId>::max());
-  auto n_blocks = static_cast<std::uint32_t>(std::max<std::size_t>(1, groups.size()));
-  dh::LaunchKernel{n_blocks, 256u, 0, ctx->CUDACtx()->Stream()}(  // NOLINT
-      InteractionConstraintSplitKernel, feature_id, parent < 0, groups, dh::ToSpan(state.members),
-      dh::ToSpan(state.group_ptr), group_masks[parent < 0 ? nidx : parent], group_masks[nidx],
-      feature_masks[nidx]);
+  dh::LaunchKernel{static_cast<std::uint32_t>(inputs.size()), 256, 0, stream}(
+      UpdateInteractionConstraints, inputs, winners, dh::ToSpan(state.feature_ptr),
+      dh::ToSpan(state.groups), dh::ToSpan(state.group_ptr), dh::ToSpan(state.members), group_masks,
+      FeatureMasks());
 }
 }  // namespace xgboost

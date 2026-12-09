@@ -147,6 +147,8 @@ inline void EvaluateSplits(Context const* ctx, DMatrix const* p_fmat,
   std::vector<EvaluateSplitInputs> h_inputs;
   // Keep the feature sets alive until the kernel is finished.
   std::vector<std::shared_ptr<HostDeviceVector<bst_feature_t>>> feature_sets;
+  bst_node_t min_nidx = std::numeric_limits<bst_node_t>::max(), max_nidx = 0;
+  bst_feature_t max_active_feature = 0;
   auto push = [&](bst_node_t nidx, bst_node_t depth, bst_node_t parent) {
     feature_sets.emplace_back(column_sampler->GetFeatureSet(ctx, depth));
     feature_sets.back()->SetDevice(ctx->Device());
@@ -154,6 +156,10 @@ inline void EvaluateSplits(Context const* ctx, DMatrix const* p_fmat,
     // The node sum is calculated in the last apply tree split.
     h_inputs.push_back({nidx, depth, parent, evaluator->GetNodeSum(nidx), feature_set,
                         histogram->GetNodeHistogram(nidx)});
+    max_active_feature =
+        std::max(max_active_feature, static_cast<bst_feature_t>(feature_set.size()));
+    min_nidx = std::min(min_nidx, nidx);
+    max_nidx = std::max(max_nidx, nidx);
   };
   if (candidates.empty()) {
     push(RegTree::kRoot, 0, RegTree::kInvalidNodeId);
@@ -164,6 +170,9 @@ inline void EvaluateSplits(Context const* ctx, DMatrix const* p_fmat,
   }
   CHECK_EQ(h_inputs.size(), h_out.size());
 
+  dh::CachingDeviceUVector<EvaluateSplitInputs> d_inputs;
+  dh::CopyTo(h_inputs, &d_inputs, stream);
+  dh::CachingDeviceUVector<GPUExpandEntry> d_out(h_inputs.size());
   std::size_t cat_storage_size = 0;
   if (cuts.HasCategorical()) {
     cat_storage_size =
@@ -175,9 +184,18 @@ inline void EvaluateSplits(Context const* ctx, DMatrix const* p_fmat,
                                    p_fmat->Info().feature_types.ConstDeviceSpan(),
                                    cat_storage_size,
                                    static_cast<bst_bin_t>(cuts.TotalBins()),
+                                   max_active_feature,
                                    EvalParam{param},
                                    p_fmat->IsDense() && !collective::IsDistributed()};
-  evaluator->EvaluateSplits(ctx, h_inputs, shared, h_out, !tree.IsMultiTarget());
+  evaluator->EvaluateSplits(ctx, dh::ToSpan(d_inputs), shared, max_nidx, dh::ToSpan(d_out));
+  dh::safe_cuda(
+      cudaMemcpyAsync(h_out.data(), d_out.data(), h_out.size_bytes(), cudaMemcpyDefault, stream));
+  if (!tree.IsMultiTarget()) {
+    // The scalar tree is expanded on the host.
+    evaluator->CopyToHost(ctx, min_nidx, max_nidx);
+  }
+  // Synchronize before the input buffer goes out of scope.
+  stream.Sync();
 }
 
 /**

@@ -32,8 +32,7 @@ namespace tree {
 struct EvaluateSplitInputs {
   bst_node_t nidx;
   bst_node_t depth;
-  // Node whose winning split defines the allowed features, or -1 at the root.
-  bst_node_t parent;
+  bst_node_t parent;  // Node whose winning split defines the allowed features, or -1 at the root.
   // len == n_targets
   common::Span<GradientPairInt64 const> parent_sum;
   common::Span<bst_feature_t const> feature_set;
@@ -54,9 +53,9 @@ struct EvaluateSplitSharedInputs {
   std::size_t cat_storage_size{0};
   // Number of histogram bins for one target, across all features.
   bst_bin_t n_total_bins_per_target;
+  bst_feature_t max_active_feature;
   EvalParam param;
   bool is_dense{false};
-  bst_feature_t max_active_feature{0};
 
   [[nodiscard]] XGBOOST_DEVICE bst_target_t Targets() const { return roundings.size(); }
   [[nodiscard]] XGBOOST_DEVICE bool IsCategorical(bst_feature_t fidx) const {
@@ -167,12 +166,12 @@ class GPUHistEvaluator {
   /**
    * @brief Evaluate a batch of nodes.
    *
-   * @param inputs Host inputs with device spans for each node.
-   * @param out Host output, one winner per input.
+   * @param max_nidx Maximum node ID among the nodes being evaluated. Used to allocate
+   *                 weight storage on demand.
    */
-  void EvaluateSplits(Context const* ctx, common::Span<EvaluateSplitInputs> inputs,
-                      EvaluateSplitSharedInputs shared_inputs, common::Span<GPUExpandEntry> out,
-                      bool copy_weights);
+  void EvaluateSplits(Context const* ctx, common::Span<EvaluateSplitInputs const> d_inputs,
+                      EvaluateSplitSharedInputs const& shared_inputs, bst_node_t max_nidx,
+                      common::Span<GPUExpandEntry> out_splits);
 
   /**
    * @brief Allocate storage for node sums up to the given node ID.
