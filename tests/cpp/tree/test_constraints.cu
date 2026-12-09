@@ -122,6 +122,27 @@ TEST(GPUFeatureInteractionConstraint, Init) {
   }
 }
 
+TEST(GPUFeatureInteractionConstraint, ManyOverlappingGroups) {
+  auto ctx = MakeCUDACtx(0);
+  auto param = GetParameter();
+  constexpr bst_feature_t kLast = 2049;
+  std::set<uint32_t> expected{0, 1};
+  std::string groups{"[[0,1]"};
+  for (bst_feature_t fidx = 2; fidx <= kLast; ++fidx) {
+    groups += ",[0," + std::to_string(fidx) + "]";
+    expected.insert(fidx);
+  }
+  param.interaction_constraints = groups + "]";
+  FConstraintWrapper constraints;
+  constraints.Reset(&ctx, param, kLast + 1);
+  constraints.Split(&ctx, -1, 0, 0);
+  CompareBitField(constraints.FeatureMasks()[0], expected);
+  constraints.Split(&ctx, 0, 1, kLast);
+  CompareBitField(constraints.FeatureMasks()[1], {0, kLast});
+  constraints.Split(&ctx, 1, 3, 0);
+  CompareBitField(constraints.FeatureMasks()[3], {0, kLast});
+}
+
 TEST(GPUFeatureInteractionConstraint, Split) {
   auto ctx = MakeCUDACtx(0);
   tree::TrainParam param = GetParameter();

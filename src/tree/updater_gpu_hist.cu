@@ -73,7 +73,7 @@ static_assert(std::is_trivially_copyable_v<NodeSplitData>);
 // GPU tree updater implementation.
 struct GPUHistMakerDevice {
  private:
-  GPUHistEvaluator evaluator_;
+  std::shared_ptr<GPUHistEvaluator> evaluator_;
   Context const* ctx_;
   std::shared_ptr<common::ColumnSampler> column_sampler_;
   // Set of row partitioners, one for each batch (external memory). When the training is
@@ -111,7 +111,7 @@ struct GPUHistMakerDevice {
       nodes.left_nidx[i] = tree.LeftChild(e.nidx);
       nodes.right_nidx[i] = tree.RightChild(e.nidx);
       nodes.split_data[i] = NodeSplitData{
-          split_node, split_type, common::KCatBitField{this->evaluator_.GetNodeCats(e.nidx)}};
+          split_node, split_type, common::KCatBitField{this->evaluator_->GetNodeCats(e.nidx)}};
 
       CHECK_EQ(split_type == FeatureType::kCategorical, e.split.IsCategorical());
     }
@@ -131,11 +131,13 @@ struct GPUHistMakerDevice {
 
   common::Monitor monitor;
 
-  GPUHistMakerDevice(Context const* ctx, TrainParam _param, HistMakerTrainParam const* hist_param,
-                     std::shared_ptr<common::ColumnSampler> column_sampler,
-                     MetaInfo const& info, std::vector<bst_idx_t> batch_ptr,
+  GPUHistMakerDevice(std::shared_ptr<GPUHistEvaluator> evaluator, Context const* ctx,
+                     TrainParam _param, HistMakerTrainParam const* hist_param,
+                     std::shared_ptr<common::ColumnSampler> column_sampler, MetaInfo const& info,
+                     std::vector<bst_idx_t> batch_ptr,
                      std::shared_ptr<common::HistogramCuts const> cuts, bool dense_compressed)
-      : ctx_{ctx},
+      : evaluator_{std::move(evaluator)},
+        ctx_{ctx},
         column_sampler_{std::move(column_sampler)},
         batch_ptr_{std::move(batch_ptr)},
         hist_param_{hist_param},
@@ -181,9 +183,9 @@ struct GPUHistMakerDevice {
      */
     this->column_sampler_->Init(ctx_, info.num_col_, info.feature_weights, param.colsample_bynode,
                                 param.colsample_bylevel, param.colsample_bytree);
-    this->evaluator_.Reset(this->ctx_, cuts_->cut_ptrs_.ConstDeviceSpan(), cuts_->TotalBins(),
-                           info.feature_types.ConstDeviceSpan(), cuts_->HasCategorical(),
-                           this->param, 1);
+    this->evaluator_->Reset(this->ctx_, cuts_->cut_ptrs_.ConstDeviceSpan(), cuts_->TotalBins(),
+                            info.feature_types.ConstDeviceSpan(), cuts_->HasCategorical(),
+                            this->param, 1);
 
     /**
      * Other initializations
@@ -198,8 +200,8 @@ struct GPUHistMakerDevice {
                       std::vector<GPUExpandEntry> const& candidates,
                       common::Span<GPUExpandEntry> h_out) {
     cuda_impl::EvaluateSplits(this->ctx_, p_fmat, *this->cuts_, *this->quantiser, this->param,
-                              this->column_sampler_.get(), &this->histogram_, &this->evaluator_,
-                              tree, candidates, h_out);
+                              this->column_sampler_.get(), &this->histogram_,
+                              this->evaluator_.get(), tree, candidates, h_out);
   }
 
   // Build histograms for all the nodes in one kernel launch.
@@ -428,7 +430,7 @@ struct GPUHistMakerDevice {
   }
 
   void ApplySplit(std::vector<GPUExpandEntry> const& candidates, RegTree* p_tree) {
-    auto weights = this->evaluator_.GetHostNodeWeights();
+    auto weights = this->evaluator_->GetHostNodeWeights();
     for (auto const& candidate : candidates) {
       // Sanity check - have we created a leaf with no training instances?
       if (!collective::IsDistributed() && partitioners_.Size() == 1) {
@@ -441,7 +443,7 @@ struct GPUHistMakerDevice {
       if (split.IsCategorical()) {
         // should be set to nan in evaluation split.
         CHECK(common::CheckNAN(candidate.fvalue));
-        cat_bits = this->evaluator_.GetHostNodeCats(candidate.nidx);
+        cat_bits = this->evaluator_->GetHostNodeCats(candidate.nidx);
         auto n_words =
             common::CatBitField::ComputeStorageSize(cuts_->FeatureBins(candidate.findex));
         CHECK_LE(n_words, cat_bits.size());
@@ -458,15 +460,15 @@ struct GPUHistMakerDevice {
            {weights.Right(nidx)[0], static_cast<float>(candidate.right_hess)},
            split.loss_chg});
     }
-    this->evaluator_.ApplyTreeSplit(ctx_, p_tree, candidates);
+    this->evaluator_->ApplyTreeSplit(ctx_, p_tree, candidates);
   }
 
   GPUExpandEntry InitRoot(DMatrix* p_fmat, RegTree* p_tree) {
     this->monitor.Start(__func__);
     constexpr bst_node_t kRootNIdx = RegTree::kRoot;
-    this->evaluator_.AllocNodeSum(kRootNIdx);
+    this->evaluator_->AllocNodeSum(kRootNIdx);
     cuda_impl::CalcRootSum(ctx_, this->d_gpair.View(ctx_->Device()),
-                           this->evaluator_.GetNodeSum(kRootNIdx));
+                           this->evaluator_->GetNodeSum(kRootNIdx));
     histogram_.AllocateHistograms(ctx_, {kRootNIdx});
     std::int32_t k = 0;
     CHECK_EQ(p_fmat->NumBatches(), this->partitioners_.Size());
@@ -479,7 +481,7 @@ struct GPUHistMakerDevice {
     // Generate first split
     auto entry = this->pinned.GetSpan<GPUExpandEntry>(1);
     this->EvaluateSplits(p_fmat, *p_tree, {}, entry);
-    auto weight = this->evaluator_.GetHostNodeWeights().Base(kRootNIdx)[0];
+    auto weight = this->evaluator_->GetHostNodeWeights().Base(kRootNIdx)[0];
     p_tree->SetRoot(weight, static_cast<float>(entry[0].left_hess + entry[0].right_hess));
 
     this->monitor.Stop(__func__);
@@ -607,9 +609,9 @@ class GPUHistMaker : public TreeUpdater {
     auto [cuts, dense_compressed] = InitBatchCuts(ctx_, p_fmat, batch);
     auto batch_ptr = p_fmat->BatchPtr();
 
-    this->p_scimpl_ =
-        std::make_unique<GPUHistMakerDevice>(ctx_, *param, &hist_maker_param_, column_sampler_,
-                                             p_fmat->Info(), batch_ptr, cuts, dense_compressed);
+    this->p_scimpl_ = std::make_unique<GPUHistMakerDevice>(
+        std::make_shared<GPUHistEvaluator>(), ctx_, *param, &hist_maker_param_, column_sampler_,
+        p_fmat->Info(), batch_ptr, cuts, dense_compressed);
     this->p_mtimpl_ = std::make_unique<cuda_impl::MultiTargetHistMaker>(
         this->ctx_, *param, &hist_maker_param_, this->column_sampler_, batch_ptr, cuts,
         dense_compressed);
@@ -714,9 +716,9 @@ class GPUGlobalApproxMaker : public TreeUpdater {
     auto batch_ptr = p_fmat->BatchPtr();
     batch.regen = false;  // Regen only at the beginning of the iteration.
 
-    this->maker_ =
-        std::make_unique<GPUHistMakerDevice>(ctx_, *param, &hist_maker_param_, column_sampler_,
-                                             p_fmat->Info(), batch_ptr, cuts, dense_compressed);
+    this->maker_ = std::make_unique<GPUHistMakerDevice>(
+        evaluator_, ctx_, *param, &hist_maker_param_, column_sampler_, p_fmat->Info(), batch_ptr,
+        cuts, dense_compressed);
 
     std::size_t t_idx{0};
     for (xgboost::RegTree* tree : trees) {
@@ -735,6 +737,7 @@ class GPUGlobalApproxMaker : public TreeUpdater {
 
     monitor_.Start(__func__);
     CHECK(ctx_->IsCUDA()) << error::InvalidCUDAOrdinal();
+    evaluator_ = std::make_shared<GPUHistEvaluator>();
 
     p_last_fmat_ = p_fmat;
     initialised_ = true;
@@ -765,6 +768,8 @@ class GPUGlobalApproxMaker : public TreeUpdater {
   HistMakerTrainParam hist_maker_param_;
   dh::device_vector<float> hess_;
   std::shared_ptr<common::ColumnSampler> column_sampler_;
+  // Approx refreshes the cuts each round. The evaluator can reuse its constraint tables.
+  std::shared_ptr<GPUHistEvaluator> evaluator_;
   std::unique_ptr<GPUHistMakerDevice> maker_;
 
   DMatrix* p_last_fmat_{nullptr};

@@ -7,6 +7,7 @@
 #include <vector>     // for vector
 
 #include "../common/cuda_context.cuh"  // for CUDAContext
+#include "../common/cuda_rt_utils.h"   // for GetMpCnt
 #include "../common/device_helpers.cuh"
 #include "constraints.cuh"
 #include "constraints.h"
@@ -19,7 +20,7 @@ namespace xgboost {
 
 FeatureInteractionConstraintDevice::State::State(Context const* ctx, std::string const& spec,
                                                  bst_feature_t n_features)
-    : constraints{spec} {
+    : constraints{spec}, n_multiprocessors(curt::GetMpCnt(ctx->Ordinal())) {
   std::vector<std::vector<bst_feature_t>> sets;
   ParseInteractionConstraint(spec, &sets);
   CHECK_LE(sets.size(), std::numeric_limits<GroupId>::max());
@@ -44,6 +45,7 @@ FeatureInteractionConstraintDevice::State::State(Context const* ctx, std::string
   h_feature_ptr.reserve(by_feature.size() + 1);
   h_feature_ptr.push_back(0);
   for (auto const& ids : by_feature) {
+    max_groups_per_feature = std::max(max_groups_per_feature, ids.size());
     h_groups.insert(h_groups.end(), ids.begin(), ids.end());
     h_feature_ptr.push_back(h_groups.size());
   }
@@ -78,7 +80,7 @@ void FeatureInteractionConstraintDevice::Reset(Context const* ctx, tree::TrainPa
   state_->node_groups.clear();
 }
 
-// Each block writes one winner's outgoing mask. Nodes in a batch are independent.
+// Warps process interaction groups independently, including groups of the same winner.
 __global__ void UpdateInteractionConstraints(
     common::Span<tree::EvaluateSplitInputs const> inputs,
     common::Span<tree::GPUExpandEntry const> winners, common::Span<std::size_t const> feature_ptr,
@@ -92,20 +94,25 @@ __global__ void UpdateInteractionConstraints(
   auto feature = winner.findex;
   auto parent = inputs[blockIdx.x].parent;
   auto features_out = feature_masks[winner.nidx];
-  if (threadIdx.x == 0) {
+  if (blockIdx.y == 0 && threadIdx.x == 0) {
     // A feature outside all groups can still be used repeatedly.
     features_out.Set(feature);
   }
   auto groups_out = group_masks[winner.nidx];
-  for (auto i = feature_ptr[feature]; i < feature_ptr[feature + 1]; ++i) {
+  constexpr auto warp_size = dh::WarpThreads();
+  auto lane = threadIdx.x % warp_size;
+  auto warps_per_block = blockDim.x / warp_size;
+  auto warp = blockIdx.y * warps_per_block + threadIdx.x / warp_size;
+  for (auto i = feature_ptr[feature] + warp; i < feature_ptr[feature + 1];
+       i += gridDim.y * warps_per_block) {
     auto group = groups[i];
     if (parent >= 0 && !group_masks[parent].Check(group)) {
       continue;
     }
-    if (threadIdx.x == 0) {
+    if (lane == 0) {
       groups_out.Set(group);
     }
-    for (auto j = group_ptr[group] + threadIdx.x; j < group_ptr[group + 1]; j += blockDim.x) {
+    for (auto j = group_ptr[group] + lane; j < group_ptr[group + 1]; j += warp_size) {
       features_out.Set(members[j]);
     }
   }
@@ -129,7 +136,13 @@ void FeatureInteractionConstraintDevice::Update(
                              stream);
   }
   detail::NodeBitFields group_masks{dh::ToSpan(state.node_groups), n_words};
-  dh::LaunchKernel{static_cast<std::uint32_t>(inputs.size()), 256, 0, stream}(
+  constexpr std::size_t kThreads = 256;
+  auto group_tiles = common::DivRoundUp(state.max_groups_per_feature, kThreads / dh::WarpThreads());
+  // Spread small batches over the GPU without multiplying large batches by the maximum overlap.
+  auto block_budget = common::DivRoundUp(state.n_multiprocessors, inputs.size());
+  auto tiles = std::clamp(group_tiles, std::size_t{1}, block_budget);
+  dim3 grid{static_cast<unsigned>(inputs.size()), static_cast<unsigned>(tiles)};
+  dh::LaunchKernel{grid, kThreads, 0, stream}(  // NOLINT
       UpdateInteractionConstraints, inputs, winners, dh::ToSpan(state.feature_ptr),
       dh::ToSpan(state.groups), dh::ToSpan(state.group_ptr), dh::ToSpan(state.members), group_masks,
       FeatureMasks());

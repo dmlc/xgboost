@@ -61,6 +61,9 @@ struct FeatureInteractionConstraintDevice {
     // Device offsets into groups for looking up the groups containing a split feature.
     dh::device_vector<std::size_t> feature_ptr;
 
+    std::size_t n_multiprocessors;
+    std::size_t max_groups_per_feature{0};
+
     // Maximum number of nodes in the current tree.
     bst_node_t n_nodes{0};
     // One fixed-width feature mask per node, stored consecutively on the device.

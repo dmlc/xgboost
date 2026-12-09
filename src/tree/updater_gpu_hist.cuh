@@ -6,7 +6,7 @@
 #include <thrust/reduce.h>   // for reduce_by_key
 #include <thrust/version.h>  // for THRUST_MAJOR_VERSION
 
-#include <algorithm>    // for copy_if, transform
+#include <algorithm>    // for copy_if, minmax_element, transform
 #include <limits>       // for numeric_limits
 #include <memory>       // for shared_ptr, unique_ptr
 #include <type_traits>  // for is_trivially_copyable_v
@@ -182,14 +182,14 @@ inline void EvaluateSplits(Context const* ctx, DMatrix const* p_fmat,
                                    static_cast<bst_feature_t>(h_inputs.front().feature_set.size()),
                                    EvalParam{param},
                                    p_fmat->IsDense() && !collective::IsDistributed()};
-  // Expansion appends child IDs in candidate order, which filtering preserves.
-  auto last_nidx = h_inputs.back().nidx;
-  evaluator->EvaluateSplits(ctx, dh::ToSpan(d_inputs), shared, last_nidx, dh::ToSpan(d_out));
+  auto [first, last] = std::minmax_element(
+      h_inputs.begin(), h_inputs.end(), [](auto const& l, auto const& r) { return l.nidx < r.nidx; });
+  evaluator->EvaluateSplits(ctx, dh::ToSpan(d_inputs), shared, last->nidx, dh::ToSpan(d_out));
   dh::safe_cuda(
       cudaMemcpyAsync(h_out.data(), d_out.data(), h_out.size_bytes(), cudaMemcpyDefault, stream));
   if (!tree.IsMultiTarget()) {
     // The scalar tree is expanded on the host.
-    evaluator->CopyToHost(ctx, h_inputs.front().nidx, last_nidx);
+    evaluator->CopyToHost(ctx, first->nidx, last->nidx);
   }
   // Synchronize before the input buffer goes out of scope.
   stream.Sync();
