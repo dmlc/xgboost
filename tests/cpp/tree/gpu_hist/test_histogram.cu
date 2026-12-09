@@ -55,6 +55,38 @@ TEST(Histogram, ChooseSubsegmentSize) {
             32768);
 }
 
+TEST(Histogram, CacheLimit) {
+  HistMakerTrainParam param;
+  param.Init(Args{});
+  auto device = DeviceOrd::CUDA(0);
+  EXPECT_EQ(param.MaxCachedHistNodes(device, 1024), 4096);
+  EXPECT_EQ(param.MaxCachedHistNodes(device, 1 << 19), 256);
+  EXPECT_EQ(param.MaxCachedHistNodes(device, 1 << 20), 128);
+  EXPECT_EQ(param.MaxCachedHistNodes(device, 1 << 28), 1);
+  EXPECT_EQ(param.MaxCachedHistNodes(DeviceOrd::CPU(), 1 << 20), 65536);
+
+  param.UpdateAllowUnknown(Args{{"max_cached_hist_node", "300"}});
+  EXPECT_EQ(param.MaxCachedHistNodes(device, 1 << 20), 300);
+}
+
+TEST(Histogram, BatchCrossesCacheLimit) {
+  auto ctx = MakeCUDACtx(0);
+  DeviceHistogramStorage histogram;
+  histogram.Reset(128, 5);
+  histogram.AllocateHistograms(&ctx, {0});
+  histogram.AllocateHistograms(&ctx, {1, 2});
+  histogram.AllocateHistograms(&ctx, {3, 4});
+  ASSERT_EQ(histogram.Data().size(), 5 * histogram.HistogramSize());
+
+  histogram.Reset(128, 4);
+  histogram.AllocateHistograms(&ctx, {0, 1, 2});
+  histogram.AllocateHistograms(&ctx, {3, 4});
+  ASSERT_EQ(histogram.GetNodeHistogram(3).data() + 128, histogram.GetNodeHistogram(4).data());
+  histogram.AllocateHistograms(&ctx, {5, 6});
+  ASSERT_TRUE(histogram.HistogramExists(2));
+  ASSERT_FALSE(histogram.HistogramExists(3));
+}
+
 TEST(Histogram, DeviceHistogramStorage) {
   // Ensures that node allocates correctly after reaching `kStopGrowingSize`.
   auto ctx = MakeCUDACtx(0);
@@ -245,7 +277,8 @@ void TestGPUHistogramCategorical(size_t num_categories) {
     auto* page = batch.Impl();
     FeatureGroups single_group(page->Cuts());
     DeviceHistogramBuilder builder;
-    builder.Reset(&ctx, HistMakerTrainParam::CudaDefaultNodes(), num_categories, false);
+    builder.Reset(&ctx, HistMakerTrainParam::CudaDefaultNodes(num_categories), num_categories,
+                  false);
     page->Visit(&ctx, {}, [&](auto&& acc) {
       builder.BuildHistogram(&ctx, acc, single_group, gpairs_i64.View(ctx.Device()).Values(), ridx,
                              dh::ToSpan(cat_hist));
@@ -262,7 +295,8 @@ void TestGPUHistogramCategorical(size_t num_categories) {
     auto* page = batch.Impl();
     FeatureGroups single_group(page->Cuts());
     DeviceHistogramBuilder builder;
-    builder.Reset(&ctx, HistMakerTrainParam::CudaDefaultNodes(), encode_hist.size(), false);
+    builder.Reset(&ctx, HistMakerTrainParam::CudaDefaultNodes(encode_hist.size()),
+                  encode_hist.size(), false);
     page->Visit(&ctx, {}, [&](auto&& acc) {
       builder.BuildHistogram(&ctx, acc, single_group, gpairs_i64.View(ctx.Device()).Values(), ridx,
                              dh::ToSpan(encode_hist));
@@ -430,8 +464,8 @@ class HistogramExternalMemoryTest : public ::testing::TestWithParam<std::tuple<f
         auto ridx = partitioners.at(k)->GetRows(0);
         auto d_histogram = dh::ToSpan(multi_hist);
         DeviceHistogramBuilder builder;
-        builder.Reset(&ctx, HistMakerTrainParam::CudaDefaultNodes(), d_histogram.size(),
-                      force_global);
+        builder.Reset(&ctx, HistMakerTrainParam::CudaDefaultNodes(d_histogram.size()),
+                      d_histogram.size(), force_global);
         impl->Visit(&ctx, {}, [&](auto&& acc) {
           builder.BuildHistogram(&ctx, acc, *fg, gpair.View(ctx.Device()).Values(), ridx,
                                  d_histogram);
@@ -458,8 +492,8 @@ class HistogramExternalMemoryTest : public ::testing::TestWithParam<std::tuple<f
       auto ridx = partitioner.GetRows(0);
       auto d_histogram = dh::ToSpan(single_hist);
       DeviceHistogramBuilder builder;
-      builder.Reset(&ctx, HistMakerTrainParam::CudaDefaultNodes(), d_histogram.size(),
-                    force_global);
+      builder.Reset(&ctx, HistMakerTrainParam::CudaDefaultNodes(d_histogram.size()),
+                    d_histogram.size(), force_global);
       concat.Visit(&ctx, {}, [&](auto&& acc) {
         builder.BuildHistogram(&ctx, acc, *fg, gpair.View(ctx.Device()).Values(), ridx,
                                d_histogram);

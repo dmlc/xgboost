@@ -192,8 +192,9 @@ struct GPUHistMakerDevice {
     /**
      * Other initializations
      */
-    this->histogram_.Reset(ctx_, this->hist_param_->MaxCachedHistNodes(ctx_->Device()),
-                           cuts_->TotalBins(), false);
+    this->histogram_.Reset(
+        ctx_, this->hist_param_->MaxCachedHistNodes(ctx_->Device(), cuts_->TotalBins()),
+        cuts_->TotalBins(), false);
     this->monitor.Stop(__func__);
     return p_fmat;
   }

@@ -3,6 +3,7 @@
  */
 #pragma once
 
+#include <algorithm>      // for clamp
 #include <cstddef>       // for size_t
 #include <cstdint>       // for int32_t
 #include <cuda/std/bit>  // for bit_cast
@@ -90,7 +91,7 @@ inline constexpr std::size_t kMaxFlushPercent = 25;
 class DeviceHistogramStorage {
  private:
   using GradientSumT = GradientPairInt64;
-  std::size_t stop_growing_size_{0};
+  std::size_t max_cached_nodes_{0};
   /** @brief Map nidx to starting index of its histogram. */
   std::map<int, size_t> nidx_map_;
   // Large buffer caching histograms. Histograms are zeroed when allocated, not on reset.
@@ -113,9 +114,7 @@ class DeviceHistogramStorage {
     nidx_map_.clear();
     overflow_nidx_map_.clear();
 
-    auto max_cached_bin_values =
-        static_cast<std::size_t>(n_total_bins) * max_cached_nodes * kNumItemsInGradientSum;
-    this->stop_growing_size_ = max_cached_bin_values;
+    this->max_cached_nodes_ = max_cached_nodes;
   }
 
   [[nodiscard]] bool HistogramExists(bst_node_t nidx) const {
@@ -132,9 +131,11 @@ class DeviceHistogramStorage {
     }
     // Number of items currently used in data
     const size_t used_size = nidx_map_.size() * HistogramSize();
-    const size_t new_used_size = used_size + HistogramSize() * new_nidxs.size();
-    CHECK_GE(this->stop_growing_size_, kNumItemsInGradientSum);
-    if (used_size >= this->stop_growing_size_) {
+    auto const n_nodes = nidx_map_.size() + new_nidxs.size();
+    const size_t new_used_size = n_nodes * HistogramSize();
+    CHECK_GT(n_total_bins_, 0);
+    // Keep the entire batch contiguous for AllReduceHist.
+    if (n_nodes > max_cached_nodes_) {
       // Use overflow
       // Delete previous entries
       overflow_nidx_map_.clear();
@@ -151,7 +152,10 @@ class DeviceHistogramStorage {
       CHECK_GE(data_.size(), used_size);
       // Expand if necessary
       if (data_.size() < new_used_size) {
-        data_.resize(std::max(data_.size() * 2, new_used_size));
+        auto nodes = std::clamp(2 * (data_.size() / HistogramSize()), n_nodes, max_cached_nodes_);
+        // Thrust can double capacity on resize. Reserve exactly the bounded growth first.
+        data_.reserve(nodes * HistogramSize());
+        data_.resize(nodes * HistogramSize());
       }
       // Append new histograms
       for (int nidx : new_nidxs) {
