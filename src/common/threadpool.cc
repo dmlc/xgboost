@@ -98,7 +98,7 @@ ThreadPool* GetGlobalThreadPool(std::int32_t n_threads) {
     owner_pid = pid;
   }
   CHECK_EQ(owner_pid, pid) << "Cannot use the XGBoost thread pool inherited from a parent process. "
-                          << "Use a fresh process or set nthread=1 in the forked child.";
+                           << "Use a fresh process or set nthread=1 in the forked child.";
 
   auto destroy = [](ThreadPool* pool) {
     // Joining the parent's workers during normal child exit would also be unsafe.
