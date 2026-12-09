@@ -4,8 +4,8 @@
 #pragma once
 
 #include <algorithm>  // for clamp, max
-#include <cstddef>  // for size_t
-#include <limits>   // for numeric_limits
+#include <cstddef>    // for size_t
+#include <limits>     // for numeric_limits
 
 #include "xgboost/base.h"        // for GradientPairInt64
 #include "xgboost/context.h"     // for Context

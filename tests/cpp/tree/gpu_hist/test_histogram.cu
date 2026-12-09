@@ -72,11 +72,13 @@ TEST(Histogram, CacheLimit) {
 TEST(Histogram, BatchCrossesCacheLimit) {
   auto ctx = MakeCUDACtx(0);
   DeviceHistogramStorage histogram;
+  // Release the initial reserve so this small test exercises capacity growth.
+  histogram.Data().shrink_to_fit();
   histogram.Reset(128, 5);
   histogram.AllocateHistograms(&ctx, {0});
   histogram.AllocateHistograms(&ctx, {1, 2});
   histogram.AllocateHistograms(&ctx, {3, 4});
-  ASSERT_EQ(histogram.Data().size(), 5 * histogram.HistogramSize());
+  ASSERT_EQ(histogram.Data().capacity(), 5 * histogram.HistogramSize());
 
   histogram.Reset(128, 4);
   histogram.AllocateHistograms(&ctx, {0, 1, 2});
