@@ -287,9 +287,16 @@ Parameters for Tree Booster
 Parameters for Non-Exact Tree Methods
 =====================================
 
-* ``max_cached_hist_node``, [default = 65536]
+* ``max_cached_hist_node``, [default = 65536 on CPU, automatic on GPU]
 
   Maximum number of cached nodes for histogram. This can be used with the ``hist`` and the ``approx`` tree methods.
+
+  On GPU, the default caches up to 4096 nodes and targets 2 GiB of cached histograms,
+  based on the total number of bins and split targets. At least one node can be cached.
+  A batch that does not fit in the cache uses a separate overflow buffer. Its capacity
+  grows to fit the largest such batch and is reused for smaller batches. This buffer
+  and temporary allocations can use additional GPU memory. An explicit value overrides
+  the automatic node limit.
 
   .. versionadded:: 2.0.0
 

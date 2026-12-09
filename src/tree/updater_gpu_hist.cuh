@@ -318,8 +318,9 @@ class MultiTargetHistMaker {
     auto n_total_bins = cuts_->TotalBins() * static_cast<bst_idx_t>(n_split_targets);
     CHECK_LT(n_total_bins, std::numeric_limits<bst_bin_t>::max())
         << "Too many histogram bins: n_total_bins = total_bins * n_targets";
-    histogram_.Reset(this->ctx_, this->hist_param_->MaxCachedHistNodes(ctx_->Device()),
-                     cuts_->TotalBins() * n_split_targets, force_global);
+    histogram_.Reset(this->ctx_,
+                     this->hist_param_->MaxCachedHistNodes(ctx_->Device(), n_total_bins),
+                     n_total_bins, force_global);
   }
 
   [[nodiscard]] GPUExpandEntry InitRoot(DMatrix* p_fmat, RegTree* p_tree) {
