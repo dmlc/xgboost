@@ -13,6 +13,7 @@ from xgboost import testing as tm
 from xgboost.testing.data import np_dtypes, pd_dtypes
 from xgboost.testing.predict import (
     predict_shape_cases,
+    run_base_margin_cache,
     run_base_margin_vs_base_score,
     run_predict_leaf,
     run_predict_shape,
@@ -76,6 +77,10 @@ def test_predict_shape(case: str) -> None:
 
 def test_base_margin_vs_base_score() -> None:
     run_base_margin_vs_base_score("cpu")
+
+
+def test_base_margin_cache() -> None:
+    run_base_margin_cache("cpu")
 
 
 class TestInplacePredict:

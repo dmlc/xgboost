@@ -107,32 +107,130 @@ TEST(GBTree, PredictionCache) {
   ASSERT_EQ(out_predictions.HostVector(), first_iter);
 }
 
+namespace {
+void TestPredictionCacheWithBaseMargin(Context const* ctx) {
+  size_t constexpr kRows = 64, kCols = 4;
+  LearnerModelState mparam{MakeMP(kCols, .5, 1, ctx->Device())};
+
+  std::unique_ptr<GradientBooster> p_gbm{GradientBooster::Create("gbtree", ctx, &mparam)};
+  auto& gbtree = dynamic_cast<gbm::GBTree&>(*p_gbm);
+  gbtree.Configure({{"tree_method", "hist"}});
+  auto p_m = RandomDataGenerator{kRows, kCols, 0}.Device(ctx->Device()).GenerateDMatrix();
+  GradientContainer gpair = GenerateRandomGradients(ctx, kRows, 1);
+
+  auto set_margin = [&](float v) {
+    p_m->Info().base_margin_.Reshape(kRows, 1);
+    p_m->Info().base_margin_.Data()->HostVector().assign(kRows, v);
+  };
+  auto predict = [&] {
+    HostDeviceVector<float> out;
+    gbtree.PredictBatch(p_m, &out, false, 0, 0);
+    return out.HostVector();
+  };
+  auto version = [&] {
+    return gbtree.PredictionCache(p_m.get()).version;
+  };
+  auto expect_diff = [](std::vector<float> const& lhs, std::vector<float> const& rhs, float diff) {
+    ASSERT_EQ(lhs.size(), rhs.size());
+    for (std::size_t i = 0; i < lhs.size(); ++i) {
+      ASSERT_NEAR(lhs[i] - rhs[i], diff, kRtEps);
+    }
+  };
+
+  set_margin(1.0f);
+  gbtree.DoBoost(p_m, &gpair, nullptr);
+  gbtree.DoBoost(p_m, &gpair, nullptr);
+  auto margin_1 = predict();
+  // The cache is used with a base margin.
+  ASSERT_EQ(version(), 2);
+  ASSERT_EQ(predict(), margin_1);
+  ASSERT_EQ(version(), 2);
+
+  // Change the base margin in place.
+  set_margin(2.0f);
+  auto margin_2 = predict();
+  ASSERT_EQ(version(), 2);
+  expect_diff(margin_2, margin_1, 1.0f);
+
+  // Remove the base margin, the base score is used instead.
+  p_m->Info().base_margin_ = linalg::Matrix<float>{};
+  auto no_margin = predict();
+  ASSERT_EQ(version(), 2);
+  expect_diff(no_margin, margin_1, -0.5f);
+
+  // Restore the base margin.
+  set_margin(1.0f);
+  expect_diff(predict(), margin_1, 0.0f);
+
+  // Change the base margin between two boosting rounds.
+  gbtree.DoBoost(p_m, &gpair, nullptr);
+  ASSERT_EQ(version(), 3);
+  set_margin(2.0f);
+  gbtree.DoBoost(p_m, &gpair, nullptr);
+  auto margin_2_after = predict();
+  ASSERT_EQ(version(), 4);
+  set_margin(1.0f);
+  auto margin_1_after = predict();
+  ASSERT_EQ(version(), 4);
+  expect_diff(margin_2_after, margin_1_after, 1.0f);
+}
+}  // anonymous namespace
+
 TEST(GBTree, PredictionCacheWithBaseMargin) {
+  Context ctx;
+  TestPredictionCacheWithBaseMargin(&ctx);
+}
+
+#if defined(XGBOOST_USE_CUDA)
+TEST(GBTree, PredictionCacheWithBaseMarginCUDA) {
+  auto ctx = MakeCUDACtx(0);
+  TestPredictionCacheWithBaseMargin(&ctx);
+}
+#endif  // defined(XGBOOST_USE_CUDA)
+
+TEST(GBTree, PredictionCacheBoostWithoutPrediction) {
+  // Boost with custom gradient when the cache does not have all the existing trees.
   size_t constexpr kRows = 16, kCols = 4;
   Context ctx;
   LearnerModelState mparam{MakeMP(kCols, .5, 1)};
 
   std::unique_ptr<GradientBooster> p_gbm{GradientBooster::Create("gbtree", &ctx, &mparam)};
   auto& gbtree = dynamic_cast<gbm::GBTree&>(*p_gbm);
-
   gbtree.Configure({{"tree_method", "hist"}});
   auto p_m = RandomDataGenerator{kRows, kCols, 0}.GenerateDMatrix();
 
-  HostDeviceVector<float> out_predictions;
-  p_m->Info().base_margin_.Reshape(kRows, 1);
-  p_m->Info().base_margin_.Data()->HostVector().assign(kRows, 1.0f);
-  gbtree.PredictBatch(p_m, &out_predictions, false, 0, 0);
-  auto first = out_predictions.HostVector();
-  ASSERT_EQ(0, gbtree.PredictionCache(p_m.get()).version);
+  auto boost = [&](std::shared_ptr<DMatrix> p_fmat) {
+    auto gpair = GenerateRandomGradients(&ctx, kRows, 1);
+    gbtree.DoBoost(p_fmat, &gpair, nullptr);
+  };
+  auto check = [&](std::shared_ptr<DMatrix> p_fmat) {
+    HostDeviceVector<float> cached, fresh;
+    gbtree.PredictBatch(p_fmat, &cached, false, 0, 0);
+    gbtree.PredictBatch(RandomDataGenerator{kRows, kCols, 0}.GenerateDMatrix(), &fresh, false, 0,
+                        0);
+    ASSERT_EQ(cached.ConstHostVector(), fresh.ConstHostVector());
+  };
 
-  p_m->Info().base_margin_.Data()->HostVector().assign(kRows, 2.0f);
-  gbtree.PredictBatch(p_m, &out_predictions, false, 0, 0);
-  auto second = out_predictions.HostVector();
-  ASSERT_EQ(0, gbtree.PredictionCache(p_m.get()).version);
-
-  for (size_t i = 0; i < kRows; ++i) {
-    ASSERT_NEAR(second[i] - first[i], 1.0f, kRtEps);
+  for (std::size_t i = 0; i < 4; ++i) {
+    boost(p_m);
   }
+  check(p_m);
+
+  // The cache has a part of the trees.
+  HostDeviceVector<float> out;
+  gbtree.PredictBatch(p_m, &out, false, 0, 2);
+  boost(p_m);
+  check(p_m);
+
+  // The cache has the output of a slice.
+  gbtree.PredictBatch(p_m, &out, false, 1, 3);
+  boost(p_m);
+  check(p_m);
+
+  // A DMatrix without a cache.
+  auto p_other = RandomDataGenerator{kRows, kCols, 0}.GenerateDMatrix();
+  boost(p_other);
+  check(p_other);
 }
 
 TEST(GBTree, WrongUpdater) {

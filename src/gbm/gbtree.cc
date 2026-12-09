@@ -13,6 +13,7 @@
 #include <algorithm>  // for equal, any_of
 #include <cstddef>    // for size_t
 #include <cstdint>    // for uint32_t
+#include <cstring>    // for memcmp
 #include <memory>
 #include <string>
 #include <utility>
@@ -183,6 +184,50 @@ void GPUDartPredictInc(common::Span<float>, common::Span<float>, float, size_t, 
 }
 #endif
 
+bool GPUBitwiseEqual(Context const*, HostDeviceVector<float> const&, HostDeviceVector<float> const&)
+#if defined(XGBOOST_USE_CUDA)
+    ;  // NOLINT
+#else
+{
+  common::AssertGPUSupport();
+  return false;
+}
+#endif
+
+namespace {
+/** @brief Whether the base margin in the cache is the same as the one in the DMatrix. */
+bool SameBaseMargin(Context const* ctx, HostDeviceVector<float> const& cached,
+                    MetaInfo const& info) {
+  auto const& margin = *info.base_margin_.Data();
+  if (cached.Size() != margin.Size()) {
+    return false;
+  }
+  if (margin.Empty()) {
+    return true;
+  }
+  // Compare on the device that has the base margin, to avoid copying it to another device.
+  if (ctx->IsCUDA() && margin.DeviceCanRead()) {
+    return GPUBitwiseEqual(ctx, cached, margin);
+  }
+  // Compare the bits, so that NaN is equal to NaN.
+  auto const& h_cached = cached.ConstHostVector();
+  auto const& h_margin = margin.ConstHostVector();
+  return std::memcmp(h_cached.data(), h_margin.data(), margin.Size() * sizeof(float)) == 0;
+}
+
+/**
+ * @brief Keep a copy of the base margin used to initialize the cached predictions. The copy is on
+ *        the same device as the base margin.
+ */
+void CacheBaseMargin(MetaInfo const& info, PredictionCacheEntry* cache) {
+  auto const& margin = *info.base_margin_.Data();
+  cache->base_margin.Resize(margin.Size());
+  if (!margin.Empty()) {
+    cache->base_margin.Copy(margin);
+  }
+}
+}  // namespace
+
 void GBTree::DoBoost(std::shared_ptr<DMatrix> p_fmat, GradientContainer* in_gpair,
                      ObjFunction const*) {
   auto predt = prediction_cache_.Cache(p_fmat, ctx_->Device());
@@ -221,15 +266,23 @@ void GBTree::DoBoost(std::shared_ptr<DMatrix> p_fmat, GradientContainer* in_gpai
   if (predt->predictions.Size() == 0 && p_fmat->Info().num_row_ != 0) {
     CHECK_EQ(predt->version, 0);
     predictor::InitOutPredictions(ctx_, p_fmat->Info(), &predt->predictions, model_);
+    CacheBaseMargin(p_fmat->Info(), predt.get());
   }
   auto out = linalg::MakeTensorView(ctx_, &predt->predictions, p_fmat->Info().num_row_,
                                     model_.learner_model_state->OutputLength());
   CHECK_NE(n_groups, 0);
 
+  // The new trees can be added to the cache only if it has all the existing trees. This is not the
+  // case if the user boosts an existing model with custom gradient without running prediction.
+  bool const cache_is_current = predt->version == static_cast<std::uint32_t>(this->BoostedRounds());
+
   auto predict_from_node_positions = [&](std::vector<HostDeviceVector<bst_node_t>>& positions,
                                          TreesOneGroup const& trees,
                                          linalg::MatrixView<float> out_preds) {
     CHECK_EQ(positions.size(), trees.size());
+    if (!cache_is_current) {
+      return false;
+    }
     for (auto& position : positions) {
       if (out_preds.Shape(0) != 0 && position.Size() != out_preds.Shape(0)) {
         return false;
@@ -674,12 +727,14 @@ std::vector<bst_ulong> GBTree::PredictBatch(std::shared_ptr<DMatrix> p_fmat,
   // We can preserve the cache only when:
   // - prediction is unweighted
   // - prediction starts from iteration 0, so the result is a cacheable prefix
-  auto preserve_cache = tree_weights_override == nullptr && model_.TreeWeights() == nullptr &&
-                        p_fmat->Info().base_margin_.Empty() && layer_begin == 0;
+  auto preserve_cache =
+      tree_weights_override == nullptr && model_.TreeWeights() == nullptr && layer_begin == 0;
   // We can reuse the existing cached prefix only when:
   // - the result itself is cacheable
+  // - the base margin has not changed since the cache was initialized
   // - the requested range does not move backwards past the cached version
-  auto reuse_cache = preserve_cache && layer_end >= static_cast<bst_layer_t>(cache_version);
+  auto reuse_cache = preserve_cache && SameBaseMargin(ctx_, cache->base_margin, p_fmat->Info()) &&
+                     layer_end >= static_cast<bst_layer_t>(cache_version);
   // Initialize output when:
   // - the cached prefix cannot be reused, or
   // - the cache is valid but still empty
@@ -699,6 +754,7 @@ std::vector<bst_ulong> GBTree::PredictBatch(std::shared_ptr<DMatrix> p_fmat,
     // cache->Size() can be non-zero as it's initialized here before any
     // tree is built at the 0^th iterator.
     predictor::InitOutPredictions(ctx_, p_fmat->Info(), &cache->predictions, model_);
+    CacheBaseMargin(p_fmat->Info(), cache.get());
   }
 
   auto [tree_begin, tree_end] = detail::LayerToTree(model_, prediction_begin, layer_end);

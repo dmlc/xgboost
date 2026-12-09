@@ -325,3 +325,44 @@ def run_base_margin_vs_base_score(device: Device) -> None:
     predt_1 = booster.predict(Xy)
 
     np.testing.assert_allclose(predt_0, predt_1)
+
+
+def run_base_margin_cache(device: Device, margin_on_device: bool = False) -> None:
+    """Test the prediction cache with a base margin that changes."""
+    rng = np.random.default_rng(2025)
+    n_samples, n_features, n_classes = 256, 8, 3
+    X = rng.normal(size=(n_samples, n_features))
+    y = rng.integers(0, n_classes, size=n_samples)
+
+    def margin() -> Any:
+        values = rng.normal(size=(n_samples, n_classes)).astype(np.float32)
+        if margin_on_device:
+            return import_cupy().array(values)
+        return values
+
+    def check(booster: Booster, Xy: DMatrix, base_margin: Any) -> None:
+        # Compare with a new DMatrix, which has no cache.
+        cached = booster.predict(Xy, output_margin=True)
+        fresh = booster.predict(DMatrix(X, base_margin=base_margin), output_margin=True)
+        np.testing.assert_allclose(cached, fresh, rtol=1e-6)
+
+    params = {"objective": "multi:softprob", "num_class": n_classes, "device": device}
+    base_margin = margin()
+    Xy = DMatrix(X, y, base_margin=base_margin)
+    booster = train(
+        params, Xy, num_boost_round=4, evals=[(Xy, "Train")], verbose_eval=False
+    )
+    check(booster, Xy, base_margin)
+
+    # Change the base margin, then continue training.
+    base_margin = margin()
+    Xy.set_base_margin(base_margin)
+    check(booster, Xy, base_margin)
+    booster = train(params, Xy, num_boost_round=4, xgb_model=booster)
+    check(booster, Xy, base_margin)
+
+    # Boost with custom gradient after the cache is released.
+    booster = booster.reset()
+    grad = rng.normal(size=(n_samples, n_classes)).astype(np.float32)
+    booster.boost(Xy, 8, grad=grad, hess=np.ones_like(grad))
+    check(booster, Xy, base_margin)

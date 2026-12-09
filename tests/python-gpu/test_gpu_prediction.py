@@ -12,6 +12,7 @@ from xgboost import testing as tm
 from xgboost.compat import import_cupy
 from xgboost.testing.predict import (
     predict_shape_cases,
+    run_base_margin_cache,
     run_base_margin_vs_base_score,
     run_predict_leaf,
     run_predict_shape,
@@ -648,6 +649,11 @@ def test_predict_shape(case: str) -> None:
 
 def test_base_margin_vs_base_score() -> None:
     run_base_margin_vs_base_score("cuda")
+
+
+@pytest.mark.parametrize("margin_on_device", [False, True])
+def test_base_margin_cache(margin_on_device: bool) -> None:
+    run_base_margin_cache("cuda", margin_on_device)
 
 
 @pytest.mark.skipif(**tm.no_sklearn())

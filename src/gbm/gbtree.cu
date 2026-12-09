@@ -1,6 +1,10 @@
 /**
- * Copyright 2021-2025, XGBoost Contributors
+ * Copyright 2021-2026, XGBoost Contributors
  */
+
+#include <thrust/equal.h>  // for equal
+
+#include <cuda/functional>  // for proclaim_return_type
 
 #include "../common/cuda_compat.cuh"  // for CUDA compatibility
 #include "../common/cuda_context.cuh"
@@ -9,6 +13,21 @@
 #include "xgboost/linalg.h"              // for Matrix
 
 namespace xgboost::gbm {
+bool GPUBitwiseEqual(Context const *ctx, HostDeviceVector<float> const &lhs,
+                     HostDeviceVector<float> const &rhs) {
+  CHECK_EQ(lhs.Size(), rhs.Size());
+  lhs.SetDevice(ctx->Device());
+  rhs.SetDevice(ctx->Device());
+  auto d_lhs = lhs.ConstDeviceSpan();
+  auto d_rhs = rhs.ConstDeviceSpan();
+  return thrust::equal(ctx->CUDACtx()->CTP(), d_lhs.data(), d_lhs.data() + d_lhs.size(),
+                       d_rhs.data(),
+                       cuda::proclaim_return_type<bool>([] __device__(float l, float r) {
+                         // Compare the bits, so that NaN is equal to NaN.
+                         return __float_as_uint(l) == __float_as_uint(r);
+                       }));
+}
+
 void GPUCopyGradient(Context const *ctx, linalg::Matrix<GradientPair> const *in_gpair,
                      bst_group_t group_id, linalg::Matrix<GradientPair> *out_gpair) {
   auto v_in = in_gpair->View(ctx->Device()).Slice(linalg::All(), group_id);
