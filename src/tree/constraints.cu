@@ -13,7 +13,6 @@
 #include "param.h"
 #include "xgboost/logging.h"
 #include "xgboost/span.h"
-#include "xgboost/tree_model.h"  // for RegTree
 
 namespace xgboost {
 
@@ -65,7 +64,7 @@ void FeatureInteractionConstraintDevice::Reset(Context const* ctx, tree::TrainPa
     state_.reset();
     return;
   }
-  if (!state_ || state_->constraints != spec) {
+  if (!state_ || state_->constraints != spec || this->Features() != n_features) {
     state_.emplace(ctx, spec, n_features);
   }
 
@@ -82,13 +81,11 @@ __global__ void InteractionConstraintSplitKernel(
     bst_feature_t split_feature, bool is_root,
     common::Span<FeatureInteractionConstraintDevice::GroupId const> groups,
     common::Span<bst_feature_t const> members, common::Span<std::size_t const> group_ptr,
-    LBitField64 parent_groups, LBitField64 left_groups, LBitField64 right_groups,
-    LBitField64 left_features, LBitField64 right_features) {
+    LBitField64 parent_groups, LBitField64 groups_out, LBitField64 features_out) {
   auto group_idx_in_set = blockIdx.x;  // ID for IC groups that a feature belongs to
   if (group_idx_in_set == 0 && threadIdx.x == 0) {
     // A feature outside all groups can still be used repeatedly.
-    left_features.Set(split_feature);
-    right_features.Set(split_feature);
+    features_out.Set(split_feature);
   }
   if (group_idx_in_set >= groups.size()) {
     return;
@@ -99,30 +96,27 @@ __global__ void InteractionConstraintSplitKernel(
   }
   if (threadIdx.x == 0) {
     // The current group becomes valid for the left and right child
-    left_groups.Set(ic_group_idx);
-    right_groups.Set(ic_group_idx);
+    groups_out.Set(ic_group_idx);
   }
   auto end = group_ptr[ic_group_idx + 1];
   for (auto i = group_ptr[ic_group_idx] + threadIdx.x; i < end; i += blockDim.x) {
     // Enable each feature in the group.
-    left_features.Set(members[i]);
-    right_features.Set(members[i]);
+    features_out.Set(members[i]);
   }
 }
 
-void FeatureInteractionConstraintDevice::Split(Context const* ctx, bst_node_t nidx,
-                                               bst_feature_t feature_id, bst_node_t left_idx,
-                                               bst_node_t right_idx) {
+void FeatureInteractionConstraintDevice::Split(Context const* ctx, bst_node_t parent,
+                                               bst_node_t nidx, bst_feature_t feature_id) {
   if (!state_) {
     return;
   }
   auto& state = *state_;
-  detail::CheckFeatureInteractionSplit(nidx, left_idx, right_idx);
-  CHECK_GE(std::min({nidx, left_idx, right_idx}), 0);
-  CHECK_LT(std::max({nidx, left_idx, right_idx}), state.n_nodes);
-
+  CHECK_GE(nidx, 0);
+  CHECK_LT(nidx, state.n_nodes);
+  CHECK_NE(parent, nidx);
+  CHECK_LT(parent, state.n_nodes);
   auto n_words = LBitField64::ComputeStorageSize(state.group_ptr.size() - 1);
-  auto required = (static_cast<std::size_t>(std::max(left_idx, right_idx)) + 1) * n_words;
+  auto required = (static_cast<std::size_t>(nidx) + 1) * n_words;
   if (state.node_groups.size() < required) {
     auto max_words = static_cast<std::size_t>(state.n_nodes) * n_words;
     auto new_size = std::clamp(state.node_groups.size() * 2, required, max_words);
@@ -137,9 +131,8 @@ void FeatureInteractionConstraintDevice::Split(Context const* ctx, bst_node_t ni
   CHECK_LE(groups.size(), std::numeric_limits<GroupId>::max());
   auto n_blocks = static_cast<std::uint32_t>(std::max<std::size_t>(1, groups.size()));
   dh::LaunchKernel{n_blocks, 256u, 0, ctx->CUDACtx()->Stream()}(  // NOLINT
-      InteractionConstraintSplitKernel, feature_id, nidx == RegTree::kRoot, groups,
-      dh::ToSpan(state.members), dh::ToSpan(state.group_ptr), group_masks[nidx],
-      group_masks[left_idx], group_masks[right_idx], feature_masks[left_idx],
-      feature_masks[right_idx]);
+      InteractionConstraintSplitKernel, feature_id, parent < 0, groups, dh::ToSpan(state.members),
+      dh::ToSpan(state.group_ptr), group_masks[parent < 0 ? nidx : parent], group_masks[nidx],
+      feature_masks[nidx]);
 }
 }  // namespace xgboost

@@ -106,10 +106,10 @@ TEST(GPUFeatureInteractionConstraint, Init) {
     ASSERT_EQ(_128_end - _128_beg, 2);
     ASSERT_EQ(d_sets[_128_beg], 1);
     ASSERT_EQ(d_sets[_128_end - 1], 2);
-    constraints.Split(&ctx, 0, 128, 1, 2);
-    CompareBitField(constraints.FeatureMasks()[1], {3, 5, 127, 128});
+    constraints.Split(&ctx, -1, 0, 128);
+    CompareBitField(constraints.FeatureMasks()[0], {3, 5, 127, 128});
     constraints.Reset(&ctx, param, kFeatures);
-    CompareBitField(constraints.FeatureMasks()[1], {});
+    CompareBitField(constraints.FeatureMasks()[0], {});
   }
 }
 
@@ -120,19 +120,15 @@ TEST(GPUFeatureInteractionConstraint, Split) {
   FConstraintWrapper constraints;
   constraints.Reset(&ctx, param, kFeatures);
 
-  constraints.Split(&ctx, 0, /*feature_id=*/1, 1, 2);
-  for (auto nid : {1, 2}) {
-    CompareBitField(constraints.FeatureMasks()[nid], {1, 2});
-  }
-  constraints.Split(&ctx, 1, /*feature_id=*/2, 3, 4);
-  for (auto nid : {2, 3, 4}) {
-    CompareBitField(constraints.FeatureMasks()[nid], {1, 2});
-  }
+  constraints.Split(&ctx, -1, 0, 1);
+  CompareBitField(constraints.FeatureMasks()[0], {1, 2});
+  constraints.Split(&ctx, 0, 1, 2);
+  CompareBitField(constraints.FeatureMasks()[1], {1, 2});
 }
 
 namespace {
 struct NodeFeatures {
-  bst_node_t nidx;
+  bst_node_t parent;
   common::Span<bst_feature_t const> feature_set;
 };
 
@@ -144,7 +140,7 @@ bst_feature_t QueryBatch(Context const* ctx, FeatureInteractionConstraintDevice*
   dh::CopyTo(d_inputs, &evaluated, ctx->CUDACtx()->Stream());
   ctx->CUDACtx()->Stream().Sync();
   for (std::size_t i = 0; i < inputs.size(); ++i) {
-    EXPECT_EQ(evaluated[i].nidx, inputs[i].nidx);
+    EXPECT_EQ(evaluated[i].parent, inputs[i].parent);
     EXPECT_EQ(evaluated[i].feature_set.data(), inputs[i].feature_set.data());
     EXPECT_EQ(evaluated[i].feature_set.size(), inputs[i].feature_set.size());
   }
@@ -152,8 +148,8 @@ bst_feature_t QueryBatch(Context const* ctx, FeatureInteractionConstraintDevice*
 }
 
 auto QueryNodeFeatures(Context const* ctx, FeatureInteractionConstraintDevice* constraints,
-                       common::Span<bst_feature_t const> sampled, bst_node_t nidx) {
-  NodeFeatures input{nidx, sampled};
+                       common::Span<bst_feature_t const> sampled, bst_node_t parent) {
+  NodeFeatures input{parent, sampled};
   QueryBatch(ctx, constraints, common::Span{&input, 1});
   return input.feature_set;
 }
@@ -180,7 +176,7 @@ TEST(GPUFeatureInteractionConstraint, Query) {
     dh::device_vector<bst_feature_t> d_input_feature_list(h_input_feature_list);
     common::Span<bst_feature_t> s_input_feature_list = dh::ToSpan(d_input_feature_list);
 
-    auto s_output = QueryNodeFeatures(&ctx, &constraints, s_input_feature_list, 0);
+    auto s_output = QueryNodeFeatures(&ctx, &constraints, s_input_feature_list, -1);
     CompareFeatureList(s_output, h_input_feature_list);
   }
   {
@@ -188,19 +184,19 @@ TEST(GPUFeatureInteractionConstraint, Query) {
     bst_feature_t constexpr kFeatures = 6;
     FConstraintWrapper constraints;
     constraints.Reset(&ctx, param, kFeatures);
-    constraints.Split(&ctx, /*node_id=*/0, /*feature_id=*/1, /*left_id=*/1, /*right_id=*/2);
+    constraints.Split(&ctx, -1, 0, 1);
     dh::device_vector<bst_feature_t> sampled{0, 1, 2, 3};
     auto features = dh::ToSpan(sampled);
-    NodeFeatures empty[]{{1, features.first(1)}, {2, features.first(1)}};
+    NodeFeatures empty[]{{0, features.first(1)}, {0, features.first(1)}};
     ASSERT_EQ(QueryBatch(&ctx, &constraints, common::Span<NodeFeatures>{empty}), 0);
     ASSERT_TRUE(empty[0].feature_set.empty());
     ASSERT_TRUE(empty[1].feature_set.empty());
     ASSERT_EQ(constraints.ResultCapacity(), 0);
 
-    NodeFeatures batch[]{{1, features.first(2)},
-                         {2, features.subspan(2)},
-                         {1, features.subspan(1, 2)},
-                         {2, features.first(1)}};
+    NodeFeatures batch[]{{0, features.first(2)},
+                         {0, features.subspan(2)},
+                         {0, features.subspan(1, 2)},
+                         {0, features.first(1)}};
     ASSERT_EQ(QueryBatch(&ctx, &constraints, common::Span<NodeFeatures>{batch}), 2);
     CompareFeatureList(batch[0].feature_set, {1});
     CompareFeatureList(batch[1].feature_set, {2});
@@ -215,11 +211,11 @@ TEST(GPUFeatureInteractionConstraint, Query) {
     param.interaction_constraints = R"([[1, 2, 510], [2, 4, 512, 1026]])";
     FConstraintWrapper constraints;
     constraints.Reset(&ctx, param, 1027);
-    constraints.Split(&ctx, 0, 2, 1, 2);
+    constraints.Split(&ctx, -1, 0, 2);
 
     dh::device_vector<bst_feature_t> sampled(514);
     thrust::sequence(sampled.begin(), sampled.end(), 0, 2);
-    auto output = QueryNodeFeatures(&ctx, &constraints, dh::ToSpan(sampled), 1);
+    auto output = QueryNodeFeatures(&ctx, &constraints, dh::ToSpan(sampled), 0);
     CompareFeatureList(output, {2, 4, 510, 512, 1026});
   }
 
@@ -234,10 +230,8 @@ TEST(GPUFeatureInteractionConstraint, Query) {
     std::vector<bst_feature_t> h_input_feature_list{0, 1, 2, 3, 4, 5};
     dh::device_vector<bst_feature_t> d_input_feature_list(h_input_feature_list);
     common::Span<bst_feature_t> s_input_feature_list = dh::ToSpan(d_input_feature_list);
-    constraints.Split(&ctx, /*node_id=*/0, /*feature_id=*/2, /*left_id=*/1, /*right_id=*/2);
-    auto s_output = QueryNodeFeatures(&ctx, &constraints, s_input_feature_list, 1);
-    CompareFeatureList(s_output, {2});
-    s_output = QueryNodeFeatures(&ctx, &constraints, s_input_feature_list, 2);
+    constraints.Split(&ctx, -1, 0, 2);
+    auto s_output = QueryNodeFeatures(&ctx, &constraints, s_input_feature_list, 0);
     CompareFeatureList(s_output, {2});
   }
 }
@@ -252,13 +246,13 @@ TEST(GPUFeatureInteractionConstraint, WideBatch) {
   constraints.Reset(&ctx, param, kFeatures);
   // Feature 0 belongs to no group, so every descendant can only split on 0.
   for (bst_node_t nidx = 0; nidx < kChildren - 1; ++nidx) {
-    constraints.Split(&ctx, nidx, 0, 2 * nidx + 1, 2 * nidx + 2);
+    constraints.Split(&ctx, nidx == 0 ? -1 : (nidx - 1) / 2, nidx, 0);
   }
   dh::device_vector<bst_feature_t> features(kFeatures);
   thrust::sequence(features.begin(), features.end());
   std::vector<NodeFeatures> inputs;
   for (bst_node_t i = 0; i < kChildren; ++i) {
-    inputs.push_back({kChildren - 1 + i, dh::ToSpan(features)});
+    inputs.push_back({(kChildren - 2 + i) / 2, dh::ToSpan(features)});
   }
   ASSERT_EQ(QueryBatch(&ctx, &constraints, common::Span{inputs}), 1);
   ASSERT_EQ(constraints.ResultCapacity(), kChildren);
@@ -284,28 +278,29 @@ TEST(GPUFeatureInteractionConstraint, PathMatchesCPU) {
     FeatureInteractionConstraintHost cpu;
     cpu.Configure(param, kFeatures);
     gpu.Reset(&ctx, param, kFeatures);
-    auto check = [&](bst_node_t nid) {
+    auto check = [&](bst_node_t nid, bst_node_t parent) {
       std::vector<bst_feature_t> expected;
       for (bst_feature_t f = 0; f < kFeatures; ++f) {
         if (cpu.Query(nid, f)) {
           expected.push_back(f);
         }
       }
-      CompareFeatureList(QueryNodeFeatures(&ctx, &gpu, dh::ToSpan(sampled), nid), expected);
+      CompareFeatureList(QueryNodeFeatures(&ctx, &gpu, dh::ToSpan(sampled), parent), expected);
     };
-    auto split = [&](bst_node_t nid, bst_feature_t f, bst_node_t left, bst_node_t right) {
+    auto split = [&](bst_node_t parent, bst_node_t nid, bst_feature_t f, bst_node_t left,
+                     bst_node_t right) {
       ASSERT_TRUE(cpu.Query(nid, f));
       cpu.Split(nid, f, left, right);
-      gpu.Split(&ctx, nid, f, left, right);
-      check(left);
-      check(right);
+      gpu.Split(&ctx, parent, nid, f);
+      check(left, nid);
+      check(right, nid);
     };
-    check(0);
-    split(0, root_feature, 1, 2);
-    split(1, left_feature, 3, 4);
-    check(2);
-    split(2, right_feature, 5, 6);
-    check(3);
+    check(0, -1);
+    split(-1, 0, root_feature, 1, 2);
+    split(0, 1, left_feature, 3, 4);
+    check(2, 0);
+    split(0, 2, right_feature, 5, 6);
+    check(3, 1);
   };
 
   check_paths("[[0,1],[1,3,4]]", 0, 1, 0);

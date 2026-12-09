@@ -36,6 +36,7 @@ GradientQuantiser DummyRoundingFactor(Context const* ctx) {
 // replicated across all targets by the evaluator.
 struct Node {
   bst_node_t nidx;
+  bst_node_t parent{-1};
   std::vector<GradientPairPrecise> parent_sum;  // [n_targets]
   std::vector<GradientPairPrecise> histogram;   // [n_targets, n_bins]
 
@@ -68,7 +69,6 @@ class EvalHelper {
   TrainParam param_;
   std::vector<dh::device_vector<GradientPairInt64>> storage_;
   dh::device_vector<bst_feature_t> feature_set_;
-  dh::device_vector<EvaluateSplitInputs> inputs_;
 
  public:
   GradientQuantiser quantiser;
@@ -121,12 +121,11 @@ class EvalHelper {
             dh::ToSpan(feature_types_),
             cat_storage_size_,
             static_cast<bst_bin_t>(cut_values_.size()),
-            static_cast<bst_feature_t>(feature_set_.size()),
             EvalParam{param_}};
   }
 
-  common::Span<EvaluateSplitInputs const> MakeInputs(std::vector<Node> const& nodes,
-                                                     std::vector<bst_feature_t> const& fset) {
+  std::vector<EvaluateSplitInputs> MakeInputs(std::vector<Node> const& nodes,
+                                              std::vector<bst_feature_t> const& fset) {
     feature_set_ = fset;
     storage_.clear();
     storage_.reserve(nodes.size());
@@ -142,28 +141,19 @@ class EvalHelper {
         }
       }
       auto d_data = dh::ToSpan(storage_.emplace_back(h_data));
-      h_inputs.push_back({node.nidx, 0, d_data.subspan(0, n_targets_), dh::ToSpan(feature_set_),
-                          d_data.subspan(n_targets_)});
+      h_inputs.push_back({node.nidx, 0, node.parent, d_data.subspan(0, n_targets_),
+                          dh::ToSpan(feature_set_), d_data.subspan(n_targets_)});
     }
-    inputs_ = h_inputs;
-    return dh::ToSpan(inputs_);
+    return h_inputs;
   }
 
   std::vector<Result> Evaluate(std::vector<Node> const& nodes,
                                std::vector<bst_feature_t> const& fset, bool is_dense = false) {
-    auto d_inputs = this->MakeInputs(nodes, fset);
-    dh::device_vector<GPUExpandEntry> d_out(nodes.size());
-    bst_node_t max_nidx = 0;
-    for (auto const& node : nodes) {
-      max_nidx = std::max(max_nidx, node.nidx);
-    }
+    auto inputs = this->MakeInputs(nodes, fset);
+    std::vector<GPUExpandEntry> h_out(nodes.size());
     auto shared = this->Shared();
     shared.is_dense = is_dense;
-    evaluator.EvaluateSplits(ctx_, d_inputs, shared, max_nidx, dh::ToSpan(d_out));
-    evaluator.CopyToHost(ctx_, 0, max_nidx);
-    ctx_->CUDACtx()->Stream().Sync();
-    std::vector<GPUExpandEntry> h_out(d_out.size());
-    thrust::copy(d_out.cbegin(), d_out.cend(), h_out.begin());
+    evaluator.EvaluateSplits(ctx_, inputs, shared, h_out, /*copy_weights=*/true);
 
     auto weights = evaluator.GetHostNodeWeights();
     auto to_vec = [](common::Span<float const> s) {
@@ -215,6 +205,25 @@ TEST_F(TestCategoricalSplitWithMissing, GPUHistEvaluator) {
                     r.entry.split.IsCategorical(), r.entry.split.dir == kLeftDir,
                     eval.quantiser.ToFloatingPoint(r.left_sum[0]),
                     eval.quantiser.ToFloatingPoint(r.right_sum[0]));
+}
+
+TEST(GpuHist, EvaluateInteractionConstraints) {
+  auto ctx = MakeCUDACtx(0);
+  auto param = ZeroParam();
+  param.interaction_constraints = "[[0], [1]]";
+  EvalHelper eval{&ctx, param, {0, 2, 4}, {0, 1, 0, 1}};
+  // Feature 1 has the higher gain, but only feature 0 is sampled at the root.
+  Node root{0, {0, 2}, {{-1, 1}, {1, 1}, {-4, 1}, {4, 1}}};
+  ASSERT_EQ(eval.EvaluateOne(root, {0}).entry.findex, 0);
+
+  Node left = root, right = root;
+  left.nidx = 1;
+  right.nidx = 2;
+  left.parent = right.parent = root.nidx;
+  auto children = eval.Evaluate({left, right}, {0, 1});
+  ASSERT_EQ(children.size(), 2);
+  EXPECT_EQ(children[0].entry.findex, 0);
+  EXPECT_EQ(children[1].entry.findex, 0);
 }
 
 TEST(GpuHist, PartitionBasic) {
@@ -284,9 +293,10 @@ TEST(GpuHist, PartitionInterleavedFeatures) {
   std::vector<GradientPairPrecise> tied_node_0(11, {-1.0, 1.0}), tied_node_1(11, {-1.0, 1.0});
   tied_node_0[0] = tied_node_0[8] = {-4.0, 1.0};
   tied_node_1[1] = tied_node_1[8] = {-4.0, 1.0};
-  auto d_inputs = eval.MakeInputs({{0, parent, tied_node_0}, {1, parent, tied_node_1}}, fset);
+  dh::device_vector<EvaluateSplitInputs> d_inputs =
+      eval.MakeInputs({{0, parent, tied_node_0}, {1, parent, tied_node_1}}, fset);
   auto shared = eval.Shared();
-  auto sorted = eval.evaluator.SortHistogram(&ctx, d_inputs, shared);
+  auto sorted = eval.evaluator.SortHistogram(&ctx, dh::ToSpan(d_inputs), shared);
   auto check_order = [&](std::size_t node, std::size_t first_bin,
                          std::vector<bst_bin_t> const& expected) {
     auto bins = sorted.subspan(node * shared.n_total_bins_per_target + first_bin, expected.size());
@@ -306,7 +316,7 @@ TEST(GpuHist, PartitionInterleavedFeatures) {
   eval.evaluator.Reset(&ctx, shared.feature_segments, shared.n_total_bins_per_target,
                        shared.feature_types, shared.cat_storage_size != 0, tparam,
                        shared.Targets());
-  EXPECT_TRUE(eval.evaluator.SortHistogram(&ctx, d_inputs, shared).empty());
+  EXPECT_TRUE(eval.evaluator.SortHistogram(&ctx, dh::ToSpan(d_inputs), shared).empty());
 }
 
 // Numerical and one-hot splits don't depend on the number of targets. Each single-target node

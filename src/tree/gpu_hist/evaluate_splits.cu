@@ -483,24 +483,28 @@ __global__ __launch_bounds__(kBlockThreads) void FinalizeSplitsKernel(
 }
 }  // anonymous namespace
 
-void GPUHistEvaluator::EvaluateSplits(Context const *ctx,
-                                      common::Span<EvaluateSplitInputs const> d_inputs,
-                                      EvaluateSplitSharedInputs const &shared_inputs,
-                                      bst_node_t max_nidx,
-                                      common::Span<GPUExpandEntry> out_splits) {
+void GPUHistEvaluator::EvaluateSplits(Context const *ctx, common::Span<EvaluateSplitInputs> inputs,
+                                      EvaluateSplitSharedInputs shared_inputs,
+                                      common::Span<GPUExpandEntry> out, bool copy_weights) {
   xgboost_NVTX_FN_RANGE();
   auto n_targets = shared_inputs.Targets();
   auto evaluator = this->GetEvaluator();
   CHECK_EQ(n_targets, evaluator.n_targets);
-  auto n_features = shared_inputs.max_active_feature;
-  CHECK_LT(n_features, shared_inputs.feature_segments.size());
-
-  std::uint32_t n_nodes = d_inputs.size();
-  CHECK_EQ(n_nodes, out_splits.size());
+  std::uint32_t n_nodes = inputs.size();
+  CHECK_EQ(n_nodes, out.size());
   if (n_nodes == 0) {
     return;
   }
+  dh::CachingDeviceUVector<EvaluateSplitInputs> input_storage(n_nodes);
+  auto d_inputs = dh::ToSpan(input_storage);
+  auto n_features = interaction_constraints_.Query(ctx, inputs, d_inputs);
+  shared_inputs.max_active_feature = n_features;
+  CHECK_LT(n_features, shared_inputs.feature_segments.size());
+  dh::CachingDeviceUVector<GPUExpandEntry> out_splits(n_nodes);
 
+  auto [first, last] = std::minmax_element(
+      inputs.begin(), inputs.end(), [](auto const &l, auto const &r) { return l.nidx < r.nidx; });
+  auto max_nidx = last->nidx;
   // Allocate weight and split sum storage on demand for the maximum node ID being evaluated.
   this->node_cat_storage_size_ = shared_inputs.cat_storage_size;
   Grow(&this->node_weights_, max_nidx, n_targets * NodeWeightBuffer::kWeightsPerNode);
@@ -528,7 +532,23 @@ void GPUHistEvaluator::EvaluateSplits(Context const *ctx,
   dh::LaunchKernel{n_nodes, kFinalizeThreads, 0, ctx->CUDACtx()->Stream()}(  // NOLINT
       FinalizeSplitsKernel<kFinalizeThreads>, d_inputs, shared_inputs, d_sorted_idx, evaluator,
       dh::ToSpan(d_splits), this->GetNodeWeights(), dh::ToSpan(this->split_sums_),
-      dh::ToSpan(this->split_cats_), out_splits);
+      dh::ToSpan(this->split_cats_), dh::ToSpan(out_splits));
+
+  auto stream = ctx->CUDACtx()->Stream();
+  dh::safe_cuda(
+      cudaMemcpyAsync(out.data(), out_splits.data(), out.size_bytes(), cudaMemcpyDefault, stream));
+  if (copy_weights) {
+    this->CopyToHost(ctx, first->nidx, max_nidx);
+  }
+  stream.Sync();
+  if (!interaction_constraints_.Features()) {
+    return;
+  }
+  for (std::size_t i = 0; i < out.size(); ++i) {
+    if (out[i].GetLossChange() > 0.0f) {
+      interaction_constraints_.Split(ctx, inputs[i].parent, out[i].nidx, out[i].findex);
+    }
+  }
 }
 
 void GPUHistEvaluator::CopyToHost(Context const *ctx, bst_node_t first_nidx, bst_node_t last_nidx) {

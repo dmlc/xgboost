@@ -49,7 +49,7 @@ __global__ void CountEligibleFeatures(common::Span<Input> inputs, NodeBitFields 
                                       common::Span<bst_feature_t> counts,
                                       common::Span<std::size_t> sizes) {
   auto const& input = inputs[blockIdx.x];
-  if (input.nidx == 0) {
+  if (input.parent < 0) {
     if (threadIdx.x == 0) {
       counts[blockIdx.x] = input.feature_set.size();
       sizes[blockIdx.x] = 0;
@@ -57,7 +57,7 @@ __global__ void CountEligibleFeatures(common::Span<Input> inputs, NodeBitFields 
     return;
   }
 
-  auto allowed = masks[input.nidx];
+  auto allowed = masks[input.parent];
   bst_feature_t count = 0;
   for (auto i : dh::BlockStrideRange(std::size_t{0}, input.feature_set.size())) {
     count += allowed.Check(input.feature_set[i]);
@@ -84,7 +84,7 @@ __global__ void CompactEligibleFeatures(common::Span<Input> inputs, NodeBitField
     return;  // Keep the original span.
   }
   auto out = result.subspan(offsets[blockIdx.x], count);
-  auto allowed = masks[input.nidx];
+  auto allowed = masks[input.parent];
   using Scan = cub::BlockScan<bst_feature_t, kBlockSize>;
   __shared__ typename Scan::TempStorage storage;
   // How many eligible features the current node’s CUDA block has already copied into its
@@ -225,9 +225,8 @@ struct FeatureInteractionConstraintDevice {
     }
     return MaxActiveFeature(inputs);
   }
-  /*! \brief Apply split for node_id. */
-  void Split(Context const* ctx, bst_node_t node_id, bst_feature_t feature_id, bst_node_t left_id,
-             bst_node_t right_id);
+  /*! \brief Store the mask inherited by both children of this node. */
+  void Split(Context const* ctx, bst_node_t parent, bst_node_t nidx, bst_feature_t feature_id);
 };
 
 }  // namespace xgboost

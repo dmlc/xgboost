@@ -16,6 +16,7 @@
 #include "../../common/cuda_pinned_allocator.h"  // for PinnedAllocator
 #include "../../common/device_helpers.cuh"       // for PinnedMemory
 #include "../../common/device_vector.cuh"        // for DeviceUVector, CachingDeviceUVector
+#include "../constraints.cuh"                    // for FeatureInteractionConstraintDevice
 #include "../split_evaluator.h"                  // for TreeEvaluator, EvalParam
 #include "expand_entry.cuh"                      // for GPUExpandEntry
 #include "quantiser.cuh"                         // for GradientQuantiser
@@ -31,6 +32,8 @@ namespace tree {
 struct EvaluateSplitInputs {
   bst_node_t nidx;
   bst_node_t depth;
+  // Node whose winning split defines the allowed features, or -1 at the root.
+  bst_node_t parent;
   // len == n_targets
   common::Span<GradientPairInt64 const> parent_sum;
   common::Span<bst_feature_t const> feature_set;
@@ -51,9 +54,9 @@ struct EvaluateSplitSharedInputs {
   std::size_t cat_storage_size{0};
   // Number of histogram bins for one target, across all features.
   bst_bin_t n_total_bins_per_target;
-  bst_feature_t max_active_feature;
   EvalParam param;
   bool is_dense{false};
+  bst_feature_t max_active_feature{0};
 
   [[nodiscard]] XGBOOST_DEVICE bst_target_t Targets() const { return roundings.size(); }
   [[nodiscard]] XGBOOST_DEVICE bool IsCategorical(bst_feature_t fidx) const {
@@ -111,6 +114,7 @@ class GPUHistEvaluator {
 
   [[nodiscard]] bst_target_t Targets() const { return this->tree_evaluator_->Targets(); }
 
+  FeatureInteractionConstraintDevice interaction_constraints_;
   std::unique_ptr<TreeEvaluator> tree_evaluator_{nullptr};
   // The caller synchronizes the stream after ApplyTreeSplit before the buffers are reused.
   dh::PinnedMemory h_splits_;
@@ -163,12 +167,12 @@ class GPUHistEvaluator {
   /**
    * @brief Evaluate a batch of nodes.
    *
-   * @param max_nidx Maximum node ID among the nodes being evaluated. Used to allocate
-   *                 weight storage on demand.
+   * @param inputs Host inputs with device spans for each node.
+   * @param out Host output, one winner per input.
    */
-  void EvaluateSplits(Context const* ctx, common::Span<EvaluateSplitInputs const> d_inputs,
-                      EvaluateSplitSharedInputs const& shared_inputs, bst_node_t max_nidx,
-                      common::Span<GPUExpandEntry> out_splits);
+  void EvaluateSplits(Context const* ctx, common::Span<EvaluateSplitInputs> inputs,
+                      EvaluateSplitSharedInputs shared_inputs, common::Span<GPUExpandEntry> out,
+                      bool copy_weights);
 
   /**
    * @brief Allocate storage for node sums up to the given node ID.
