@@ -85,12 +85,6 @@ struct GoLeftOp {
   }
 };
 
-inline void SetPartitionChildren(RegTree const& tree, common::Span<GPUExpandEntry> entries) {
-  for (auto& entry : entries) {
-    entry.left_nidx = tree.LeftChild(entry.nidx);
-  }
-}
-
 /** @brief Encode sampling information in the position. */
 struct EncodeOp {
   linalg::MatrixView<GradientPairInt64 const> d_gpair;
@@ -500,7 +494,9 @@ class MultiTargetHistMaker {
     // performing in-core training.
 
     // Prepare for update partition
-    SetPartitionChildren(*p_tree, expand_set);
+    for (auto& entry : expand_set) {
+      entry.left_nidx = p_tree->LeftChild(entry.nidx);
+    }
 
     auto hist_nodes = AssignNodes(*p_tree, candidates);
 

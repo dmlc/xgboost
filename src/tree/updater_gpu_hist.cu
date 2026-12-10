@@ -255,7 +255,9 @@ struct GPUHistMakerDevice {
 
     // Prepare for update partition
     auto partitions = is_single_block ? candidates : expand_set;
-    cuda_impl::SetPartitionChildren(*p_tree, partitions);
+    for (auto& entry : partitions) {
+      entry.left_nidx = p_tree->LeftChild(entry.nidx);
+    }
 
     // Prepare for build hist
     auto hist_nodes = cuda_impl::AssignNodes(*p_tree, candidates);

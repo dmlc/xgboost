@@ -58,12 +58,12 @@ struct GPUExpandEntry {
   int findex{-1};
   // Cut value for numerical splits, NaN for categorical splits.
   float fvalue{0};
+  bst_node_t left_nidx{-1};
 
   [[nodiscard]] float GetLossChange() const { return split.loss_chg; }
   [[nodiscard]] bst_node_t GetNodeId() const { return nidx; }
 
-  // RegTree allocates sibling nodes consecutively.
-  bst_node_t left_nidx{-1};
+  // During tree growth, RegTree allocates sibling nodes consecutively.
   [[nodiscard]] bst_node_t RightChild() const { return left_nidx + 1; }
 };
 }  // namespace xgboost::tree
