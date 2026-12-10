@@ -60,11 +60,11 @@ TEST(Histogram, DeviceHistogramStorage) {
   constexpr auto bytes = bins * sizeof(GradientPairInt64);
   DeviceHistogramStorage hist;
   hist.Reset(bins, 2, 6 * bytes);
+  ASSERT_EQ(hist.MaxBatchSize(), 3);
   hist.AllocateHistograms(&ctx, {0, 1});
   auto* first = hist.GetNodeHistogram(0).data();
   hist.Retain(0, 3);
   hist.Retain(1, 1);
-  ASSERT_EQ(hist.PrepareBatch(std::vector<bst_node_t>{8, 9}), 2);
   hist.AllocateHistograms(&ctx, {2, 3, 4, 5});
   auto* batch = hist.GetNodeHistogram(2).data();
   ASSERT_EQ(hist.GetNodeHistogram(5).data(), batch + 3 * bins);
@@ -74,13 +74,11 @@ TEST(Histogram, DeviceHistogramStorage) {
   hist.Release(4);
   hist.Release(5);
   ASSERT_FALSE(hist.HistogramExists(1));  // The lower-priority queued leaf was evicted.
-  ASSERT_EQ(hist.PrepareBatch(std::vector<bst_node_t>{8}), 1);
   hist.AllocateHistograms(&ctx, {6, 7});
   ASSERT_EQ(hist.GetNodeHistogram(6).data(), first);  // Reuse the two coalesced slots.
   ASSERT_EQ(hist.GetNodeHistogram(2).data(), batch);  // A queued parent did not move.
   hist.Reset(bins, 2, 6 * bytes);
   ASSERT_FALSE(hist.HistogramExists(2));
-  ASSERT_EQ(hist.PrepareBatch(std::vector<bst_node_t>{0, 1, 2}), 3);
   hist.AllocateHistograms(&ctx, {0, 1, 2, 3, 4, 5});  // Combine the empty blocks.
   ASSERT_EQ(hist.GetNodeHistogram(5).data(), hist.GetNodeHistogram(0).data() + 5 * bins);
 
@@ -90,15 +88,16 @@ TEST(Histogram, DeviceHistogramStorage) {
   for (bst_node_t i = 0; i < 6; ++i) {
     hist.Retain(i, 0);
   }
-  ASSERT_EQ(hist.PrepareBatch(std::vector<bst_node_t>{0, 1, 2}), 3);
+  hist.MakeRoomForChildren({{0, 6, 9}, {1, 7, 10}, {2, 8, 11}});
   hist.AllocateHistograms(&ctx, {6, 7, 8});
   ASSERT_TRUE(hist.HistogramExists(2));
   ASSERT_FALSE(hist.HistogramExists(3));
 
   // A two-slot workspace can expand both a retained parent and a missing parent.
   hist.Reset(bins, 2, bytes);
+  ASSERT_EQ(hist.MaxBatchSize(), 1);
   hist.AllocateHistograms(&ctx, {0});
-  ASSERT_EQ(hist.PrepareBatch(std::vector<bst_node_t>{0}), 1);
+  hist.MakeRoomForChildren({{0, 1, 2}});
   hist.AllocateHistograms(&ctx, {1});
   auto* parent = hist.GetNodeHistogram(0).data();
   hist.Transfer(0, 2);
@@ -106,7 +105,7 @@ TEST(Histogram, DeviceHistogramStorage) {
   ASSERT_FALSE(hist.HistogramExists(0));
   hist.Retain(1, 0);
   hist.Retain(2, 0);
-  ASSERT_EQ(hist.PrepareBatch(std::vector<bst_node_t>{3}), 1);
+  hist.MakeRoomForChildren({{3, 4, 5}});
   hist.AllocateHistograms(&ctx, {4, 5});
 }
 

@@ -585,24 +585,17 @@ std::size_t DeviceHistogramStorage::MaxContiguousSlots() const {
   return std::max(largest, reclaimable);
 }
 
-std::size_t DeviceHistogramStorage::PrepareBatch(common::Span<bst_node_t const> parents) {
-  if (parents.size() <= (max_slots_ - allocated_) / 2) {
-    return parents.size();
+void DeviceHistogramStorage::MakeRoomForChildren(std::vector<HistogramSplit> const& splits) {
+  if (splits.size() <= (max_slots_ - allocated_) / 2) {
+    return;
   }
-  // Use at most half the workspace as a target for new slots under pressure.
-  // Take a larger prefix if a contiguous run is already available.
+  CHECK_LE(splits.size(), this->MaxBatchSize());
   while (true) {
-    auto available = this->MaxContiguousSlots();
-    std::size_t count = 0, slots = 0;
-    for (auto parent : parents) {
-      slots += this->HistogramExists(parent) ? 1 : 2;
-      if (slots > available) {
-        break;
-      }
-      ++count;
-    }
-    if (count == parents.size() || (count > 0 && available >= max_slots_ / 2)) {
-      return count;
+    auto misses = std::count_if(splits.begin(), splits.end(), [&](auto const& split) {
+      return !this->HistogramExists(split.parent);
+    });
+    if (splits.size() + misses <= this->MaxContiguousSlots()) {
+      return;
     }
     CHECK(!retained_.empty());
     this->Release(-retained_.begin()->second);
@@ -759,7 +752,8 @@ void DeviceHistogramBuilder::AllReduceHist(Context const* ctx, bst_node_t nidx,
 }
 
 DeviceHistogramBuilder::Batch DeviceHistogramBuilder::AllocateChildren(
-    Context const* ctx, std::vector<Split> const& splits) {
+    Context const* ctx, std::vector<HistogramSplit> const& splits) {
+  hist_.MakeRoomForChildren(splits);
   Batch batch;
   for (auto const& split : splits) {
     batch.build.push_back(split.build);

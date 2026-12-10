@@ -45,51 +45,6 @@ namespace xgboost::tree::cuda_impl {
 inline constexpr std::size_t kMaxNodeBatchSize = 1024;
 using xgboost::cuda_impl::StaticBatch;
 
-// Keep the driver's logical group intact (including its leaf count and feature sampling
-// order). Only partition, build, reduce and evaluate as many children as fit at once.
-template <typename CanExpand, typename Evaluate>
-void EvaluateChildBatches(std::vector<GPUExpandEntry> const& expanded, bool loss_guide,
-                          Driver<GPUExpandEntry>* driver, DeviceHistogramBuilder* histogram,
-                          CanExpand can_expand, Evaluate evaluate) {
-  std::vector<bst_node_t> candidates;
-  for (auto const& node : expanded) {
-    if (can_expand(node)) {
-      candidates.push_back(node.nidx);
-    } else {
-      histogram->Release(node.nidx);
-    }
-  }
-  auto remaining = common::Span{candidates};
-  auto begin = expanded.cbegin();
-  while (begin != expanded.cend()) {
-    auto limit = histogram->PrepareBatch(remaining);
-    std::vector<GPUExpandEntry> parents;
-    auto end = begin;
-    for (; end != expanded.cend(); ++end) {
-      if (can_expand(*end)) {
-        if (parents.size() == limit) {
-          break;
-        }
-        parents.push_back(*end);
-      }
-    }
-
-    auto children = begin == expanded.cbegin() && end == expanded.cend()
-                        ? evaluate(expanded, parents)
-                        : evaluate(std::vector<GPUExpandEntry>{begin, end}, parents);
-    for (auto const& child : children) {
-      if (driver->IsValid(child) && can_expand(child)) {
-        histogram->Retain(child.nidx, loss_guide ? child.GetLossChange() : 0.0f);
-      } else {
-        histogram->Release(child.nidx);
-      }
-    }
-    driver->Push(children.begin(), children.end());
-    remaining = remaining.subspan(parents.size());
-    begin = end;
-  }
-}
-
 inline BatchParam HistBatch(TrainParam const& param) {
   auto p = BatchParam{param.max_bin, TrainParam::DftSparseThreshold()};
   p.prefetch_copy = true;
@@ -127,7 +82,7 @@ struct EncodeOp {
 inline auto AllocateChildren(Context const* ctx, RegTree const& tree,
                              std::vector<GPUExpandEntry> const& candidates,
                              DeviceHistogramBuilder* histogram) {
-  std::vector<DeviceHistogramBuilder::Split> splits;
+  std::vector<HistogramSplit> splits;
   splits.reserve(candidates.size());
   for (auto const& e : candidates) {
     auto build = tree.LeftChild(e.nidx);
@@ -238,6 +193,39 @@ inline void EvaluateSplits(Context const* ctx, DMatrix const* p_fmat,
   stream.Sync();
 }
 
+template <typename Updater>
+void ExpandTree(Updater* updater, DMatrix* p_fmat, RegTree* tree, TrainParam const& param,
+                DeviceHistogramBuilder* histogram, dh::PinnedMemory* pinned) {
+  Driver<GPUExpandEntry> driver{param, kMaxNodeBatchSize};
+  driver.Push(updater->InitRoot(p_fmat, tree));
+  auto can_expand = [&](GPUExpandEntry const& e) {
+    return tree->IsMultiTarget() ? driver.IsChildValid(e)
+                                 : driver.IsChildValid(e, e.left_hess, e.right_hess);
+  };
+  auto capacity = histogram->MaxBatchSize();
+  for (auto parents = driver.Pop(capacity); !parents.empty(); parents = driver.Pop(capacity)) {
+    updater->ApplySplit(parents, tree);
+    std::vector<GPUExpandEntry> candidates;
+    for (auto const& parent : parents) {
+      if (can_expand(parent)) {
+        candidates.push_back(parent);
+      }
+    }
+    updater->PartitionAndBuildHist(p_fmat, parents, candidates, tree);
+    auto children = pinned->GetSpan<GPUExpandEntry>(2 * candidates.size(), GPUExpandEntry{});
+    updater->EvaluateSplits(p_fmat, *tree, candidates, children);
+    for (auto const& child : children) {
+      if (driver.IsValid(child) && can_expand(child)) {
+        histogram->Retain(
+            child.nidx, param.grow_policy == TrainParam::kLossGuide ? child.GetLossChange() : 0.0f);
+      } else {
+        histogram->Release(child.nidx);
+      }
+    }
+    driver.Push(children.begin(), children.end());
+  }
+}
+
 /**
  * @brief Implementation for vector leaf.
  */
@@ -301,6 +289,7 @@ class MultiTargetHistMaker {
                                     h_hists);
   }
 
+ public:
   void EvaluateSplits(DMatrix const* p_fmat, RegTree const& tree,
                       std::vector<GPUExpandEntry> const& candidates,
                       common::Span<GPUExpandEntry> h_out) {
@@ -310,7 +299,6 @@ class MultiTargetHistMaker {
                               &this->evaluator_, tree, candidates, h_out);
   }
 
- public:
   void Reset(linalg::Matrix<GradientPair>* gpair_all, DMatrix* p_fmat) {
     /**
      * Initialize the partitioners
@@ -635,27 +623,9 @@ class MultiTargetHistMaker {
   void GrowTree(linalg::Matrix<GradientPair>* split_gpair, DMatrix* p_fmat, ObjInfo const*,
                 RegTree* p_tree, HostDeviceVector<bst_node_t>* p_out_position) {
     xgboost_NVTX_FN_RANGE();
-    Driver<GPUExpandEntry> driver{
-        ScaleMinSplitLoss(param_, split_gpair->Shape(1), p_tree->NumTargets()), kMaxNodeBatchSize};
-
     this->Reset(split_gpair, p_fmat);
-    driver.Push({this->InitRoot(p_fmat, p_tree)});
-
-    // The set of leaves that can be expanded asynchronously
-    auto expand_set = driver.Pop();
-    while (!expand_set.empty()) {
-      this->ApplySplit(expand_set, p_tree);
-      EvaluateChildBatches(
-          expand_set, param_.grow_policy == TrainParam::kLossGuide, &driver, &histogram_,
-          [&](auto const& e) { return driver.IsChildValid(e); },
-          [&](auto const& expanded, auto const& parents) {
-            auto children = pinned_.GetSpan(parents.size() * 2, GPUExpandEntry{});
-            this->PartitionAndBuildHist(p_fmat, expanded, parents, p_tree);
-            this->EvaluateSplits(p_fmat, *p_tree, parents, children);
-            return children;
-          });
-      expand_set = driver.Pop();
-    }
+    auto param = ScaleMinSplitLoss(param_, split_gpair->Shape(1), p_tree->NumTargets());
+    ExpandTree(this, p_fmat, p_tree, param, &histogram_, &pinned_);
 
     if (p_fmat->SingleColBlock()) {
       CHECK_GE(p_tree->NumNodes(), this->partitioners_.Front()->GetNumNodes());

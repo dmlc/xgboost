@@ -5,9 +5,12 @@
 
 #include <xgboost/span.h>
 
+#include <algorithm>   // for min
 #include <cstddef>     // for size_t
 #include <functional>  // for function
+#include <limits>      // for numeric_limits
 #include <queue>       // for priority_queue
+#include <utility>     // for move
 #include <vector>      // for vector
 
 #include "./param.h"  // for TrainParam
@@ -86,7 +89,7 @@ class Driver {
     return IsValidExpandEntry(entry, param_, num_leaves_);
   }
 
-  bool IsEmpty() { return queue_.empty(); }
+  bool IsEmpty() const { return next_ == pending_.size() && queue_.empty(); }
 
   // Can a child of this entry still be expanded?
   // can be used to avoid extra work
@@ -102,10 +105,28 @@ class Driver {
     return this->IsChildValid(parent_entry) && (left_hess >= min_hess || right_hess >= min_hess);
   }
 
-  // Return the set of nodes to be expanded
-  // This set has no dependencies between entries so they may be expanded in
-  // parallel or asynchronously
-  std::vector<ExpandEntryT> Pop() {
+  // Select splits and count leaves for the entire group before returning work to the updater.
+  // This keeps max_leaves and child feature sampling independent of the workspace capacity.
+  [[nodiscard]] std::vector<ExpandEntryT> Pop(
+      std::size_t capacity = std::numeric_limits<std::size_t>::max()) {
+    CHECK_GT(capacity, 0);
+    if (next_ == pending_.size()) {
+      auto group = this->PopGroup();
+      // Terminal groups only apply their splits and need no child histograms.
+      if (group.size() <= capacity || !this->IsChildValid(group.front())) {
+        return group;
+      }
+      pending_ = std::move(group);
+      next_ = 0;
+    }
+    auto begin = pending_.cbegin() + next_;
+    auto size = std::min(capacity, pending_.size() - next_);
+    next_ += size;
+    return {begin, begin + size};
+  }
+
+ private:
+  std::vector<ExpandEntryT> PopGroup() {
     if (queue_.empty()) return {};
     // Return a single entry for loss guided mode
     if (param_.grow_policy == TrainParam::kLossGuide) {
@@ -142,7 +163,8 @@ class Driver {
     return {};
   }
 
- private:
+  std::vector<ExpandEntryT> pending_;
+  std::size_t next_{0};
   TrainParam param_;
   bst_node_t num_leaves_ = 1;
   std::size_t max_node_batch_size_;

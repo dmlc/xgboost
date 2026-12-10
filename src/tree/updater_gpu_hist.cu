@@ -3,7 +3,6 @@
  */
 #include <thrust/transform.h>  // for transform
 
-#include <algorithm>    // for max
 #include <cmath>        // for isnan
 #include <cstdint>      // for int32_t, uint32_t
 #include <memory>       // for make_shared, make_unique, shared_ptr, unique_ptr
@@ -26,7 +25,6 @@
 #include "../data/ellpack_page.cuh"  // for EllpackPageImpl
 #include "../data/ellpack_page.h"    // for EllpackPage
 #include "constraints.cuh"
-#include "driver.h"
 #include "gpu_hist/evaluate_splits.cuh"
 #include "gpu_hist/expand_entry.cuh"
 #include "gpu_hist/feature_groups.cuh"  // for FeatureGroups
@@ -460,26 +458,8 @@ struct GPUHistMakerDevice {
 
   void UpdateTree(HostDeviceVector<GradientPair>* gpair_all, DMatrix* p_fmat, RegTree* p_tree,
                   HostDeviceVector<bst_node_t>* p_out_position) {
-    Driver<GPUExpandEntry> driver{param, cuda_impl::kMaxNodeBatchSize};
-
     p_fmat = this->Reset(gpair_all, p_fmat);
-    driver.Push({this->InitRoot(p_fmat, p_tree)});
-
-    // The set of leaves that can be expanded asynchronously
-    auto expand_set = driver.Pop();
-    while (!expand_set.empty()) {
-      this->ApplySplit(expand_set, p_tree);
-      cuda_impl::EvaluateChildBatches(
-          expand_set, param.grow_policy == TrainParam::kLossGuide, &driver, &histogram_,
-          [&](auto const& e) { return driver.IsChildValid(e, e.left_hess, e.right_hess); },
-          [&](auto const& expanded, auto const& parents) {
-            auto children = pinned.GetSpan(parents.size() * 2, GPUExpandEntry{});
-            this->PartitionAndBuildHist(p_fmat, expanded, parents, p_tree);
-            this->EvaluateSplits(p_fmat, *p_tree, parents, children);
-            return children;
-          });
-      expand_set = driver.Pop();
-    }
+    cuda_impl::ExpandTree(this, p_fmat, p_tree, param, &histogram_, &pinned);
     // Row partitioner can have lesser nodes than the tree since we skip some leaf
     // nodes. These nodes are handled in the `FinalisePosition` call. However, a leaf can
     // be spliable before evaluation but invalid after evaluation as we have more

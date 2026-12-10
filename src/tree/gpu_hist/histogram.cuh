@@ -81,6 +81,10 @@ inline constexpr std::size_t kMaxFlushPercent = 25;
 
 }  // namespace cuda_impl
 
+struct HistogramSplit {
+  bst_node_t parent, build, sibling;
+};
+
 /** @brief Reusable contiguous runs of histogram slots. Live histograms never move. */
 class DeviceHistogramStorage {
   struct Block {
@@ -111,9 +115,9 @@ class DeviceHistogramStorage {
   void Reset(bst_bin_t bins, std::size_t max_cached, std::size_t workspace_bytes);
   [[nodiscard]] bool HistogramExists(bst_node_t nidx) const { return nodes_.count(nidx) != 0; }
   [[nodiscard]] bst_bin_t Bins() const { return bins_; }
-  // Make room for children, evicting lower-priority leaves under pressure. Returns the
-  // number of parents to process together.
-  [[nodiscard]] std::size_t PrepareBatch(common::Span<bst_node_t const> parents);
+  // A cache miss requires two free histogram slots per parent.
+  [[nodiscard]] std::size_t MaxBatchSize() const { return max_slots_ / 2; }
+  void MakeRoomForChildren(std::vector<HistogramSplit> const& splits);
   void AllocateHistograms(Context const* ctx, std::vector<bst_node_t> const& nodes);
   void Transfer(bst_node_t parent, bst_node_t child);
   void Release(bst_node_t nidx);
@@ -154,18 +158,12 @@ class DeviceHistogramBuilder {
 
   [[nodiscard]] auto GetNodeHistogram(bst_node_t nidx) { return hist_.GetNodeHistogram(nidx); }
 
-  [[nodiscard]] std::size_t PrepareBatch(common::Span<bst_node_t const> parents) {
-    return hist_.PrepareBatch(parents);
-  }
+  [[nodiscard]] std::size_t MaxBatchSize() const { return hist_.MaxBatchSize(); }
   void Release(bst_node_t nidx) { hist_.Release(nidx); }
   void Retain(bst_node_t nidx, float priority) { hist_.Retain(nidx, priority); }
 
   // num histograms is the number of contiguous histograms in memory to reduce over
   void AllReduceHist(Context const* ctx, bst_node_t nidx, std::size_t num_histograms);
-
-  struct Split {
-    bst_node_t parent, build, sibling;
-  };
 
   struct Batch {
     struct Subtraction {
@@ -179,7 +177,8 @@ class DeviceHistogramBuilder {
   void AllocateHistograms(Context const* ctx, std::vector<bst_node_t> const& nodes) {
     hist_.AllocateHistograms(ctx, nodes);
   }
-  [[nodiscard]] Batch AllocateChildren(Context const* ctx, std::vector<Split> const& splits);
+  [[nodiscard]] Batch AllocateChildren(Context const* ctx,
+                                       std::vector<HistogramSplit> const& splits);
   void ReduceHist(Context const* ctx, Batch const& batch);
 };
 }  // namespace xgboost::tree
