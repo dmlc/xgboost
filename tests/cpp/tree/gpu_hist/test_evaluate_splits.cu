@@ -36,6 +36,7 @@ GradientQuantiser DummyRoundingFactor(Context const* ctx) {
 // replicated across all targets by the evaluator.
 struct Node {
   bst_node_t nidx;
+  bst_node_t parent{-1};
   std::vector<GradientPairPrecise> parent_sum;  // [n_targets]
   std::vector<GradientPairPrecise> histogram;   // [n_targets, n_bins]
 
@@ -142,8 +143,8 @@ class EvalHelper {
         }
       }
       auto d_data = dh::ToSpan(storage_.emplace_back(h_data));
-      h_inputs.push_back({node.nidx, 0, d_data.subspan(0, n_targets_), dh::ToSpan(feature_set_),
-                          d_data.subspan(n_targets_)});
+      h_inputs.push_back({node.nidx, 0, node.parent, d_data.subspan(0, n_targets_),
+                          dh::ToSpan(feature_set_), d_data.subspan(n_targets_)});
     }
     inputs_ = h_inputs;
     return dh::ToSpan(inputs_);
@@ -215,6 +216,56 @@ TEST_F(TestCategoricalSplitWithMissing, GPUHistEvaluator) {
                     r.entry.split.IsCategorical(), r.entry.split.dir == kLeftDir,
                     eval.quantiser.ToFloatingPoint(r.left_sum[0]),
                     eval.quantiser.ToFloatingPoint(r.right_sum[0]));
+}
+
+TEST(GpuHist, EvaluateInteractionConstraints) {
+  auto ctx = MakeCUDACtx(0);
+  auto param = ZeroParam();
+  param.interaction_constraints = "[[0], [1]]";
+  EvalHelper eval{&ctx, param, {0, 2, 4}, {0, 1, 0, 1}};
+  // Feature 1 has the higher gain, but only feature 0 is sampled at the root.
+  Node root{0, {0, 2}, {{-1, 1}, {1, 1}, {-4, 1}, {4, 1}}};
+  ASSERT_EQ(eval.EvaluateOne(root, {0}).entry.findex, 0);
+
+  Node left = root, right = root;
+  left.nidx = 1;
+  right.nidx = 2;
+  left.parent = right.parent = root.nidx;
+  auto blocked = eval.Evaluate({left, right}, {1});
+  ASSERT_EQ(blocked[0].entry.findex, -1);
+  ASSERT_EQ(blocked[1].entry.findex, -1);
+  auto children = eval.Evaluate({left, right}, {0, 1});
+  ASSERT_EQ(children.size(), 2);
+  EXPECT_EQ(children[0].entry.findex, 0);
+  EXPECT_EQ(children[1].entry.findex, 0);
+}
+
+// Two winners in the same batch inherit different groups. Both masks must be
+// available to the following batch, even when its only sampled feature is forbidden.
+TEST(GpuHist, BatchedInteractionMasks) {
+  auto ctx = MakeCUDACtx(0);
+  auto param = ZeroParam();
+  param.interaction_constraints = "[[0, 1], [0, 2]]";
+  EvalHelper eval{&ctx, param, {0, 2, 4, 6}, {0, 1, 0, 1, 0, 1}};
+  Node root{0, {0, 2}, {{-1, 1}, {1, 1}, {-4, 1}, {4, 1}, {-1, 1}, {1, 1}}};
+  ASSERT_EQ(eval.EvaluateOne(root, {0}).entry.findex, 0);
+  Node left = root, right = root;
+  left.nidx = 1;
+  right.nidx = 2;
+  left.parent = right.parent = 0;
+  std::swap(right.histogram[2], right.histogram[4]);
+  std::swap(right.histogram[3], right.histogram[5]);
+  auto children = eval.Evaluate({left, right}, {1, 2});
+  ASSERT_EQ(children[0].entry.findex, 1);
+  ASSERT_EQ(children[1].entry.findex, 2);
+
+  left.parent = 1;
+  left.nidx = 3;
+  right.parent = 2;
+  right.nidx = 5;
+  auto grandchildren = eval.Evaluate({left, right}, {1});
+  EXPECT_EQ(grandchildren[0].entry.findex, 1);
+  EXPECT_EQ(grandchildren[1].entry.findex, -1);
 }
 
 TEST(GpuHist, PartitionBasic) {
