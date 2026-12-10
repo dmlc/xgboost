@@ -21,6 +21,7 @@
 #include "../data/batch_utils.h"             // for DftPrefetchBatches, StaticBatch
 #include "driver.h"                          // for Driver
 #include "gpu_hist/evaluate_splits.cuh"      // for GPUHistEvaluator
+#include "gpu_hist/expand_entry.cuh"         // for GPUExpandEntry
 #include "gpu_hist/feature_groups.cuh"       // for FeatureGroups
 #include "gpu_hist/histogram.cuh"            // for DeviceHistogramBuilder
 #include "gpu_hist/leaf_sum.cuh"             // for LeafGradSum
@@ -78,27 +79,28 @@ struct EncodeOp {
   }
 };
 
-// Some nodes we will manually compute histograms, others we will do by subtraction
-inline void AssignNodes(RegTree const& tree, std::vector<GPUExpandEntry> const& candidates,
-                        common::Span<bst_node_t> nodes_to_build,
-                        common::Span<bst_node_t> nodes_to_sub) {
-  std::size_t nidx_in_set{0};
-  auto p_build_nidx = nodes_to_build.data();
-  auto p_sub_nidx = nodes_to_sub.data();
-  for (auto& e : candidates) {
-    // Decide whether to build the left histogram or right histogram Use sum of Hessian as
-    // a heuristic to select node with fewest training instances This optimization is for
-    // distributed training to avoid an allreduce call for synchronizing the number of
-    // instances for each node.
-    if (e.right_hess < e.left_hess) {
-      p_build_nidx[nidx_in_set] = tree.RightChild(e.nidx);
-      p_sub_nidx[nidx_in_set] = tree.LeftChild(e.nidx);
-    } else {
-      p_build_nidx[nidx_in_set] = tree.LeftChild(e.nidx);
-      p_sub_nidx[nidx_in_set] = tree.RightChild(e.nidx);
-    }
-    ++nidx_in_set;
+struct HistogramNodes {
+  std::vector<bst_node_t> parents;
+  std::vector<bst_node_t> build;
+  std::vector<bst_node_t> siblings;
+
+  explicit HistogramNodes(std::size_t n) : parents(n), build(n), siblings(n) {}
+};
+
+inline HistogramNodes AssignNodes(RegTree const& tree,
+                                  std::vector<GPUExpandEntry> const& candidates) {
+  HistogramNodes nodes(candidates.size());
+  for (std::size_t i = 0; i < candidates.size(); ++i) {
+    auto const& e = candidates[i];
+    nodes.parents[i] = e.nidx;
+    // Use the Hessian sums to select the smaller child without a distributed row count.
+    auto left = tree.LeftChild(e.nidx);
+    auto right = tree.RightChild(e.nidx);
+    bool const build_right = e.right_hess < e.left_hess;
+    nodes.build[i] = build_right ? right : left;
+    nodes.siblings[i] = build_right ? left : right;
   }
+  return nodes;
 }
 
 /** @brief Calculate the gradient sum of the root node. */
@@ -495,21 +497,18 @@ class MultiTargetHistMaker {
     }
   };
 
-  void ReduceHist(DMatrix* p_fmat, std::vector<GPUExpandEntry> const& candidates,
-                  std::vector<bst_node_t> const& build_nidx,
-                  std::vector<bst_node_t> const& subtraction_nidx) {
-    if (candidates.empty()) {
+  void ReduceHist(DMatrix* p_fmat, HistogramNodes const& nodes) {
+    if (nodes.parents.empty()) {
       return;
     }
 
     xgboost_NVTX_FN_RANGE();
 
-    if (!build_nidx.empty()) {
-      this->histogram_.AllReduceHist(ctx_, build_nidx.front(), build_nidx.size());
-    }
+    this->histogram_.AllReduceHist(ctx_, nodes.build.front(), nodes.build.size());
 
     // Perform subtraction for sibling nodes
-    auto need_build = this->histogram_.SubtractHist(ctx_, candidates, build_nidx, subtraction_nidx);
+    auto need_build =
+        this->histogram_.SubtractHist(ctx_, nodes.parents, nodes.build, nodes.siblings);
     if (need_build.empty()) {
       return;
     }
@@ -540,14 +539,13 @@ class MultiTargetHistMaker {
     // Prepare for update partition
     auto nodes = this->CreatePartitionNodes(p_tree, expand_set);
 
-    std::vector<bst_node_t> build_nidx(candidates.size());
-    std::vector<bst_node_t> subtraction_nidx(candidates.size());
-    AssignNodes(*p_tree, candidates, build_nidx, subtraction_nidx);
+    auto hist_nodes = AssignNodes(*p_tree, candidates);
 
     // TODO(jiamingy): Define threshold for deep trees.
-    bool prefetch_copy = !build_nidx.empty();
+    bool prefetch_copy = !hist_nodes.build.empty();
 
-    histogram_.AllocateHistograms(this->ctx_, build_nidx, subtraction_nidx);
+    histogram_.AllocateChildren(this->ctx_, hist_nodes.parents, hist_nodes.build,
+                                hist_nodes.siblings);
 
     std::int32_t k{0};
     for (auto const& page :
@@ -563,14 +561,14 @@ class MultiTargetHistMaker {
                                           GoLeftWrapperOp<GoLeft>{go_left});
 
         // Build histograms.
-        if (!build_nidx.empty()) {
-          this->BuildHist(page, k, build_nidx);
+        if (!hist_nodes.build.empty()) {
+          this->BuildHist(page, k, hist_nodes.build);
         }
       });
       ++k;
     }
 
-    this->ReduceHist(p_fmat, candidates, build_nidx, subtraction_nidx);
+    this->ReduceHist(p_fmat, hist_nodes);
   }
 
   void FinalizePosition(DMatrix* p_fmat, RegTree const* p_tree,
