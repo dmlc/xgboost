@@ -19,6 +19,7 @@
 #include "xgboost/base.h"                   // for bst_idx_t
 #include "xgboost/context.h"                // for Context
 #include "xgboost/span.h"                   // for Span
+#include "xgboost/tree_model.h"             // for RegTree
 
 namespace xgboost::tree {
 namespace cuda_impl {
@@ -476,12 +477,13 @@ class RowPartitioner {
    * into left and right child nodes. Accepts a user-defined lambda specifying
    * which branch each training instance should go down.
    *
-   * \param splits Committed splits with parent and child ids and routing metadata.
+   * \param tree Tree containing the committed splits.
+   * \param splits Entries identifying the parents and how to route their rows.
    * \param op Device predicate returning whether a row goes to the left child.
    */
   template <typename UpdatePositionOpT>
-  void UpdatePositionBatch(Context const* ctx, common::Span<GPUExpandEntry const> splits,
-                           UpdatePositionOpT op) {
+  void UpdatePositionBatch(Context const* ctx, RegTree const& tree,
+                           common::Span<GPUExpandEntry const> splits, UpdatePositionOpT op) {
     if (splits.empty()) {
       return;
     }
@@ -514,20 +516,23 @@ class RowPartitioner {
     ctx->CUDACtx()->Stream().Sync();
 
     // Update segments
+    auto split_types = tree.GetSplitTypes(DeviceOrd::CPU());
     for (std::size_t i = 0; i < splits.size(); i++) {
       auto const& split = splits[i];
+      auto left = tree.LeftChild(split.nidx);
+      auto right = tree.RightChild(split.nidx);
+      CHECK_EQ(split_types[split.nidx] == FeatureType::kCategorical, split.split.IsCategorical());
       auto segment = ridx_segments_.at(split.nidx).segment;
       auto buffer = ridx_segments_.at(split.nidx).buffer;
       auto left_count = h_counts[i];
       CHECK_LE(left_count, segment.Size());
       ridx_segments_.resize(
-          std::max(static_cast<bst_node_t>(ridx_segments_.size()), split.RightChild() + 1));
-      ridx_segments_[split.nidx] =
-          NodePositionInfo{segment, split.left_nidx, split.RightChild(), buffer};
+          std::max(static_cast<bst_node_t>(ridx_segments_.size()), std::max(left, right) + 1));
+      ridx_segments_[split.nidx] = NodePositionInfo{segment, left, right, buffer};
       // The children are in the other buffer.
-      ridx_segments_[split.left_nidx] =
+      ridx_segments_[left] =
           NodePositionInfo{Segment{segment.begin, segment.begin + left_count}, -1, -1, 1 - buffer};
-      ridx_segments_[split.RightChild()] =
+      ridx_segments_[right] =
           NodePositionInfo{Segment{segment.begin + left_count, segment.end}, -1, -1, 1 - buffer};
     }
   }

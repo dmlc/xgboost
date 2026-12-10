@@ -63,11 +63,11 @@ inline BatchParam ApproxBatch(TrainParam const& p, common::Span<float const> hes
 template <typename Accessor>
 struct GoLeftOp {
   Accessor matrix;
-  GPUHistEvaluator::CategoryStorage categories{};
+  GPUHistEvaluator::CategoryStorage node_categories{};
 
   __device__ bool operator()(RowIndexT row, bst_feature_t feature, float threshold,
                              bool default_left,
-                             common::Span<std::uint32_t const> categories) const {
+                             common::Span<CatWordT const> categories) const {
     float value = matrix.GetFvalue(row, feature);
     if (isnan(value)) {
       return default_left;
@@ -80,7 +80,7 @@ struct GoLeftOp {
 
   __device__ bool operator()(RowIndexT row, GPUExpandEntry const& entry) const {
     auto cats =
-        entry.split.IsCategorical() ? categories[entry.nidx] : common::Span<CatWordT const>{};
+        entry.split.IsCategorical() ? node_categories[entry.nidx] : common::Span<CatWordT const>{};
     return (*this)(row, entry.findex, entry.fvalue, entry.split.dir == kLeftDir, cats);
   }
 };
@@ -481,8 +481,8 @@ class MultiTargetHistMaker {
     }
   }
 
-  void PartitionAndBuildHist(DMatrix* p_fmat, common::Span<GPUExpandEntry> expand_set,
-                             std::vector<GPUExpandEntry> const& candidates, RegTree const* p_tree) {
+  void PartitionAndBuildHist(DMatrix* p_fmat, common::Span<GPUExpandEntry const> expand_set,
+                             common::Span<GPUExpandEntry const> candidates, RegTree const* p_tree) {
     if (expand_set.empty()) {
       return;
     }
@@ -492,11 +492,6 @@ class MultiTargetHistMaker {
     CHECK_LE(candidates.size(), expand_set.size());
     // TODO(jiamingy): Implement finalize partition using candidates instead of expand_set when
     // performing in-core training.
-
-    // Prepare for update partition
-    for (auto& entry : expand_set) {
-      entry.left_nidx = p_tree->LeftChild(entry.nidx);
-    }
 
     auto hist_nodes = AssignNodes(*p_tree, candidates);
 
@@ -515,7 +510,7 @@ class MultiTargetHistMaker {
         auto go_left = GoLeft{d_acc, evaluator_.GetCategories()};
 
         // Partition rows.
-        partitioners_.At(k)->UpdatePositionBatch(ctx_, expand_set, go_left);
+        partitioners_.At(k)->UpdatePositionBatch(ctx_, *p_tree, expand_set, go_left);
 
         // Build histograms.
         if (!hist_nodes.build.empty()) {

@@ -240,8 +240,8 @@ struct GPUHistMakerDevice {
 
   // Update position and build histogram. We merge these two functions for external
   // memory, where we want to bundle as many computation as possible for each data read.
-  void PartitionAndBuildHist(DMatrix* p_fmat, common::Span<GPUExpandEntry> expand_set,
-                             common::Span<GPUExpandEntry> candidates, RegTree const* p_tree) {
+  void PartitionAndBuildHist(DMatrix* p_fmat, common::Span<GPUExpandEntry const> expand_set,
+                             common::Span<GPUExpandEntry const> candidates, RegTree const* p_tree) {
     if (expand_set.empty()) {
       return;
     }
@@ -255,9 +255,6 @@ struct GPUHistMakerDevice {
 
     // Prepare for update partition
     auto partitions = is_single_block ? candidates : expand_set;
-    for (auto& entry : partitions) {
-      entry.left_nidx = p_tree->LeftChild(entry.nidx);
-    }
 
     // Prepare for build hist
     auto hist_nodes = cuda_impl::AssignNodes(*p_tree, candidates);
@@ -277,7 +274,7 @@ struct GPUHistMakerDevice {
 
         // Partition rows.
         monitor.Start("UpdatePositionBatch");
-        partitioners_.At(k)->UpdatePositionBatch(ctx_, partitions, go_left);
+        partitioners_.At(k)->UpdatePositionBatch(ctx_, *p_tree, partitions, go_left);
         monitor.Stop("UpdatePositionBatch");
 
         // Build histograms.
@@ -297,14 +294,14 @@ struct GPUHistMakerDevice {
   struct FinalizeOp {
     common::Span<RegTree::Node const> nodes;
     common::Span<RegTree::CategoricalSplitMatrix::Segment const> segments;
-    common::Span<std::uint32_t const> categories;
+    common::Span<CatWordT const> categories;
     GoLeftOp<Accessor> go_left;
     cuda_impl::EncodeOp encode_op;
 
     __device__ auto operator()(bst_idx_t row_id, bst_node_t nidx) const {
       while (!nodes[nidx].IsLeaf()) {
         auto const& node = nodes[nidx];
-        common::Span<std::uint32_t const> cats;
+        common::Span<CatWordT const> cats;
         if (!segments.empty()) {
           auto segment = segments[nidx];
           cats = categories.subspan(segment.beg, segment.size);
@@ -345,7 +342,7 @@ struct GPUHistMakerDevice {
     dh::CachingDeviceUVector<RegTree::Node> nodes;
     dh::CopyTo(p_tree->GetNodes(DeviceOrd::CPU()), &nodes, stream);
     dh::CachingDeviceUVector<RegTree::CategoricalSplitMatrix::Segment> segments;
-    dh::CachingDeviceUVector<std::uint32_t> categories;
+    dh::CachingDeviceUVector<CatWordT> categories;
     if (p_tree->HasCategoricalSplit()) {
       dh::CopyTo(p_tree->GetSplitCategoriesPtr(), &segments, stream);
       dh::CopyTo(p_tree->GetSplitCategories(DeviceOrd::CPU()), &categories, stream);
