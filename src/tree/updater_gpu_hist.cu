@@ -327,7 +327,7 @@ struct GPUHistMakerDevice {
     cuda_impl::AssignNodes(*p_tree, candidates, build_nidx, subtraction_nidx);
     auto prefetch_copy = !build_nidx.empty() && this->NeedCopy(p_fmat, candidates);
 
-    this->histogram_.AllocateHistograms(ctx_, build_nidx, subtraction_nidx);
+    this->histogram_.AllocateChildren(ctx_, candidates, build_nidx, subtraction_nidx);
 
     monitor.Start("Partition-BuildHist");
 

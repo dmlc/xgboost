@@ -92,14 +92,24 @@ TEST(Histogram, BatchCrossesCacheLimit) {
 TEST(Histogram, OverflowCapacity) {
   auto ctx = MakeCUDACtx(0);
   DeviceHistogramStorage histogram;
-  histogram.Reset(128, 1);
+  histogram.Reset(128, 2);
   histogram.AllocateHistograms(&ctx, {0});
   histogram.AllocateHistograms(&ctx, {1, 2});
   histogram.AllocateHistograms(&ctx, {3, 4, 5});
   ASSERT_EQ(histogram.OverflowCapacity(), 3 * histogram.HistogramSize());
-  histogram.AllocateHistograms(&ctx, {6, 7});
-  ASSERT_EQ(histogram.OverflowCapacity(), 3 * histogram.HistogramSize());
+  // Node 6 fits in the remaining cache slot, so node 7 can reuse its parent's overflow slot.
+  auto* parent = histogram.GetNodeHistogram(3).data();
+  std::vector<GPUExpandEntry> candidates{{3}};
+  std::vector<bst_node_t> siblings{7};
+  histogram.AllocateChildren(&ctx, candidates, {6}, siblings);
+  ASSERT_FALSE(histogram.ReuseParent(3, 7).empty());
+  ASSERT_EQ(histogram.GetNodeHistogram(7).data(), parent);
   ASSERT_FALSE(histogram.HistogramExists(3));
+
+  histogram.AllocateHistograms(&ctx, {8, 9});
+  ASSERT_EQ(histogram.OverflowCapacity(), 3 * histogram.HistogramSize());
+  ASSERT_FALSE(histogram.HistogramExists(7));
+  ASSERT_TRUE(histogram.HistogramExists(6));
   ASSERT_TRUE(histogram.HistogramExists(0));
 }
 
@@ -148,10 +158,13 @@ TEST(Histogram, SubtractionTrick) {
   bst_bin_t n_bins = 16;
 
   DeviceHistogramBuilder histogram;
-  // Only the root is cached, the other nodes are in the overflow buffer.
+  // One persistent slot is passed from the root to the child obtained by subtraction.
   histogram.Reset(&ctx, /*max_cached_hist_nodes=*/1, n_bins, false);
   histogram.AllocateHistograms(&ctx, {0});
-  histogram.AllocateHistograms(&ctx, {1}, {2});
+  auto* root_hist = histogram.GetNodeHistogram(0).data();
+  std::vector<GPUExpandEntry> root{{0}};
+  std::vector<bst_node_t> build{1}, siblings{2};
+  histogram.AllocateChildren(&ctx, root, build, siblings);
 
   auto fill = [&](bst_node_t nidx, GradientPairInt64 v) {
     auto hist = histogram.GetNodeHistogram(nidx);
@@ -160,23 +173,28 @@ TEST(Histogram, SubtractionTrick) {
   fill(0, GradientPairInt64{10, 20});
   fill(1, GradientPairInt64{3, 4});
 
-  GPUExpandEntry root;
-  root.nidx = 0;
-  auto need_build = histogram.SubtractHist<GPUExpandEntry>(&ctx, {root}, {1}, {2});
+  auto need_build = histogram.SubtractHist(&ctx, root, build, siblings);
   ASSERT_TRUE(need_build.empty());
+  ASSERT_EQ(histogram.GetNodeHistogram(2).data(), root_hist);
   std::vector<GradientPairInt64> h_hist(n_bins);
   dh::CopyDeviceSpanToVector(&h_hist, histogram.GetNodeHistogram(2));
   for (auto v : h_hist) {
     ASSERT_EQ(v, (GradientPairInt64{7, 16}));
   }
 
-  // Allocating the next level clears the overflow buffer, the parents are no longer available.
-  histogram.AllocateHistograms(&ctx, {3, 5}, {4, 6});
-  std::vector<GPUExpandEntry> candidates(2);
-  candidates[0].nidx = 1;
-  candidates[1].nidx = 2;
-  need_build = histogram.SubtractHist(&ctx, candidates, {3, 5}, {4, 6});
-  ASSERT_EQ(need_build, (std::vector<bst_node_t>{4, 6}));
+  // Node 1 is lost when overflow is reused, but node 2 still occupies the root's slot.
+  std::vector<GPUExpandEntry> candidates{{1}, {2}};
+  build = {3, 5};
+  siblings = {4, 6};
+  histogram.AllocateChildren(&ctx, candidates, build, siblings);
+  ASSERT_EQ(histogram.GetNodeHistogram(3).data() + n_bins, histogram.GetNodeHistogram(5).data());
+  need_build = histogram.SubtractHist(&ctx, candidates, build, siblings);
+  ASSERT_EQ(need_build, (std::vector<bst_node_t>{4}));
+  ASSERT_EQ(histogram.GetNodeHistogram(6).data(), root_hist);
+  dh::CopyDeviceSpanToVector(&h_hist, histogram.GetNodeHistogram(4));
+  for (auto v : h_hist) {
+    ASSERT_EQ(v, GradientPairInt64{});
+  }
 }
 
 TEST(Histogram, ZeroOnAllocate) {
@@ -198,7 +216,7 @@ TEST(Histogram, ZeroOnAllocate) {
 
   histogram.Reset(&ctx, /*max_cached_hist_nodes=*/8, n_bins, false);
   histogram.AllocateHistograms(&ctx, {0});
-  histogram.AllocateHistograms(&ctx, {1}, {2});
+  histogram.AllocateHistograms(&ctx, {1, 2});
   for (bst_node_t nidx : {0, 1, 2}) {
     fill(nidx);
   }
@@ -207,7 +225,7 @@ TEST(Histogram, ZeroOnAllocate) {
   histogram.Reset(&ctx, /*max_cached_hist_nodes=*/8, n_bins, false);
   histogram.AllocateHistograms(&ctx, {0});
   expect_zero(0);
-  histogram.AllocateHistograms(&ctx, {1}, {2});
+  histogram.AllocateHistograms(&ctx, {1, 2});
   expect_zero(1);
   expect_zero(2);
 }
@@ -218,9 +236,11 @@ TEST(Histogram, SubtractionTrickBatch) {
 
   DeviceHistogramBuilder histogram;
   histogram.Reset(&ctx, /*max_cached_hist_nodes=*/16, n_bins, false);
-  histogram.AllocateHistograms(&ctx, {0});
-  histogram.AllocateHistograms(&ctx, {1}, {2});
-  histogram.AllocateHistograms(&ctx, {3, 5, 8}, {4, 6, 7});
+  histogram.AllocateHistograms(&ctx, {1, 2});
+  // The parent of nodes 8 and 7 has no histogram, node 7 must be built.
+  std::vector<GPUExpandEntry> candidates{{1}, {2}, {9}};
+  std::vector<bst_node_t> build{3, 5, 8}, siblings{4, 6, 7};
+  histogram.AllocateChildren(&ctx, candidates, build, siblings);
 
   // Distinct values for every node and bin.
   auto value = [](bst_node_t nidx, bst_bin_t i) {
@@ -238,12 +258,7 @@ TEST(Histogram, SubtractionTrickBatch) {
     fill(nidx);
   }
 
-  // The parent of nodes 8 and 7 has no histogram, node 7 must be built.
-  std::vector<GPUExpandEntry> candidates(3);
-  candidates[0].nidx = 1;
-  candidates[1].nidx = 2;
-  candidates[2].nidx = 9;
-  auto need_build = histogram.SubtractHist(&ctx, candidates, {3, 5, 8}, {4, 6, 7});
+  auto need_build = histogram.SubtractHist(&ctx, candidates, build, siblings);
   ASSERT_EQ(need_build, (std::vector<bst_node_t>{7}));
 
   auto check = [&](bst_node_t parent, bst_node_t built, bst_node_t subtracted) {

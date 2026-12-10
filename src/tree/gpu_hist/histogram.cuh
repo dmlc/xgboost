@@ -3,11 +3,13 @@
  */
 #pragma once
 
-#include <algorithm>      // for clamp
+#include <algorithm>     // for clamp
 #include <cstddef>       // for size_t
 #include <cstdint>       // for int32_t
 #include <cuda/std/bit>  // for bit_cast
+#include <map>           // for map
 #include <memory>        // for unique_ptr
+#include <utility>       // for move
 #include <vector>        // for vector
 
 #include "../../common/cuda_context.cuh"    // for CUDAContext
@@ -82,6 +84,8 @@ inline constexpr std::size_t kMaxFlushPercent = 25;
 
 }  // namespace cuda_impl
 
+struct GPUExpandEntry;
+
 /**
  * @brief Data storage for node histograms on device. Automatically expands.
  *
@@ -105,6 +109,10 @@ class DeviceHistogramStorage {
       sizeof(GradientSumT) / sizeof(typename GradientSumT::ValueT);
   static_assert(kNumItemsInGradientSum == 2, "Number of items in gradient type should be 2.");
 
+  [[nodiscard]] bool FitsInCache(std::size_t count) const {
+    return nidx_map_.size() + count <= max_cached_nodes_;
+  }
+
  public:
   explicit DeviceHistogramStorage() { data_.reserve(cuda_impl::DftReserveSize()); }
 
@@ -125,6 +133,25 @@ class DeviceHistogramStorage {
   [[nodiscard]] size_t HistogramSize() const { return n_total_bins_ * kNumItemsInGradientSum; }
   dh::device_vector<typename GradientSumT::ValueT>& Data() { return data_; }
 
+  void AllocateChildren(Context const* ctx, common::Span<GPUExpandEntry const> parents,
+                        std::vector<bst_node_t> const& build,
+                        common::Span<bst_node_t const> siblings);
+
+  // Transfer the parent's slot to the child computed by subtraction.
+  [[nodiscard]] common::Span<GradientSumT> ReuseParent(bst_node_t parent, bst_node_t sibling) {
+    bool cached = nidx_map_.count(parent) != 0;
+    auto& offsets = cached ? nidx_map_ : overflow_nidx_map_;
+    auto slot = offsets.extract(parent);
+    if (slot.empty()) {
+      return {};
+    }
+    auto& buffer = cached ? data_ : overflow_;
+    auto ptr = buffer.data().get() + slot.mapped();
+    slot.key() = sibling;
+    CHECK(offsets.insert(std::move(slot)).inserted);
+    return {reinterpret_cast<GradientSumT*>(ptr), static_cast<std::size_t>(n_total_bins_)};
+  }
+
   void AllocateHistograms(Context const* ctx, std::vector<bst_node_t> const& new_nidxs) {
     for (int nidx : new_nidxs) {
       CHECK(!HistogramExists(nidx));
@@ -135,7 +162,7 @@ class DeviceHistogramStorage {
     const size_t new_used_size = n_nodes * HistogramSize();
     CHECK_GT(n_total_bins_, 0);
     // Keep the entire batch contiguous for AllReduceHist.
-    if (n_nodes > max_cached_nodes_) {
+    if (!this->FitsInCache(new_nidxs.size())) {
       overflow_nidx_map_.clear();
       auto batch_size = HistogramSize() * new_nidxs.size();
       if (batch_size > overflow_.capacity()) {
@@ -229,53 +256,23 @@ class DeviceHistogramBuilder {
   // num histograms is the number of contiguous histograms in memory to reduce over
   void AllReduceHist(Context const* ctx, bst_node_t nidx, std::size_t num_histograms);
 
-  [[nodiscard]] bool CanSubtract(bst_node_t nidx_parent, bst_node_t nidx_histogram) const {
-    return hist_.HistogramExists(nidx_parent) && hist_.HistogramExists(nidx_histogram);
-  }
-  /**
-   * @brief Obtain sibling histograms with the subtraction trick, using a single kernel.
-   *
-   * @param parent_nidx      The parent of each pair of siblings.
-   * @param build_nidx       The sibling with a built histogram.
-   * @param subtraction_nidx The sibling to fill with `parent - built`.
-   */
-  void SubtractionTrick(Context const* ctx, std::vector<bst_node_t> const& parent_nidx,
-                        std::vector<bst_node_t> const& build_nidx,
-                        std::vector<bst_node_t> const& subtraction_nidx);
+  // Subtract built histograms in the surviving parent slots and return siblings that need building.
+  [[nodiscard]] std::vector<bst_node_t> SubtractHist(Context const* ctx,
+                                                     common::Span<GPUExpandEntry const> parents,
+                                                     common::Span<bst_node_t const> build,
+                                                     common::Span<bst_node_t const> siblings);
 
-  template <typename ExpandEntry>
-  [[nodiscard]] auto SubtractHist(Context const* ctx, std::vector<ExpandEntry> const& candidates,
-                                  std::vector<bst_node_t> const& build_nidx,
-                                  std::vector<bst_node_t> const& subtraction_nidx) {
+  void AllocateHistograms(Context const* ctx, std::vector<bst_node_t> const& nodes) {
     this->monitor_.Start(__func__);
-    std::vector<bst_node_t> need_build;
-    std::vector<bst_node_t> parents, built, subtracted;
-    for (std::size_t i = 0; i < subtraction_nidx.size(); i++) {
-      auto build_hist_nidx = build_nidx.at(i);
-      auto subtraction_trick_nidx = subtraction_nidx.at(i);
-      auto parent_nidx = candidates.at(i).nidx;
-
-      if (this->CanSubtract(parent_nidx, build_hist_nidx)) {
-        parents.push_back(parent_nidx);
-        built.push_back(build_hist_nidx);
-        subtracted.push_back(subtraction_trick_nidx);
-      } else {
-        need_build.push_back(subtraction_trick_nidx);
-      }
-    }
-    this->SubtractionTrick(ctx, parents, built, subtracted);
+    this->hist_.AllocateHistograms(ctx, nodes);
     this->monitor_.Stop(__func__);
-    return need_build;
   }
 
-  void AllocateHistograms(Context const* ctx, std::vector<bst_node_t> const& nodes_to_build,
-                          std::vector<bst_node_t> const& nodes_to_sub = {}) {
+  void AllocateChildren(Context const* ctx, common::Span<GPUExpandEntry const> parents,
+                        std::vector<bst_node_t> const& build,
+                        common::Span<bst_node_t const> siblings) {
     this->monitor_.Start(__func__);
-    std::vector<bst_node_t> all_new = nodes_to_build;
-    all_new.insert(all_new.end(), nodes_to_sub.cbegin(), nodes_to_sub.cend());
-    // Allocate the histograms
-    // Guaranteed contiguous memory
-    this->hist_.AllocateHistograms(ctx, all_new);
+    this->hist_.AllocateChildren(ctx, parents, build, siblings);
     this->monitor_.Stop(__func__);
   }
 };

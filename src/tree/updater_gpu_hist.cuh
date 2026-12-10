@@ -561,7 +561,7 @@ class MultiTargetHistMaker {
     // TODO(jiamingy): Define threshold for deep trees.
     bool prefetch_copy = !build_nidx.empty();
 
-    histogram_.AllocateHistograms(this->ctx_, build_nidx, subtraction_nidx);
+    histogram_.AllocateChildren(this->ctx_, candidates, build_nidx, subtraction_nidx);
 
     std::int32_t k{0};
     for (auto const& page :
