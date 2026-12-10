@@ -165,14 +165,13 @@ class DeviceHistogramStorage {
     if (!this->FitsInCache(new_nidxs.size())) {
       overflow_nidx_map_.clear();
       auto batch_size = HistogramSize() * new_nidxs.size();
-      if (batch_size > overflow_.capacity()) {
+      if (batch_size > overflow_.size()) {
         // Discard the obsolete batch before growing to avoid copying it or doubling its capacity.
         decltype(overflow_){}.swap(overflow_);
+        overflow_.resize(batch_size);
       }
-      overflow_.resize(batch_size);
-      // Zero memory
       auto d_data = overflow_.data().get();
-      dh::LaunchN(overflow_.size(), ctx->CUDACtx()->Stream(),
+      dh::LaunchN(batch_size, ctx->CUDACtx()->Stream(),
                   [=] __device__(size_t idx) { d_data[idx] = 0.0; });
       // Append new histograms
       for (int nidx : new_nidxs) {
