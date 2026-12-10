@@ -61,6 +61,10 @@ struct GPUExpandEntry {
 
   [[nodiscard]] float GetLossChange() const { return split.loss_chg; }
   [[nodiscard]] bst_node_t GetNodeId() const { return nidx; }
+
+  // RegTree allocates sibling nodes consecutively.
+  bst_node_t left_nidx{-1};
+  [[nodiscard]] bst_node_t RightChild() const { return left_nidx + 1; }
 };
 }  // namespace xgboost::tree
 

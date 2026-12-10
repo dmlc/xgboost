@@ -22,6 +22,13 @@
 #include "../../helpers.h"                 // for RandomDataGenerator
 
 namespace xgboost::tree {
+auto MakeSplit(bst_node_t parent, bst_node_t left) {
+  GPUExpandEntry entry;
+  entry.nidx = parent;
+  entry.left_nidx = left;
+  return entry;
+}
+
 void TestUpdatePositionBatch() {
   const int kNumRows = 10;
   auto ctx = MakeCUDACtx(0);
@@ -32,11 +39,11 @@ void TestUpdatePositionBatch() {
   for (auto i = 0ull; i < kNumRows; i++) {
     EXPECT_EQ(rows[i], i);
   }
-  std::vector<int> extra_data = {0};
   // Send the first five training instances to the right node
   // and the second 5 to the left node
-  rp.UpdatePositionBatch(&ctx, {0}, {1}, {2}, extra_data,
-                         [=] __device__(RowPartitioner::RowIndexT ridx, int) { return ridx > 4; });
+  rp.UpdatePositionBatch(
+      &ctx, std::vector{MakeSplit(0, 1)},
+      [=] __device__(RowPartitioner::RowIndexT ridx, GPUExpandEntry const&) { return ridx > 4; });
   rows = rp.GetRowsHost(1);
   for (auto r : rows) {
     EXPECT_GT(r, 4);
@@ -47,14 +54,16 @@ void TestUpdatePositionBatch() {
   }
 
   // Split the left node again
-  rp.UpdatePositionBatch(&ctx, {1}, {3}, {4}, extra_data,
-                         [=] __device__(RowPartitioner::RowIndexT ridx, int) { return ridx < 7; });
+  rp.UpdatePositionBatch(
+      &ctx, std::vector{MakeSplit(1, 3)},
+      [=] __device__(RowPartitioner::RowIndexT ridx, GPUExpandEntry const&) { return ridx < 7; });
   EXPECT_EQ(rp.GetRows(3).size(), 2);
   EXPECT_EQ(rp.GetRows(4).size(), 3);
 
   // Send all rows of node 3 left, leaving node 6 empty.
-  rp.UpdatePositionBatch(&ctx, {3}, {5}, {6}, extra_data,
-                         [=] __device__(RowPartitioner::RowIndexT, int) { return true; });
+  rp.UpdatePositionBatch(
+      &ctx, std::vector{MakeSplit(3, 5)},
+      [=] __device__(RowPartitioner::RowIndexT, GPUExpandEntry const&) { return true; });
   // The leaves are in both buffers, and their segments aren't in node order.
   dh::device_vector<bst_node_t> position(kNumRows, -1);
   rp.FinalisePosition(&ctx, dh::ToSpan(position), 0,
@@ -174,7 +183,7 @@ void GetSplit(RegTree* tree, float split_value, std::vector<GPUExpandEntry>* can
   tree->Expand(
       {{RegTree::kRoot, 0, split_value, true}, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, 0.0f});
   candidates->front().nidx = 0;
-  candidates->front().depth = 0;
+  candidates->front().left_nidx = tree->LeftChild(0);
   candidates->front().fvalue = split_value;
   candidates->front().findex = 0;
 }
@@ -184,9 +193,9 @@ template <typename Accessor>
 struct LessThanOp {
   Accessor acc;
   explicit LessThanOp(Accessor acc) : acc{acc} {}
-  __device__ bool operator()(bst_idx_t ridx, RegTree::Node const& node) const {
-    auto fvalue = acc.GetFvalue(ridx, node.SplitIndex());
-    return fvalue <= node.SplitCond();
+  __device__ bool operator()(bst_idx_t ridx, GPUExpandEntry const& node) const {
+    auto fvalue = acc.GetFvalue(ridx, node.findex);
+    return fvalue <= node.fvalue;
   }
 };
 }  // namespace
@@ -221,9 +230,8 @@ void TestExternalMemory() {
 
     partitioners.emplace_back(std::make_unique<RowPartitioner>());
     partitioners.back()->Reset(&ctx, page.Size(), page.BaseRowId());
-    std::vector<RegTree::Node> splits{tree[0]};
     page.Impl()->Visit(&ctx, {}, [&](auto&& acc) {
-      partitioners.back()->UpdatePositionBatch(&ctx, {0}, {1}, {2}, splits, LessThanOp{acc});
+      partitioners.back()->UpdatePositionBatch(&ctx, candidates, LessThanOp{acc});
     });
     partitioners.back()->FinalisePosition(
         &ctx, dh::ToSpan(position).subspan(page.BaseRowId(), page.Size()), page.BaseRowId(),
@@ -273,10 +281,9 @@ void TestEmptyNode(std::int32_t n_workers) {
     bst_idx_t n_samples = (collective::GetRank() == 0) ? 0 : 1024;
     bst_idx_t base_rowid = 0;
     partitioner.Reset(&ctx, n_samples, base_rowid);
-    std::vector<RegTree::Node> splits(1);
     partitioner.UpdatePositionBatch(
-        &ctx, {0}, {1}, {2}, splits,
-        [] XGBOOST_DEVICE(bst_idx_t ridx, RegTree::Node) { return ridx < 3; });
+        &ctx, std::vector{MakeSplit(0, 1)},
+        [] XGBOOST_DEVICE(bst_idx_t ridx, GPUExpandEntry const&) { return ridx < 3; });
     ASSERT_EQ(partitioner.GetNumNodes(), 3);
     if (collective::GetRank() == 0) {
       for (std::size_t i = 0; i < 3; ++i) {

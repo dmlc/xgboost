@@ -188,9 +188,16 @@ class GPUHistEvaluator {
   [[nodiscard]] NodeWeightBuffer GetNodeWeights() {
     return NodeWeightBuffer{dh::ToSpan(this->node_weights_), this->Targets()};
   }
-  [[nodiscard]] common::Span<CatWordT const> GetNodeCats(bst_node_t nidx) const {
-    return dh::ToSpan(this->split_cats_)
-        .subspan(nidx * this->node_cat_storage_size_, this->node_cat_storage_size_);
+  struct CategoryStorage {
+    common::Span<CatWordT const> words;
+    std::size_t words_per_node;
+    [[nodiscard]] XGBOOST_DEVICE auto operator[](bst_node_t nidx) const {
+      return words.subspan(nidx * words_per_node, words_per_node);
+    }
+  };
+
+  [[nodiscard]] CategoryStorage GetCategories() const {
+    return {dh::ToSpan(this->split_cats_), this->node_cat_storage_size_};
   }
 
   /**
