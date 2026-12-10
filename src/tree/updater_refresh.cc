@@ -131,8 +131,7 @@ class TreeRefresher : public TreeUpdater {
     });
     return std::move(stemp[0]);
   }
-  // Leaves hold the sums from the GPU; an inner node is the sum of its children and children
-  // always have larger ids than their parent.
+  // An inner node is the sum of its children, which have larger ids than their parent.
   static void FoldLeaves(const std::vector<RegTree *> &trees, std::vector<GradStats> *p_sums) {
     bst_node_t offset = 0;
     for (auto tree : trees) {

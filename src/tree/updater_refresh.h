@@ -17,10 +17,8 @@
 
 namespace xgboost::tree::cuda_impl {
 /**
- * @brief Walk every row down every tree on the GPU.
- *
- * Writes the encoded leaf of each row into @p out_position and returns the gradient sums of
- * the leaves, indexed by the tree's node offset plus the node id. Inner nodes are left empty.
+ * @brief Per-leaf gradient sums, indexed by tree node offset + node id. Also writes each row's
+ *        encoded leaf to @p out_position.
  */
 std::vector<GradStats> RefreshStats(Context const* ctx, DMatrix* p_fmat,
                                     linalg::MatrixView<GradientPair const> gpair,

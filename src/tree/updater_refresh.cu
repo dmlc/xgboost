@@ -59,8 +59,7 @@ std::vector<GradStats> RefreshStats(Context const* ctx, DMatrix* p_fmat,
           auto fvalue = page.GetElement(i, tree.SplitIndex(nidx));
           nidx = predictor::GetNextNode<true, true>(tree, nidx, fvalue, tree.cats);
         }
-        // ponytail: double atomics are order dependent, so results can differ in the last
-        // bits between runs. Assign leaves first and use a segmented reduce to make it exact.
+        // ponytail: double atomics are order dependent; a segmented reduce would be exact.
         auto* dst = &s_sums[s_offsets[t] + nidx];
         atomicAdd(&dst->sum_grad, static_cast<double>(g.GetGrad()));
         atomicAdd(&dst->sum_hess, static_cast<double>(g.GetHess()));
