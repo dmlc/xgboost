@@ -57,6 +57,11 @@ TEST(GPUUpdater, RefreshMatchesCPU) {
     split(&reused, 2, 4, false);
     reused.CollapseToLeaf(1, 0.1f);
     split(&reused, 5, 5, true);
+    // Reuse hands out ids in reverse, but traversal needs right == left + 1.
+    reused[5].SetLeftChild(3);
+    reused[5].SetRightChild(4);
+    reused[3].SetParent(5, true);
+    reused[4].SetParent(5, false);
     ASSERT_LT(reused[5].LeftChild(), 5);
 
     for (RegTree const* t : {&tree, &reused}) {
