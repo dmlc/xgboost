@@ -36,7 +36,7 @@ TEST(QuantileHist, DriverChildHessian) {
 TEST(QuantileHist, DriverMultiTargetChildHessian) {
   TrainParam param;
   param.UpdateAllowUnknown(Args{{"min_child_weight", "1"}});
-  Driver<CPUExpandEntry> driver{param, {2, 5}};
+  Driver<CPUExpandEntry> driver{param, 2, 5};
   auto entry = MakeCPUExpandEntry(0, 0, 1.0f);
   // Both children sum to three across two split targets. Four is the threshold.
   entry.split.left_sum.emplace_back(0.0, 1.0);
@@ -53,6 +53,6 @@ TEST(QuantileHist, DriverMultiTargetChildHessian) {
 TEST(QuantileHist, DriverRejectsZeroBatchSize) {
   TrainParam param;
   param.UpdateAllowUnknown(Args{});
-  EXPECT_THROW((Driver<CPUExpandEntry>{param, {}, 0}), dmlc::Error);
+  EXPECT_THROW((Driver<CPUExpandEntry>{param, 1, 1, 0}), dmlc::Error);
 }
 }  // namespace xgboost::tree

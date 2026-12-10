@@ -16,7 +16,7 @@ TEST(GpuHist, DriverDepthWise) {
   TrainParam p;
   p.UpdateAllowUnknown(Args{{"grow_policy", "depthwise"}});
 
-  Driver<GPUExpandEntry> driver(p, {}, 2);
+  Driver<GPUExpandEntry> driver(p, 1, 1, 2);
   EXPECT_TRUE(driver.Pop().accepted.empty());
   DeviceSplitCandidate split;
   split.loss_chg = 1.0f;
@@ -54,7 +54,7 @@ TEST(GpuHist, DriverLossGuided) {
   TrainParam p;
   p.UpdateAllowUnknown(Args{{"grow_policy", "lossguide"}});
 
-  Driver<GPUExpandEntry> driver(p);
+  Driver<GPUExpandEntry> driver(p, 1, 1);
   EXPECT_TRUE(driver.Pop().accepted.empty());
   GPUExpandEntry root{0, 0, high_gain, 1.0, 1.0};
   driver.Push({root});
@@ -99,7 +99,7 @@ TEST(GpuHist, DriverMultiTargetChildHessian) {
   TrainParam param;
   param.UpdateAllowUnknown(Args{{"min_child_weight", "1"}});
   // Two split targets projected from five outputs. A child needs a total Hessian of four.
-  Driver<GPUExpandEntry> driver{param, {2, 5}};
+  Driver<GPUExpandEntry> driver{param, 2, 5};
   auto entry = MakeGPUExpandEntry(0, 0, 1.0f);
   entry.left_hess = 3.0;
   entry.right_hess = 3.0;
@@ -116,7 +116,7 @@ TEST(GpuHist, DriverMultiTargetChildHessian) {
 TEST(GpuHist, DriverQuantizedChildHessian) {
   TrainParam param;
   param.UpdateAllowUnknown(Args{{"min_child_weight", "1"}});
-  Driver<GPUExpandEntry> driver{param};
+  Driver<GPUExpandEntry> driver{param, 1, 1};
   auto entry = MakeGPUExpandEntry(0, 0, 1.0f);
   GradientQuantiser quantiser{{8.0, 8.0}, {0.125, 0.125}};
   for (auto left : {15, 16, 17}) {

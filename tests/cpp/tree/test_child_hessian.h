@@ -17,7 +17,7 @@ void TestDriverChildHessian(MakeEntry make_entry) {
   param.UpdateAllowUnknown(Args{{"min_child_weight", "1"}, {"max_depth", "3"}});
   for (auto grow_policy : {TrainParam::kDepthWise, TrainParam::kLossGuide}) {
     param.grow_policy = grow_policy;
-    Driver<ExpandEntryT> driver{param};
+    Driver<ExpandEntryT> driver{param, 1, 1};
     for (double left : {1.0, 1.5, std::nextafter(2.0, 0.0), 2.0, std::nextafter(2.0, 3.0)}) {
       for (double right : {1.0, 1.5, std::nextafter(2.0, 0.0), 2.0, std::nextafter(2.0, 3.0)}) {
         SCOPED_TRACE(left);
@@ -34,7 +34,7 @@ void TestDriverChildHessian(MakeEntry make_entry) {
     EXPECT_TRUE(batch.evaluate.empty());
   }
   param.max_leaves = 2;
-  Driver<ExpandEntryT> driver{param};
+  Driver<ExpandEntryT> driver{param, 1, 1};
   auto entry = make_entry(0, 0, 4.0, 4.0);
   driver.Push(entry);
   auto [accepted, evaluate] = driver.Pop();
@@ -44,7 +44,7 @@ void TestDriverChildHessian(MakeEntry make_entry) {
   // The first split could grow children on its own, but the batch exhausts the leaf budget.
   param.max_leaves = 3;
   param.grow_policy = TrainParam::kDepthWise;
-  Driver<ExpandEntryT> depthwise{param};
+  Driver<ExpandEntryT> depthwise{param, 1, 1};
   depthwise.Push(make_entry(1, 1, 4.0, 4.0));
   depthwise.Push(make_entry(2, 1, 4.0, 4.0));
   auto batch = depthwise.Pop();

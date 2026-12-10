@@ -55,29 +55,24 @@ class Driver {
                           std::function<bool(ExpandEntryT const&, ExpandEntryT const&)>>;
 
  public:
-  struct TargetCounts {
-    std::size_t split{1};
-    std::size_t total{1};
-  };
-
   struct Batch {
     std::vector<ExpandEntryT> accepted;
     std::vector<ExpandEntryT> evaluate;
   };
 
-  explicit Driver(TrainParam param, TargetCounts targets = {},
-                  std::size_t max_node_batch_size = 256)
+  Driver(TrainParam param, std::size_t n_split_targets, std::size_t n_targets,
+         std::size_t max_node_batch_size = 256)
       : param_(param),
         // Entries store summed Hessians. Each grandchild must meet min_child_weight on average.
-        min_child_hess_{2.0 * param.min_child_weight * targets.split},
+        min_child_hess_{2.0 * param.min_child_weight * n_split_targets},
         max_node_batch_size_(max_node_batch_size),
         queue_(param.grow_policy == TrainParam::kDepthWise ? DepthWise<ExpandEntryT>
                                                            : LossGuide<ExpandEntryT>) {
     CHECK_GT(max_node_batch_size, 0);
-    CHECK_GT(targets.split, 0);
-    CHECK_GE(targets.total, targets.split);
+    CHECK_GT(n_split_targets, 0);
+    CHECK_GE(n_targets, n_split_targets);
     // Projected gains sum over the split targets, so scale their threshold by the same ratio.
-    param_.min_split_loss *= static_cast<float>(targets.split) / targets.total;
+    param_.min_split_loss *= static_cast<float>(n_split_targets) / n_targets;
   }
   template <typename EntryIterT>
   void Push(EntryIterT begin, EntryIterT end) {

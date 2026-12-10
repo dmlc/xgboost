@@ -20,7 +20,7 @@ void TestDriverEmptyPop(MakeEntry make_entry) {
   // Exercise a small batch and the batch sizes used by hist and gpu_hist.
   for (std::size_t batch_size : {2, 256, 1024}) {
     SCOPED_TRACE(batch_size);
-    Driver<ExpandEntryT> driver{param, {}, batch_size};
+    Driver<ExpandEntryT> driver{param, 1, 1, batch_size};
     bst_node_t next_nid = 1;
     for (std::size_t i = 0; i < batch_size; ++i) {
       driver.Push(make_entry(next_nid++, 1, 2.0f));

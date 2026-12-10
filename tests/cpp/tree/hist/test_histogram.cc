@@ -121,7 +121,7 @@ void TestHistogramMinChildWeight(bool limit, bool is_distributed) {
                    {0.0, left_hess},
                    {0.0, right_hess},
                    1.0});
-      Driver<CPUExpandEntry> driver{param};
+      Driver<CPUExpandEntry> driver{param, 1, 1};
       driver.Push(best);
       auto [accepted, evaluate] = driver.Pop();
       ASSERT_EQ(accepted.size(), 1);

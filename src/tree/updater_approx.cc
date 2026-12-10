@@ -165,7 +165,7 @@ class GlobalApproxBuilder {
     p_last_tree_ = p_tree;
     this->InitData(p_fmat, p_tree, hess);
 
-    Driver<CPUExpandEntry> driver(*param_);
+    Driver<CPUExpandEntry> driver(*param_, 1, 1);
     auto &tree = *p_tree;
     driver.Push({this->InitRoot(p_fmat, gpair, hess, p_tree)});
     while (true) {
