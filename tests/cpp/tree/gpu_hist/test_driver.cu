@@ -88,6 +88,24 @@ GPUExpandEntry MakeGPUExpandEntry(bst_node_t nidx, bst_node_t depth, float loss_
 
 TEST(GpuHist, DriverChildHessian) { TestDriverChildHessian<GPUExpandEntry>(MakeGPUExpandEntry); }
 
+TEST(GpuHist, DriverMultiTargetChildHessian) {
+  TrainParam param;
+  param.UpdateAllowUnknown(Args{{"min_child_weight", "1"}});
+  // Two split targets projected from five outputs. A child needs a total Hessian of four.
+  Driver<GPUExpandEntry> driver{param, 2, 5};
+  auto entry = MakeGPUExpandEntry(0, 0, 1.0f);
+  entry.left_hess = 3.0;
+  entry.right_hess = 3.0;
+  driver.Push(entry);
+  auto [accepted, evaluate] = driver.Pop();
+  ASSERT_EQ(accepted.size(), 1);
+  EXPECT_TRUE(evaluate.empty());
+  entry.nidx = 1;
+  entry.right_hess = 4.0;
+  driver.Push(entry);
+  EXPECT_EQ(driver.Pop().second.size(), 1);
+}
+
 TEST(GpuHist, DriverQuantizedChildHessian) {
   TrainParam param;
   param.UpdateAllowUnknown(Args{{"min_child_weight", "1"}});

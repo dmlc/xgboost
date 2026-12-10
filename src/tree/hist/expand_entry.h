@@ -30,9 +30,7 @@ struct CPUExpandEntry {
       left += split.left_sum[t].GetHess();
       right += split.right_sum[t].GetHess();
     }
-    // Match the normalized Hessian trace used by the multi-target split evaluator.
-    auto k = static_cast<double>(n_targets);
-    return {left / k, right / k};
+    return {left, right};
   }
 
   CPUExpandEntry() = default;

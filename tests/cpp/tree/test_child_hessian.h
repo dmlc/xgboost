@@ -44,7 +44,7 @@ void TestDriverChildHessian(MakeEntry make_entry) {
   Driver<ExpandEntryT> depthwise{param};
   depthwise.Push(make_entry(1, 1, 1.0f));
   depthwise.Push(make_entry(2, 1, 1.0f));
-  auto batch = depthwise.Pop(ChildCheck::kDepthAndLeaves);
+  auto batch = depthwise.Pop();
   EXPECT_EQ(batch.first.size(), 2);
   EXPECT_TRUE(batch.second.empty());
 }

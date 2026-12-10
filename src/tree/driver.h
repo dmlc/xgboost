@@ -14,13 +14,6 @@
 #include "./param.h"  // for TrainParam
 
 namespace xgboost::tree {
-/** @brief Calibrate the split threshold to the dimension of the projected gains. */
-inline TrainParam ScaleMinSplitLoss(TrainParam param, bst_target_t n_split_targets,
-                                    bst_target_t n_targets) {
-  param.min_split_loss *= static_cast<float>(n_split_targets) / n_targets;
-  return param;
-}
-
 template <typename ExpandEntryT>
 bool DepthWise(ExpandEntryT const& lhs, ExpandEntryT const& rhs) {
   return lhs.GetNodeId() > rhs.GetNodeId();  // favor small depth
@@ -54,8 +47,6 @@ template <typename ExpandEntryT>
   return true;
 }
 
-enum class ChildCheck { kDepthAndLeaves, kDepthLeavesAndHessian };
-
 // Drives execution of tree building on device
 template <typename ExpandEntryT>
 class Driver {
@@ -65,11 +56,19 @@ class Driver {
 
  public:
   explicit Driver(TrainParam param, std::size_t max_node_batch_size = 256)
+      : Driver(param, 1, 1, max_node_batch_size) {}
+  Driver(TrainParam param, std::size_t n_split_targets, std::size_t n_targets,
+         std::size_t max_node_batch_size = 256)
       : param_(param),
+        // Entries store summed Hessians. Each grandchild must meet min_child_weight on average.
+        min_child_hess_{2.0 * param.min_child_weight * n_split_targets},
         max_node_batch_size_(max_node_batch_size),
         queue_(param.grow_policy == TrainParam::kDepthWise ? DepthWise<ExpandEntryT>
                                                            : LossGuide<ExpandEntryT>) {
     CHECK_GT(max_node_batch_size, 0);
+    CHECK_GT(n_split_targets, 0);
+    CHECK_GE(n_targets, n_split_targets);
+    param_.min_split_loss *= static_cast<float>(n_split_targets) / n_targets;
   }
   template <typename EntryIterT>
   void Push(EntryIterT begin, EntryIterT end) {
@@ -100,8 +99,17 @@ class Driver {
     return this->IsChildValid(parent_entry) && this->HasChildWeight(left_hess, right_hess);
   }
 
-  // Lossguide selects one candidate. Depthwise batches independent nodes at the same depth.
-  auto Pop(ChildCheck check = ChildCheck::kDepthLeavesAndHessian) {
+  /**
+   * @brief Pop one candidate for lossguide or a batch at the same depth for depthwise growth.
+   * @return A pair of lists in selection order:
+   *   - `accepted` contains the splits to apply to the tree.
+   *   - `evaluate` contains the parents from `accepted` whose children should be evaluated
+   *     for further splitting. Both siblings are processed together for histogram subtraction.
+   *
+   * Child eligibility uses the leaf count after accepting the whole batch. A batch that fills
+   * the leaf budget can therefore have accepted splits and an empty evaluation list.
+   */
+  auto Pop() {
     std::vector<ExpandEntryT> accepted;
     auto pop_one = [&] {
       auto entry = queue_.top();
@@ -125,30 +133,26 @@ class Driver {
       }
     }
 
-    // Child eligibility uses the leaf count after accepting the entire batch.
     std::vector<ExpandEntryT> evaluate;
     for (auto const& entry : accepted) {
       if (!this->IsChildValid(entry)) {
         continue;
       }
-      if (check == ChildCheck::kDepthLeavesAndHessian) {
-        auto [left, right] = entry.ChildHessians();
-        if (!this->HasChildWeight(left, right)) {
-          continue;
-        }
+      auto [left, right] = entry.ChildHessians();
+      if (this->HasChildWeight(left, right)) {
+        evaluate.push_back(entry);
       }
-      evaluate.push_back(entry);
     }
     return std::make_pair(std::move(accepted), std::move(evaluate));
   }
 
  private:
   bool HasChildWeight(double left, double right) const {
-    auto min_hess = 2.0 * param_.min_child_weight;
-    return left >= min_hess || right >= min_hess;
+    return left >= min_child_hess_ || right >= min_child_hess_;
   }
 
   TrainParam param_;
+  double min_child_hess_;
   bst_node_t num_leaves_ = 1;
   std::size_t max_node_batch_size_;
   ExpandQueue queue_;
