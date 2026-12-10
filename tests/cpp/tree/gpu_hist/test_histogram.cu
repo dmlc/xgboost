@@ -55,7 +55,7 @@ TEST(Histogram, ChooseSubsegmentSize) {
             32768);
 }
 
-TEST(Histogram, CacheLimit) {
+TEST(HistMakerTrainParam, CacheLimit) {
   HistMakerTrainParam param;
   param.Init(Args{});
   auto device = DeviceOrd::CUDA(0);
@@ -69,88 +69,86 @@ TEST(Histogram, CacheLimit) {
   EXPECT_EQ(param.MaxCachedHistNodes(device, 1 << 20), 300);
 }
 
-TEST(Histogram, BatchCrossesCacheLimit) {
+TEST(DeviceHistogramStorage, CacheGrowthStopsAtLimit) {
   auto ctx = MakeCUDACtx(0);
-  DeviceHistogramStorage histogram;
-  // Release the initial reserve so this small test exercises capacity growth.
-  histogram.Data().shrink_to_fit();
-  histogram.Reset(128, 5);
-  histogram.AllocateHistograms(&ctx, {0});
-  histogram.AllocateHistograms(&ctx, {1, 2});
-  histogram.AllocateHistograms(&ctx, {3, 4});
-  ASSERT_EQ(histogram.Data().capacity(), 5 * histogram.HistogramSize());
-
-  histogram.Reset(128, 4);
-  histogram.AllocateHistograms(&ctx, {0, 1, 2});
-  histogram.AllocateHistograms(&ctx, {3, 4});
-  ASSERT_EQ(histogram.GetNodeHistogram(3).data() + 128, histogram.GetNodeHistogram(4).data());
-  histogram.AllocateHistograms(&ctx, {5, 6});
-  ASSERT_TRUE(histogram.HistogramExists(2));
-  ASSERT_FALSE(histogram.HistogramExists(3));
+  DeviceHistogramStorage storage;
+  // Release the initial reserve so growth from three slots is capped at five.
+  storage.Data().shrink_to_fit();
+  storage.Reset(16, /*max_cached_nodes=*/5);
+  storage.AllocateHistograms(&ctx, {0});
+  storage.AllocateHistograms(&ctx, {1, 2});
+  storage.AllocateHistograms(&ctx, {3, 4});
+  EXPECT_EQ(storage.Data().capacity(), 5 * storage.HistogramSize());
 }
 
-TEST(Histogram, OverflowCapacity) {
+TEST(DeviceHistogramStorage, BatchCrossesCacheLimit) {
   auto ctx = MakeCUDACtx(0);
-  DeviceHistogramStorage histogram;
-  histogram.Reset(128, 2);
-  histogram.AllocateHistograms(&ctx, {0});
-  histogram.AllocateHistograms(&ctx, {1, 2});
-  histogram.AllocateHistograms(&ctx, {3, 4, 5});
-  ASSERT_EQ(histogram.OverflowCapacity(), 3 * histogram.HistogramSize());
-  // Node 6 fits in the remaining cache slot, so node 7 can reuse its parent's overflow slot.
-  auto* parent = histogram.GetNodeHistogram(3).data();
-  std::vector<GPUExpandEntry> candidates{{3}};
-  std::vector<bst_node_t> siblings{7};
-  histogram.AllocateChildren(&ctx, candidates, {6}, siblings);
-  ASSERT_FALSE(histogram.ReuseParent(3, 7).empty());
-  ASSERT_EQ(histogram.GetNodeHistogram(7).data(), parent);
-  ASSERT_FALSE(histogram.HistogramExists(3));
+  DeviceHistogramStorage storage;
+  storage.Reset(16, /*max_cached_nodes=*/2);
+  storage.AllocateHistograms(&ctx, {0});
 
-  histogram.AllocateHistograms(&ctx, {8, 9});
-  ASSERT_EQ(histogram.OverflowCapacity(), 3 * histogram.HistogramSize());
-  ASSERT_FALSE(histogram.HistogramExists(7));
-  ASSERT_TRUE(histogram.HistogramExists(6));
-  ASSERT_TRUE(histogram.HistogramExists(0));
+  // Only one cache slot remains. Both new histograms must go into overflow together.
+  storage.AllocateHistograms(&ctx, {1, 2});
+  auto first = storage.GetNodeHistogram(1);
+  EXPECT_EQ(first.data() + first.size(), storage.GetNodeHistogram(2).data());
+
+  storage.AllocateHistograms(&ctx, {3, 4});
+  EXPECT_TRUE(storage.HistogramExists(0));
+  EXPECT_FALSE(storage.HistogramExists(1));
+  EXPECT_FALSE(storage.HistogramExists(2));
+  EXPECT_TRUE(storage.HistogramExists(3));
+  EXPECT_TRUE(storage.HistogramExists(4));
+  EXPECT_THROW(storage.AllocateHistograms(&ctx, {3}), dmlc::Error);
 }
 
-TEST(Histogram, DeviceHistogramStorage) {
-  // Ensures that node allocates correctly after reaching `kStopGrowingSize`.
+TEST(DeviceHistogramStorage, ReuseOverflowParent) {
   auto ctx = MakeCUDACtx(0);
-  constexpr size_t kNBins = 128;
-  constexpr int kNNodes = 4;
-  constexpr size_t kStopGrowing = kNNodes * kNBins * 2u;
-  DeviceHistogramStorage histogram{};
-  histogram.Reset(kNBins, kNNodes);
-  for (int i = 0; i < kNNodes; ++i) {
-    histogram.AllocateHistograms(&ctx, {i});
+  DeviceHistogramStorage storage;
+  storage.Reset(16, /*max_cached_nodes=*/2);
+  storage.AllocateHistograms(&ctx, {0});
+  storage.AllocateHistograms(&ctx, {1, 2});
+  auto* parent = storage.GetNodeHistogram(1).data();
+
+  // Child 3 fits in the cache, leaving its parent's overflow slot available to child 4.
+  std::vector<GPUExpandEntry> parents{{1}};
+  std::vector<bst_node_t> siblings{4};
+  storage.AllocateChildren(&ctx, parents, {3}, siblings);
+  EXPECT_EQ(storage.ReuseParent(1, 4).data(), parent);
+  EXPECT_EQ(storage.GetNodeHistogram(4).data(), parent);
+  EXPECT_FALSE(storage.HistogramExists(1));
+  EXPECT_TRUE(storage.HistogramExists(3));
+}
+
+TEST(DeviceHistogramStorage, ResetAndZeroOnAllocate) {
+  auto ctx = MakeCUDACtx(0);
+  DeviceHistogramStorage storage;
+  bst_bin_t constexpr kBins = 16;
+  storage.Reset(kBins, /*max_cached_nodes=*/1);
+  storage.AllocateHistograms(&ctx, {0});
+  storage.AllocateHistograms(&ctx, {1, 2});
+  for (bst_node_t nidx : {0, 1}) {
+    auto hist = storage.GetNodeHistogram(nidx);
+    thrust::fill(ctx.CUDACtx()->CTP(), dh::tbegin(hist), dh::tend(hist), GradientPairInt64{1, 1});
   }
-  ASSERT_EQ(histogram.Data().size(), kStopGrowing);
-  histogram.Reset(kNBins, kNNodes);
 
-  // Use allocated memory but do not erase nidx_map.
-  for (int i = 0; i < kNNodes; ++i) {
-    histogram.AllocateHistograms(&ctx, {i});
+  auto capacity = storage.OverflowCapacity();
+  ASSERT_EQ(capacity, 2 * storage.HistogramSize());
+  storage.Reset(kBins, /*max_cached_nodes=*/1);
+  for (bst_node_t nidx : {0, 1, 2}) {
+    EXPECT_FALSE(storage.HistogramExists(nidx));
   }
-  for (int i = 0; i < kNNodes; ++i) {
-    ASSERT_TRUE(histogram.HistogramExists(i));
+  EXPECT_EQ(storage.OverflowCapacity(), capacity);
+
+  storage.AllocateHistograms(&ctx, {0});
+  storage.AllocateHistograms(&ctx, {1});
+  EXPECT_EQ(storage.OverflowCapacity(), capacity);
+  for (bst_node_t nidx : {0, 1}) {
+    std::vector<GradientPairInt64> bins(kBins);
+    dh::CopyDeviceSpanToVector(&bins, storage.GetNodeHistogram(nidx));
+    for (auto value : bins) {
+      EXPECT_EQ(value, GradientPairInt64{});
+    }
   }
-
-  // Add two new nodes
-  histogram.AllocateHistograms(&ctx, {kNNodes});
-  histogram.AllocateHistograms(&ctx, {kNNodes + 1});
-
-  // Old cached nodes should still exist
-  for (int i = 0; i < kNNodes; ++i) {
-    ASSERT_TRUE(histogram.HistogramExists(i));
-  }
-
-  // Should be deleted
-  ASSERT_FALSE(histogram.HistogramExists(kNNodes));
-  // Most recent node should exist
-  ASSERT_TRUE(histogram.HistogramExists(kNNodes + 1));
-
-  // Add same node again - should fail
-  EXPECT_ANY_THROW(histogram.AllocateHistograms(&ctx, {kNNodes + 1}););
 }
 
 TEST(Histogram, SubtractionTrick) {
@@ -195,39 +193,6 @@ TEST(Histogram, SubtractionTrick) {
   for (auto v : h_hist) {
     ASSERT_EQ(v, GradientPairInt64{});
   }
-}
-
-TEST(Histogram, ZeroOnAllocate) {
-  // The storage is reused across trees without being cleared on reset.
-  auto ctx = MakeCUDACtx(0);
-  bst_bin_t n_bins = 16;
-  DeviceHistogramBuilder histogram;
-  auto fill = [&](bst_node_t nidx) {
-    auto hist = histogram.GetNodeHistogram(nidx);
-    thrust::fill(ctx.CUDACtx()->CTP(), dh::tbegin(hist), dh::tend(hist), GradientPairInt64{1, 1});
-  };
-  auto expect_zero = [&](bst_node_t nidx) {
-    std::vector<GradientPairInt64> h_hist(n_bins);
-    dh::CopyDeviceSpanToVector(&h_hist, histogram.GetNodeHistogram(nidx));
-    for (auto v : h_hist) {
-      ASSERT_EQ(v, GradientPairInt64{});
-    }
-  };
-
-  histogram.Reset(&ctx, /*max_cached_hist_nodes=*/8, n_bins, false);
-  histogram.AllocateHistograms(&ctx, {0});
-  histogram.AllocateHistograms(&ctx, {1, 2});
-  for (bst_node_t nidx : {0, 1, 2}) {
-    fill(nidx);
-  }
-
-  // The next tree uses the same memory.
-  histogram.Reset(&ctx, /*max_cached_hist_nodes=*/8, n_bins, false);
-  histogram.AllocateHistograms(&ctx, {0});
-  expect_zero(0);
-  histogram.AllocateHistograms(&ctx, {1, 2});
-  expect_zero(1);
-  expect_zero(2);
 }
 
 TEST(Histogram, SubtractionTrickBatch) {
