@@ -99,10 +99,10 @@ __global__ void UpdateInteractionConstraints(
     features_out.Set(feature);
   }
   auto groups_out = group_masks[winner.nidx];
-  constexpr auto warp_size = dh::WarpThreads();
-  auto lane = threadIdx.x % warp_size;
-  auto warps_per_block = blockDim.x / warp_size;
-  auto warp = blockIdx.y * warps_per_block + threadIdx.x / warp_size;
+  constexpr auto kWarpSize = dh::WarpThreads();
+  auto lane = threadIdx.x % kWarpSize;
+  auto warps_per_block = blockDim.x / kWarpSize;
+  auto warp = blockIdx.y * warps_per_block + threadIdx.x / kWarpSize;
   for (auto i = feature_ptr[feature] + warp; i < feature_ptr[feature + 1];
        i += gridDim.y * warps_per_block) {
     auto group = groups[i];
@@ -112,7 +112,7 @@ __global__ void UpdateInteractionConstraints(
     if (lane == 0) {
       groups_out.Set(group);
     }
-    for (auto j = group_ptr[group] + lane; j < group_ptr[group + 1]; j += warp_size) {
+    for (auto j = group_ptr[group] + lane; j < group_ptr[group + 1]; j += kWarpSize) {
       features_out.Set(members[j]);
     }
   }
