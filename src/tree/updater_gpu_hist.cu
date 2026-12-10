@@ -233,19 +233,18 @@ struct GPUHistMakerDevice {
     monitor.Stop(__func__);
   }
 
-  void ReduceHist(DMatrix* p_fmat, std::vector<GPUExpandEntry> const& candidates,
-                  std::vector<bst_node_t> const& build_nidx,
-                  std::vector<bst_node_t> const& subtraction_nidx) {
-    if (candidates.empty()) {
+  void ReduceHist(DMatrix* p_fmat, cuda_impl::HistogramNodes const& nodes) {
+    if (nodes.parents.empty()) {
       return;
     }
     this->monitor.Start(__func__);
 
     // Reduce all in one go
     // This gives much better latency in a distributed setting when processing a large batch
-    this->histogram_.AllReduceHist(ctx_, build_nidx.at(0), build_nidx.size());
-    // Perform subtraction for sibiling nodes
-    auto need_build = this->histogram_.SubtractHist(ctx_, candidates, build_nidx, subtraction_nidx);
+    this->histogram_.AllReduceHist(ctx_, nodes.build.front(), nodes.build.size());
+    // Perform subtraction for sibling nodes
+    auto need_build =
+        this->histogram_.SubtractHist(ctx_, nodes.parents, nodes.build, nodes.siblings);
     if (need_build.empty()) {
       this->monitor.Stop(__func__);
       return;
@@ -322,12 +321,11 @@ struct GPUHistMakerDevice {
     auto nodes = this->CreatePartitionNodes(p_tree, is_single_block ? candidates : expand_set);
 
     // Prepare for build hist
-    std::vector<bst_node_t> build_nidx(candidates.size());
-    std::vector<bst_node_t> subtraction_nidx(candidates.size());
-    cuda_impl::AssignNodes(*p_tree, candidates, build_nidx, subtraction_nidx);
-    auto prefetch_copy = !build_nidx.empty() && this->NeedCopy(p_fmat, candidates);
+    auto hist_nodes = cuda_impl::AssignNodes(*p_tree, candidates);
+    auto prefetch_copy = !hist_nodes.build.empty() && this->NeedCopy(p_fmat, candidates);
 
-    this->histogram_.AllocateChildren(ctx_, candidates, build_nidx, subtraction_nidx);
+    this->histogram_.AllocateChildren(ctx_, hist_nodes.parents, hist_nodes.build,
+                                      hist_nodes.siblings);
 
     monitor.Start("Partition-BuildHist");
 
@@ -346,14 +344,14 @@ struct GPUHistMakerDevice {
         monitor.Stop("UpdatePositionBatch");
 
         // Build histograms.
-        this->BuildHist(page, k, build_nidx);
+        this->BuildHist(page, k, hist_nodes.build);
       });
       ++k;
     }
 
     monitor.Stop("Partition-BuildHist");
 
-    this->ReduceHist(p_fmat, candidates, build_nidx, subtraction_nidx);
+    this->ReduceHist(p_fmat, hist_nodes);
 
     monitor.Stop(__func__);
   }

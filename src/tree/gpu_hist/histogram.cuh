@@ -84,8 +84,6 @@ inline constexpr std::size_t kMaxFlushPercent = 25;
 
 }  // namespace cuda_impl
 
-struct GPUExpandEntry;
-
 /**
  * @brief Data storage for node histograms on device. Automatically expands.
  *
@@ -139,7 +137,7 @@ class DeviceHistogramStorage {
   [[nodiscard]] size_t HistogramSize() const { return n_total_bins_ * kNumItemsInGradientSum; }
   dh::device_vector<typename GradientSumT::ValueT>& Data() { return data_; }
 
-  void AllocateChildren(Context const* ctx, common::Span<GPUExpandEntry const> parents,
+  void AllocateChildren(Context const* ctx, common::Span<bst_node_t const> parents,
                         std::vector<bst_node_t> const& build,
                         common::Span<bst_node_t const> siblings);
 
@@ -245,7 +243,7 @@ class DeviceHistogramBuilder {
 
   // Subtract built histograms in the surviving parent slots and return siblings that need building.
   [[nodiscard]] std::vector<bst_node_t> SubtractHist(Context const* ctx,
-                                                     common::Span<GPUExpandEntry const> parents,
+                                                     common::Span<bst_node_t const> parents,
                                                      common::Span<bst_node_t const> build,
                                                      common::Span<bst_node_t const> siblings);
 
@@ -255,7 +253,7 @@ class DeviceHistogramBuilder {
     this->monitor_.Stop(__func__);
   }
 
-  void AllocateChildren(Context const* ctx, common::Span<GPUExpandEntry const> parents,
+  void AllocateChildren(Context const* ctx, common::Span<bst_node_t const> parents,
                         std::vector<bst_node_t> const& build,
                         common::Span<bst_node_t const> siblings) {
     this->monitor_.Start(__func__);

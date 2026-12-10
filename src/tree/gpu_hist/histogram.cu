@@ -15,7 +15,6 @@
 #include "../../common/cuda_rt_utils.h"   // for GetMpCnt
 #include "../../common/device_helpers.cuh"
 #include "../../data/ellpack_page.cuh"
-#include "expand_entry.cuh"  // for GPUExpandEntry
 #include "histogram.cuh"
 #include "row_partitioner.cuh"
 #include "xgboost/base.h"
@@ -589,7 +588,7 @@ void DeviceHistogramBuilder::AllReduceHist(Context const* ctx, bst_node_t nidx,
 }
 
 void DeviceHistogramStorage::AllocateChildren(Context const* ctx,
-                                              common::Span<GPUExpandEntry const> parents,
+                                              common::Span<bst_node_t const> parents,
                                               std::vector<bst_node_t> const& build,
                                               common::Span<bst_node_t const> siblings) {
   CHECK_EQ(parents.size(), build.size());
@@ -597,14 +596,14 @@ void DeviceHistogramStorage::AllocateChildren(Context const* ctx,
   // The built children come first so they can be reduced in one contiguous batch.
   auto nodes = build;
   for (std::size_t i = 0; i < parents.size(); ++i) {
-    if (!this->HistogramExists(parents[i].nidx)) {
+    if (!this->HistogramExists(parents[i])) {
       nodes.push_back(siblings[i]);
     }
   }
   if (!overflow_nidx_map_.empty() && !this->FitsInCache(nodes.size())) {
     // This allocation will overwrite the previous overflow batch, including any parents in it.
     for (std::size_t i = 0; i < parents.size(); ++i) {
-      if (overflow_nidx_map_.count(parents[i].nidx)) {
+      if (overflow_nidx_map_.count(parents[i])) {
         nodes.push_back(siblings[i]);
       }
     }
@@ -620,7 +619,7 @@ struct SubtractionHists {
 }  // anonymous namespace
 
 std::vector<bst_node_t> DeviceHistogramBuilder::SubtractHist(
-    Context const* ctx, common::Span<GPUExpandEntry const> parents,
+    Context const* ctx, common::Span<bst_node_t const> parents,
     common::Span<bst_node_t const> build, common::Span<bst_node_t const> siblings) {
   this->monitor_.Start(__func__);
   CHECK_EQ(parents.size(), build.size());
@@ -629,7 +628,7 @@ std::vector<bst_node_t> DeviceHistogramBuilder::SubtractHist(
   std::vector<SubtractionHists> h_nodes;
   h_nodes.reserve(parents.size());
   for (std::size_t i = 0; i < parents.size(); ++i) {
-    auto sibling = hist_.ReuseParent(parents[i].nidx, siblings[i]);
+    auto sibling = hist_.ReuseParent(parents[i], siblings[i]);
     if (sibling.empty()) {
       need_build.push_back(siblings[i]);
     } else {
