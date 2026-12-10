@@ -106,7 +106,7 @@ and \code{group_train}, which should hold the \code{group} to assign through \co
 the resulting DMatrices.}
 
 \item{train_folds}{List specifying which indices to use for training. If \code{NULL}
-(the default) all indices not specified in \code{folds} will be used for training.
+(the default), each training fold contains all rows outside the corresponding test fold.
 
 This is not supported when \code{data} has \code{group} field.}
 
