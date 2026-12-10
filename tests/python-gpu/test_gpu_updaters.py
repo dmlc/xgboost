@@ -371,3 +371,23 @@ class TestGPUUpdaters:
     @pytest.mark.skipif(**tm.no_cudf())
     def test_get_quantile_cut(self) -> None:
         check_get_quantile_cut("hist", "cuda")
+
+    @pytest.mark.parametrize("refresh_leaf", [True, False])
+    def test_refresh(self, refresh_leaf: bool) -> None:
+        rng = np.random.default_rng(1994)
+        X = rng.normal(size=(512, 8))
+        X[rng.random(X.shape) < 0.1] = np.nan
+        y = np.nan_to_num(X[:, 0]) + rng.normal(size=512)
+        model = xgb.train({"tree_method": "hist"}, xgb.DMatrix(X, y), 4)
+        # Refresh on shifted labels so the statistics actually change.
+        dnew = xgb.DMatrix(X, y + 1.0)
+        params = {
+            "process_type": "update",
+            "updater": "refresh",
+            "refresh_leaf": refresh_leaf,
+        }
+        pred = {}
+        for device in ("cpu", "cuda"):
+            booster = xgb.train({**params, "device": device}, dnew, 4, xgb_model=model)
+            pred[device] = booster.predict(dnew)
+        np.testing.assert_allclose(pred["cuda"], pred["cpu"], rtol=1e-4, atol=1e-5)
