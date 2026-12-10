@@ -8,7 +8,7 @@
 #include <cstddef>     // for size_t
 #include <functional>  // for function
 #include <queue>       // for priority_queue
-#include <utility>     // for make_pair, move
+#include <utility>     // for move
 #include <vector>      // for vector
 
 #include "./param.h"  // for TrainParam
@@ -55,20 +55,29 @@ class Driver {
                           std::function<bool(ExpandEntryT const&, ExpandEntryT const&)>>;
 
  public:
-  explicit Driver(TrainParam param, std::size_t max_node_batch_size = 256)
-      : Driver(param, 1, 1, max_node_batch_size) {}
-  Driver(TrainParam param, std::size_t n_split_targets, std::size_t n_targets,
-         std::size_t max_node_batch_size = 256)
+  struct TargetCounts {
+    std::size_t split{1};
+    std::size_t total{1};
+  };
+
+  struct Batch {
+    std::vector<ExpandEntryT> accepted;
+    std::vector<ExpandEntryT> evaluate;
+  };
+
+  explicit Driver(TrainParam param, TargetCounts targets = {},
+                  std::size_t max_node_batch_size = 256)
       : param_(param),
         // Entries store summed Hessians. Each grandchild must meet min_child_weight on average.
-        min_child_hess_{2.0 * param.min_child_weight * n_split_targets},
+        min_child_hess_{2.0 * param.min_child_weight * targets.split},
         max_node_batch_size_(max_node_batch_size),
         queue_(param.grow_policy == TrainParam::kDepthWise ? DepthWise<ExpandEntryT>
                                                            : LossGuide<ExpandEntryT>) {
     CHECK_GT(max_node_batch_size, 0);
-    CHECK_GT(n_split_targets, 0);
-    CHECK_GE(n_targets, n_split_targets);
-    param_.min_split_loss *= static_cast<float>(n_split_targets) / n_targets;
+    CHECK_GT(targets.split, 0);
+    CHECK_GE(targets.total, targets.split);
+    // Projected gains sum over the split targets, so scale their threshold by the same ratio.
+    param_.min_split_loss *= static_cast<float>(targets.split) / targets.total;
   }
   template <typename EntryIterT>
   void Push(EntryIterT begin, EntryIterT end) {
@@ -86,22 +95,9 @@ class Driver {
 
   bool IsEmpty() { return queue_.empty(); }
 
-  // Can a child of this entry still be expanded?
-  // can be used to avoid extra work
-  bool IsChildValid(ExpandEntryT const& parent_entry) {
-    if (param_.max_depth > 0 && parent_entry.depth + 1 >= param_.max_depth) return false;
-    if (param_.max_leaves > 0 && num_leaves_ >= param_.max_leaves) return false;
-    return true;
-  }
-
-  // Keep both siblings for histogram subtraction if either can be split again.
-  bool IsChildValid(ExpandEntryT const& parent_entry, double left_hess, double right_hess) {
-    return this->IsChildValid(parent_entry) && this->HasChildWeight(left_hess, right_hess);
-  }
-
   /**
    * @brief Pop one candidate for lossguide or a batch at the same depth for depthwise growth.
-   * @return A pair of lists in selection order:
+   * @return A batch with two lists in selection order:
    *   - `accepted` contains the splits to apply to the tree.
    *   - `evaluate` contains the parents from `accepted` whose children should be evaluated
    *     for further splitting. Both siblings are processed together for histogram subtraction.
@@ -109,14 +105,14 @@ class Driver {
    * Child eligibility uses the leaf count after accepting the whole batch. A batch that fills
    * the leaf budget can therefore have accepted splits and an empty evaluation list.
    */
-  auto Pop() {
-    std::vector<ExpandEntryT> accepted;
+  Batch Pop() {
+    Batch batch;
     auto pop_one = [&] {
       auto entry = queue_.top();
       queue_.pop();
       if (IsValidExpandEntry(entry, param_, num_leaves_)) {
         ++num_leaves_;
-        accepted.push_back(std::move(entry));
+        batch.accepted.push_back(std::move(entry));
       }
     };
     if (param_.grow_policy == TrainParam::kLossGuide) {
@@ -124,30 +120,28 @@ class Driver {
         pop_one();
       }
     } else {
-      while (!queue_.empty() && accepted.empty()) {
+      while (!queue_.empty() && batch.accepted.empty()) {
         auto depth = queue_.top().depth;
         do {
           pop_one();
         } while (!queue_.empty() && queue_.top().depth == depth &&
-                 accepted.size() < max_node_batch_size_);
+                 batch.accepted.size() < max_node_batch_size_);
       }
     }
 
-    std::vector<ExpandEntryT> evaluate;
-    for (auto const& entry : accepted) {
-      if (!this->IsChildValid(entry)) {
-        continue;
-      }
-      auto [left, right] = entry.ChildHessians();
-      if (this->HasChildWeight(left, right)) {
-        evaluate.push_back(entry);
+    for (auto const& entry : batch.accepted) {
+      if (this->IsChildValid(entry)) {
+        batch.evaluate.push_back(entry);
       }
     }
-    return std::make_pair(std::move(accepted), std::move(evaluate));
+    return batch;
   }
 
  private:
-  bool HasChildWeight(double left, double right) const {
+  bool IsChildValid(ExpandEntryT const& parent) const {
+    if (param_.max_depth > 0 && parent.depth + 1 >= param_.max_depth) return false;
+    if (param_.max_leaves > 0 && num_leaves_ >= param_.max_leaves) return false;
+    auto [left, right] = parent.ChildHessians();
     return left >= min_child_hess_ || right >= min_child_hess_;
   }
 

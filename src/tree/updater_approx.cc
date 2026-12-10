@@ -177,6 +177,7 @@ class GlobalApproxBuilder {
         evaluator_.ApplyTreeSplit(candidate, p_tree);
       }
 
+      // Partition rows for every accepted split, including those whose children stay leaves.
       monitor_->Start("UpdatePosition");
       size_t page_id = 0;
       for (auto const &page :

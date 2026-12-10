@@ -96,7 +96,7 @@ void UpdateTree(common::Monitor *monitor, linalg::MatrixView<GradientPair const>
   monitor->Start(__func__);
   updater->InitData(p_fmat, p_tree, gpair);
 
-  Driver<CPUExpandEntry> driver{*param, gpair.Shape(1), p_tree->NumTargets()};
+  Driver<CPUExpandEntry> driver{*param, {gpair.Shape(1), p_tree->NumTargets()}};
   auto const &tree = *p_tree;
   driver.Push(updater->InitRoot(p_fmat, gpair, p_tree));
   while (true) {
@@ -108,6 +108,7 @@ void UpdateTree(common::Monitor *monitor, linalg::MatrixView<GradientPair const>
       updater->ApplyTreeSplit(candidate, p_tree);
       CHECK_GT(p_tree->LeftChild(candidate.nid), candidate.nid);
     }
+    // Partition rows for every accepted split, including those whose children stay leaves.
     updater->UpdatePosition(p_fmat, p_tree, accepted);
 
     std::vector<CPUExpandEntry> best_splits;
