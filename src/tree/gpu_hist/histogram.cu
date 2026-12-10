@@ -636,20 +636,23 @@ std::vector<bst_node_t> DeviceHistogramBuilder::SubtractHist(
       h_nodes.push_back({hist_.GetNodeHistogram(build[i]).data(), sibling.data()});
     }
   }
-  if (!h_nodes.empty()) {
-    auto stream = ctx->CUDACtx()->Stream();
-    dh::TemporaryArray<SubtractionHists> nodes(h_nodes.size());
-    dh::CopyTo(h_nodes, &nodes, stream);
-    auto d_nodes = nodes.data().get();
-
-    // All node histograms have the same size.
-    auto n_bins = static_cast<std::size_t>(hist_.Bins());
-    dh::LaunchN(n_bins * h_nodes.size(), stream, [=] __device__(std::size_t idx) {
-      auto const& node = d_nodes[idx / n_bins];
-      auto i = idx % n_bins;
-      node.sibling[i] -= LoadGpair(node.built + i);
-    });
+  if (h_nodes.empty()) {
+    this->monitor_.Stop(__func__);
+    return need_build;
   }
+
+  auto stream = ctx->CUDACtx()->Stream();
+  dh::TemporaryArray<SubtractionHists> nodes(h_nodes.size());
+  dh::CopyTo(h_nodes, &nodes, stream);
+  auto d_nodes = nodes.data().get();
+
+  // All node histograms have the same size.
+  auto n_bins = static_cast<std::size_t>(hist_.Bins());
+  dh::LaunchN(n_bins * h_nodes.size(), stream, [=] __device__(std::size_t idx) {
+    auto const& node = d_nodes[idx / n_bins];
+    auto i = idx % n_bins;
+    node.sibling[i] -= LoadGpair(node.built + i);
+  });
   this->monitor_.Stop(__func__);
   return need_build;
 }

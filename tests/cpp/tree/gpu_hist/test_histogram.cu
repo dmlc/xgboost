@@ -126,23 +126,25 @@ TEST(DeviceHistogramStorage, ResetAndZeroOnAllocate) {
   storage.Reset(kBins, /*max_cached_nodes=*/1);
   storage.AllocateHistograms(&ctx, {0});
   storage.AllocateHistograms(&ctx, {1, 2});
-  for (bst_node_t nidx : {0, 1}) {
+  ASSERT_EQ(storage.OverflowCapacity(), 2 * storage.HistogramSize());
+  storage.AllocateHistograms(&ctx, {3, 4, 5});
+  auto const capacity = 3 * storage.HistogramSize();
+  ASSERT_EQ(storage.OverflowCapacity(), capacity);
+  for (bst_node_t nidx : {0, 3}) {
     auto hist = storage.GetNodeHistogram(nidx);
     thrust::fill(ctx.CUDACtx()->CTP(), dh::tbegin(hist), dh::tend(hist), GradientPairInt64{1, 1});
   }
 
-  auto capacity = storage.OverflowCapacity();
-  ASSERT_EQ(capacity, 2 * storage.HistogramSize());
   storage.Reset(kBins, /*max_cached_nodes=*/1);
-  for (bst_node_t nidx : {0, 1, 2}) {
+  for (bst_node_t nidx : {0, 3, 4, 5}) {
     EXPECT_FALSE(storage.HistogramExists(nidx));
   }
   EXPECT_EQ(storage.OverflowCapacity(), capacity);
 
   storage.AllocateHistograms(&ctx, {0});
-  storage.AllocateHistograms(&ctx, {1});
+  storage.AllocateHistograms(&ctx, {3});
   EXPECT_EQ(storage.OverflowCapacity(), capacity);
-  for (bst_node_t nidx : {0, 1}) {
+  for (bst_node_t nidx : {0, 3}) {
     std::vector<GradientPairInt64> bins(kBins);
     dh::CopyDeviceSpanToVector(&bins, storage.GetNodeHistogram(nidx));
     for (auto value : bins) {
