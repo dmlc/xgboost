@@ -553,9 +553,9 @@ struct HistKernel {
 
 void DeviceHistogramStorage::Reset(bst_bin_t bins, std::size_t max_cached,
                                    std::size_t workspace_bytes) {
-  // Three slots allow the root and its two children even for a very wide histogram.
+  // Two slots suffice for a split, including when its parent has been evicted.
   auto slots = std::max<std::size_t>(
-      3, workspace_bytes / sizeof(GradientPairInt64) / std::max<bst_bin_t>(bins, 1));
+      2, workspace_bytes / sizeof(GradientPairInt64) / std::max<bst_bin_t>(bins, 1));
   nodes_.clear();
   retained_.clear();
   if (bins != bins_ || allocated_ > slots) {
@@ -585,20 +585,28 @@ std::size_t DeviceHistogramStorage::MaxContiguousSlots() const {
   return std::max(largest, reclaimable);
 }
 
-std::size_t DeviceHistogramStorage::PrepareBatch(std::size_t parents) {
-  if (parents <= (max_slots_ - allocated_) / 2) {
-    return parents;
+std::size_t DeviceHistogramStorage::PrepareBatch(common::Span<bst_node_t const> parents) {
+  if (parents.size() <= (max_slots_ - allocated_) / 2) {
+    return parents.size();
   }
-  // Budget one parent and two children per split when fragmentation would force smaller
-  // batches. Use a larger contiguous run if one is already available.
-  auto target = std::min(parents, max_slots_ / 3);
-  auto available = this->MaxContiguousSlots();
-  while (available / 2 < target) {
+  // Use at most half the workspace as a target for new slots under pressure.
+  // Take a larger prefix if a contiguous run is already available.
+  while (true) {
+    auto available = this->MaxContiguousSlots();
+    std::size_t count = 0, slots = 0;
+    for (auto parent : parents) {
+      slots += this->HistogramExists(parent) ? 1 : 2;
+      if (slots > available) {
+        break;
+      }
+      ++count;
+    }
+    if (count == parents.size() || (count > 0 && available >= max_slots_ / 2)) {
+      return count;
+    }
     CHECK(!retained_.empty());
     this->Release(-retained_.begin()->second);
-    available = this->MaxContiguousSlots();
   }
-  return std::min(parents, available / 2);
 }
 
 void DeviceHistogramStorage::AllocateHistograms(Context const* ctx,
@@ -679,6 +687,14 @@ void DeviceHistogramStorage::Release(bst_node_t nidx) {
   free.emplace_hint(next, slot, length);
 }
 
+void DeviceHistogramStorage::Transfer(bst_node_t parent, bst_node_t child) {
+  auto node = nodes_.extract(parent);
+  CHECK(!node.empty());
+  retained_.erase({node.mapped().priority, -parent});
+  node.key() = child;
+  CHECK(nodes_.insert(std::move(node)).inserted);
+}
+
 void DeviceHistogramStorage::Retain(bst_node_t nidx, float priority) {
   nodes_.at(nidx).priority = priority;
   retained_.emplace(priority, -nidx);
@@ -742,40 +758,44 @@ void DeviceHistogramBuilder::AllReduceHist(Context const* ctx, bst_node_t nidx,
   this->monitor_.Stop(__func__);
 }
 
-namespace {
-struct SubtractionHists {
-  GradientPairInt64 const* parent;
-  GradientPairInt64 const* built;
-  GradientPairInt64* subtraction;
-};
-}  // anonymous namespace
+DeviceHistogramBuilder::Batch DeviceHistogramBuilder::AllocateChildren(
+    Context const* ctx, std::vector<Split> const& splits) {
+  Batch batch;
+  for (auto const& split : splits) {
+    batch.build.push_back(split.build);
+    if (!hist_.HistogramExists(split.parent)) {
+      batch.build.push_back(split.sibling);
+    }
+  }
+  // All directly built children share one contiguous allocation and one all-reduce.
+  hist_.AllocateHistograms(ctx, batch.build);
+  for (auto const& split : splits) {
+    if (hist_.HistogramExists(split.parent)) {
+      hist_.Transfer(split.parent, split.sibling);
+      batch.subtract.push_back({hist_.GetNodeHistogram(split.sibling).data(),
+                                hist_.GetNodeHistogram(split.build).data()});
+    }
+  }
+  return batch;
+}
 
-void DeviceHistogramBuilder::SubtractionTrick(Context const* ctx,
-                                              std::vector<bst_node_t> const& parent_nidx,
-                                              std::vector<bst_node_t> const& build_nidx,
-                                              std::vector<bst_node_t> const& subtraction_nidx) {
-  CHECK_EQ(parent_nidx.size(), build_nidx.size());
-  CHECK_EQ(parent_nidx.size(), subtraction_nidx.size());
-  if (parent_nidx.empty()) {
+void DeviceHistogramBuilder::ReduceHist(Context const* ctx, Batch const& batch) {
+  if (batch.build.empty()) {
     return;
   }
-  std::vector<SubtractionHists> h_nodes(parent_nidx.size());
-  for (std::size_t i = 0; i < parent_nidx.size(); ++i) {
-    h_nodes[i] = {hist_.GetNodeHistogram(parent_nidx[i]).data(),
-                  hist_.GetNodeHistogram(build_nidx[i]).data(),
-                  hist_.GetNodeHistogram(subtraction_nidx[i]).data()};
+  this->AllReduceHist(ctx, batch.build.front(), batch.build.size());
+  if (batch.subtract.empty()) {
+    return;
   }
   auto stream = ctx->CUDACtx()->Stream();
-  dh::TemporaryArray<SubtractionHists> nodes(h_nodes.size());
-  dh::CopyTo(h_nodes, &nodes, stream);
+  dh::TemporaryArray<Batch::Subtraction> nodes(batch.subtract.size());
+  dh::CopyTo(batch.subtract, &nodes, stream);
   auto d_nodes = nodes.data().get();
-
-  // All node histograms have the same size.
   auto n_bins = static_cast<std::size_t>(hist_.Bins());
-  dh::LaunchN(n_bins * h_nodes.size(), stream, [=] __device__(std::size_t idx) {
+  dh::LaunchN(n_bins * batch.subtract.size(), stream, [=] __device__(std::size_t idx) {
     auto const& node = d_nodes[idx / n_bins];
     auto i = idx % n_bins;
-    node.subtraction[i] = node.parent[i] - node.built[i];
+    node.sibling[i] -= LoadGpair(node.built + i);
   });
 }
 }  // namespace xgboost::tree

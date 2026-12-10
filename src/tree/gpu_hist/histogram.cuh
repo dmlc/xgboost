@@ -113,8 +113,9 @@ class DeviceHistogramStorage {
   [[nodiscard]] bst_bin_t Bins() const { return bins_; }
   // Make room for children, evicting lower-priority leaves under pressure. Returns the
   // number of parents to process together.
-  [[nodiscard]] std::size_t PrepareBatch(std::size_t parents);
+  [[nodiscard]] std::size_t PrepareBatch(common::Span<bst_node_t const> parents);
   void AllocateHistograms(Context const* ctx, std::vector<bst_node_t> const& nodes);
+  void Transfer(bst_node_t parent, bst_node_t child);
   void Release(bst_node_t nidx);
   void Retain(bst_node_t nidx, float priority);
   [[nodiscard]] common::Span<GradientPairInt64> GetNodeHistogram(bst_node_t nidx) const;
@@ -153,7 +154,7 @@ class DeviceHistogramBuilder {
 
   [[nodiscard]] auto GetNodeHistogram(bst_node_t nidx) { return hist_.GetNodeHistogram(nidx); }
 
-  [[nodiscard]] std::size_t PrepareBatch(std::size_t parents) {
+  [[nodiscard]] std::size_t PrepareBatch(common::Span<bst_node_t const> parents) {
     return hist_.PrepareBatch(parents);
   }
   void Release(bst_node_t nidx) { hist_.Release(nidx); }
@@ -162,54 +163,23 @@ class DeviceHistogramBuilder {
   // num histograms is the number of contiguous histograms in memory to reduce over
   void AllReduceHist(Context const* ctx, bst_node_t nidx, std::size_t num_histograms);
 
-  [[nodiscard]] bool CanSubtract(bst_node_t nidx_parent, bst_node_t nidx_histogram) const {
-    return hist_.HistogramExists(nidx_parent) && hist_.HistogramExists(nidx_histogram);
-  }
-  /**
-   * @brief Obtain sibling histograms with the subtraction trick, using a single kernel.
-   *
-   * @param parent_nidx      The parent of each pair of siblings.
-   * @param build_nidx       The sibling with a built histogram.
-   * @param subtraction_nidx The sibling to fill with `parent - built`.
-   */
-  void SubtractionTrick(Context const* ctx, std::vector<bst_node_t> const& parent_nidx,
-                        std::vector<bst_node_t> const& build_nidx,
-                        std::vector<bst_node_t> const& subtraction_nidx);
+  struct Split {
+    bst_node_t parent, build, sibling;
+  };
 
-  template <typename ExpandEntry>
-  [[nodiscard]] auto SubtractHist(Context const* ctx, std::vector<ExpandEntry> const& candidates,
-                                  std::vector<bst_node_t> const& build_nidx,
-                                  std::vector<bst_node_t> const& subtraction_nidx) {
-    this->monitor_.Start(__func__);
-    std::vector<bst_node_t> need_build;
-    std::vector<bst_node_t> parents, built, subtracted;
-    for (std::size_t i = 0; i < subtraction_nidx.size(); i++) {
-      auto build_hist_nidx = build_nidx.at(i);
-      auto subtraction_trick_nidx = subtraction_nidx.at(i);
-      auto parent_nidx = candidates.at(i).nidx;
+  struct Batch {
+    struct Subtraction {
+      GradientPairInt64* sibling;  // Owns the parent's bins until subtraction.
+      GradientPairInt64 const* built;
+    };
+    std::vector<bst_node_t> build;
+    std::vector<Subtraction> subtract;
+  };
 
-      if (this->CanSubtract(parent_nidx, build_hist_nidx)) {
-        parents.push_back(parent_nidx);
-        built.push_back(build_hist_nidx);
-        subtracted.push_back(subtraction_trick_nidx);
-      } else {
-        need_build.push_back(subtraction_trick_nidx);
-      }
-    }
-    this->SubtractionTrick(ctx, parents, built, subtracted);
-    this->monitor_.Stop(__func__);
-    return need_build;
+  void AllocateHistograms(Context const* ctx, std::vector<bst_node_t> const& nodes) {
+    hist_.AllocateHistograms(ctx, nodes);
   }
-
-  void AllocateHistograms(Context const* ctx, std::vector<bst_node_t> const& nodes_to_build,
-                          std::vector<bst_node_t> const& nodes_to_sub = {}) {
-    this->monitor_.Start(__func__);
-    std::vector<bst_node_t> all_new = nodes_to_build;
-    all_new.insert(all_new.end(), nodes_to_sub.cbegin(), nodes_to_sub.cend());
-    // Allocate the histograms
-    // Guaranteed contiguous memory
-    this->hist_.AllocateHistograms(ctx, all_new);
-    this->monitor_.Stop(__func__);
-  }
+  [[nodiscard]] Batch AllocateChildren(Context const* ctx, std::vector<Split> const& splits);
+  void ReduceHist(Context const* ctx, Batch const& batch);
 };
 }  // namespace xgboost::tree

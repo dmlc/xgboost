@@ -14,9 +14,8 @@
 #include <tuple>      // for tuple
 #include <vector>     // for vector
 
-#include "../../../../src/common/cuda_rt_utils.h"          // for GetMpCnt
-#include "../../../../src/data/device_adapter.cuh"         // for CupyAdapter, GetRowCounts
-#include "../../../../src/tree/gpu_hist/expand_entry.cuh"  // for GPUExpandEntry
+#include "../../../../src/common/cuda_rt_utils.h"   // for GetMpCnt
+#include "../../../../src/data/device_adapter.cuh"  // for CupyAdapter, GetRowCounts
 #include "../../../../src/tree/gpu_hist/histogram.cuh"
 #include "../../../../src/tree/gpu_hist/row_partitioner.cuh"  // for RowPartitioner
 #include "../../../../src/tree/hist/hist_param.h"             // for HistMakerTrainParam
@@ -65,7 +64,7 @@ TEST(Histogram, DeviceHistogramStorage) {
   auto* first = hist.GetNodeHistogram(0).data();
   hist.Retain(0, 3);
   hist.Retain(1, 1);
-  ASSERT_EQ(hist.PrepareBatch(2), 2);
+  ASSERT_EQ(hist.PrepareBatch(std::vector<bst_node_t>{8, 9}), 2);
   hist.AllocateHistograms(&ctx, {2, 3, 4, 5});
   auto* batch = hist.GetNodeHistogram(2).data();
   ASSERT_EQ(hist.GetNodeHistogram(5).data(), batch + 3 * bins);
@@ -75,27 +74,40 @@ TEST(Histogram, DeviceHistogramStorage) {
   hist.Release(4);
   hist.Release(5);
   ASSERT_FALSE(hist.HistogramExists(1));  // The lower-priority queued leaf was evicted.
-  ASSERT_EQ(hist.PrepareBatch(1), 1);
+  ASSERT_EQ(hist.PrepareBatch(std::vector<bst_node_t>{8}), 1);
   hist.AllocateHistograms(&ctx, {6, 7});
   ASSERT_EQ(hist.GetNodeHistogram(6).data(), first);  // Reuse the two coalesced slots.
   ASSERT_EQ(hist.GetNodeHistogram(2).data(), batch);  // A queued parent did not move.
   hist.Reset(bins, 2, 6 * bytes);
   ASSERT_FALSE(hist.HistogramExists(2));
-  ASSERT_EQ(hist.PrepareBatch(3), 3);
+  ASSERT_EQ(hist.PrepareBatch(std::vector<bst_node_t>{0, 1, 2}), 3);
   hist.AllocateHistograms(&ctx, {0, 1, 2, 3, 4, 5});  // Combine the empty blocks.
   ASSERT_EQ(hist.GetNodeHistogram(5).data(), hist.GetNodeHistogram(0).data() + 5 * bins);
 
-  // With no free slots, make a contiguous child batch and preserve the next two parents.
+  // Evict just enough leaves for three cached parents and their directly built children.
   hist.Reset(bins, 6, 6 * bytes);
   hist.AllocateHistograms(&ctx, {0, 1, 2, 3, 4, 5});
   for (bst_node_t i = 0; i < 6; ++i) {
     hist.Retain(i, 0);
   }
-  ASSERT_EQ(hist.PrepareBatch(3), 2);
-  hist.AllocateHistograms(&ctx, {6, 7, 8, 9});
-  ASSERT_TRUE(hist.HistogramExists(0));
-  ASSERT_TRUE(hist.HistogramExists(1));
-  ASSERT_FALSE(hist.HistogramExists(2));
+  ASSERT_EQ(hist.PrepareBatch(std::vector<bst_node_t>{0, 1, 2}), 3);
+  hist.AllocateHistograms(&ctx, {6, 7, 8});
+  ASSERT_TRUE(hist.HistogramExists(2));
+  ASSERT_FALSE(hist.HistogramExists(3));
+
+  // A two-slot workspace can expand both a retained parent and a missing parent.
+  hist.Reset(bins, 2, bytes);
+  hist.AllocateHistograms(&ctx, {0});
+  ASSERT_EQ(hist.PrepareBatch(std::vector<bst_node_t>{0}), 1);
+  hist.AllocateHistograms(&ctx, {1});
+  auto* parent = hist.GetNodeHistogram(0).data();
+  hist.Transfer(0, 2);
+  ASSERT_EQ(hist.GetNodeHistogram(2).data(), parent);
+  ASSERT_FALSE(hist.HistogramExists(0));
+  hist.Retain(1, 0);
+  hist.Retain(2, 0);
+  ASSERT_EQ(hist.PrepareBatch(std::vector<bst_node_t>{3}), 1);
+  hist.AllocateHistograms(&ctx, {4, 5});
 }
 
 TEST(Histogram, SubtractionTrick) {
@@ -106,35 +118,31 @@ TEST(Histogram, SubtractionTrick) {
   // Retain at most one queued leaf between batches.
   histogram.Reset(&ctx, /*max_cached_hist_nodes=*/1, n_bins, false);
   histogram.AllocateHistograms(&ctx, {0});
-  histogram.AllocateHistograms(&ctx, {1}, {2});
 
   auto fill = [&](bst_node_t nidx, GradientPairInt64 v) {
     auto hist = histogram.GetNodeHistogram(nidx);
     thrust::fill(ctx.CUDACtx()->CTP(), dh::tbegin(hist), dh::tend(hist), v);
   };
   fill(0, GradientPairInt64{10, 20});
+  auto* parent = histogram.GetNodeHistogram(0).data();
+  auto batch = histogram.AllocateChildren(&ctx, {{0, 1, 2}});
+  ASSERT_EQ(batch.build, (std::vector<bst_node_t>{1}));
+  ASSERT_EQ(histogram.GetNodeHistogram(2).data(), parent);
   fill(1, GradientPairInt64{3, 4});
-
-  GPUExpandEntry root;
-  root.nidx = 0;
-  auto need_build = histogram.SubtractHist<GPUExpandEntry>(&ctx, {root}, {1}, {2});
-  ASSERT_TRUE(need_build.empty());
+  histogram.ReduceHist(&ctx, batch);
   std::vector<GradientPairInt64> h_hist(n_bins);
   dh::CopyDeviceSpanToVector(&h_hist, histogram.GetNodeHistogram(2));
   for (auto v : h_hist) {
     ASSERT_EQ(v, (GradientPairInt64{7, 16}));
   }
 
-  // Recycle the consumed parent and retain only the higher-priority child.
-  histogram.Release(0);
+  // Only the higher-priority child keeps a histogram for its own split.
   histogram.Retain(1, 2);
   histogram.Retain(2, 1);
-  histogram.AllocateHistograms(&ctx, {3, 5}, {4, 6});
-  std::vector<GPUExpandEntry> candidates(2);
-  candidates[0].nidx = 1;
-  candidates[1].nidx = 2;
-  need_build = histogram.SubtractHist(&ctx, candidates, {3, 5}, {4, 6});
-  ASSERT_EQ(need_build, (std::vector<bst_node_t>{6}));
+  batch = histogram.AllocateChildren(&ctx, {{1, 3, 4}, {2, 5, 6}});
+  ASSERT_EQ(batch.build, (std::vector<bst_node_t>{3, 5, 6}));
+  ASSERT_EQ(histogram.GetNodeHistogram(6).data(),
+            histogram.GetNodeHistogram(3).data() + 2 * n_bins);
 }
 
 TEST(Histogram, ZeroOnAllocate) {
@@ -156,7 +164,7 @@ TEST(Histogram, ZeroOnAllocate) {
 
   histogram.Reset(&ctx, /*max_cached_hist_nodes=*/8, n_bins, false);
   histogram.AllocateHistograms(&ctx, {0});
-  histogram.AllocateHistograms(&ctx, {1}, {2});
+  histogram.AllocateHistograms(&ctx, {1, 2});
   for (bst_node_t nidx : {0, 1, 2}) {
     fill(nidx);
   }
@@ -165,7 +173,7 @@ TEST(Histogram, ZeroOnAllocate) {
   histogram.Reset(&ctx, /*max_cached_hist_nodes=*/8, n_bins, false);
   histogram.AllocateHistograms(&ctx, {0});
   expect_zero(0);
-  histogram.AllocateHistograms(&ctx, {1}, {2});
+  histogram.AllocateHistograms(&ctx, {1, 2});
   expect_zero(1);
   expect_zero(2);
 }
@@ -176,9 +184,7 @@ TEST(Histogram, SubtractionTrickBatch) {
 
   DeviceHistogramBuilder histogram;
   histogram.Reset(&ctx, /*max_cached_hist_nodes=*/16, n_bins, false);
-  histogram.AllocateHistograms(&ctx, {0});
-  histogram.AllocateHistograms(&ctx, {1}, {2});
-  histogram.AllocateHistograms(&ctx, {3, 5, 8}, {4, 6, 7});
+  histogram.AllocateHistograms(&ctx, {1, 2});
 
   // Distinct values for every node and bin.
   auto value = [](bst_node_t nidx, bst_bin_t i) {
@@ -192,17 +198,15 @@ TEST(Histogram, SubtractionTrickBatch) {
     auto hist = histogram.GetNodeHistogram(nidx);
     thrust::copy(h_hist.cbegin(), h_hist.cend(), dh::tbegin(hist));
   };
-  for (bst_node_t nidx : {1, 2, 3, 5, 8}) {
+  fill(1);
+  fill(2);
+  // Parent 9 is missing. Both its children must participate in the build and reduction.
+  auto batch = histogram.AllocateChildren(&ctx, {{1, 3, 4}, {2, 5, 6}, {9, 8, 7}});
+  ASSERT_EQ(batch.build, (std::vector<bst_node_t>{3, 5, 8, 7}));
+  for (auto nidx : batch.build) {
     fill(nidx);
   }
-
-  // The parent of nodes 8 and 7 has no histogram, node 7 must be built.
-  std::vector<GPUExpandEntry> candidates(3);
-  candidates[0].nidx = 1;
-  candidates[1].nidx = 2;
-  candidates[2].nidx = 9;
-  auto need_build = histogram.SubtractHist(&ctx, candidates, {3, 5, 8}, {4, 6, 7});
-  ASSERT_EQ(need_build, (std::vector<bst_node_t>{7}));
+  histogram.ReduceHist(&ctx, batch);
 
   auto check = [&](bst_node_t parent, bst_node_t built, bst_node_t subtracted) {
     std::vector<GradientPairInt64> h_hist(n_bins);
