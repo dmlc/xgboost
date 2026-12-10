@@ -14,8 +14,8 @@
 #include <tuple>      // for tuple
 #include <vector>     // for vector
 
-#include "../../../../src/common/cuda_rt_utils.h"          // for GetMpCnt
-#include "../../../../src/data/device_adapter.cuh"         // for CupyAdapter, GetRowCounts
+#include "../../../../src/common/cuda_rt_utils.h"   // for GetMpCnt
+#include "../../../../src/data/device_adapter.cuh"  // for CupyAdapter, GetRowCounts
 #include "../../../../src/tree/gpu_hist/histogram.cuh"
 #include "../../../../src/tree/gpu_hist/row_partitioner.cuh"  // for RowPartitioner
 #include "../../../../src/tree/hist/hist_param.h"             // for HistMakerTrainParam
