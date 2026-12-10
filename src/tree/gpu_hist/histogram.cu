@@ -647,7 +647,7 @@ std::vector<bst_node_t> DeviceHistogramBuilder::SubtractHist(
     dh::LaunchN(n_bins * h_nodes.size(), stream, [=] __device__(std::size_t idx) {
       auto const& node = d_nodes[idx / n_bins];
       auto i = idx % n_bins;
-      node.sibling[i] -= node.built[i];
+      node.sibling[i] -= LoadGpair(node.built + i);
     });
   }
   this->monitor_.Stop(__func__);
