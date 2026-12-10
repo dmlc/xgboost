@@ -131,15 +131,20 @@ class TreeRefresher : public TreeUpdater {
     });
     return std::move(stemp[0]);
   }
-  // An inner node is the sum of its children, which have larger ids than their parent.
+  // Inner node = sum of its children. Ids don't order them: pruned ids get reused.
+  static void FoldNode(RegTree const &tree, bst_node_t nidx, GradStats *sums) {
+    if (tree[nidx].IsLeaf()) {
+      return;
+    }
+    for (auto child : {tree[nidx].LeftChild(), tree[nidx].RightChild()}) {
+      FoldNode(tree, child, sums);
+      sums[nidx].Add(sums[child]);
+    }
+  }
   static void FoldLeaves(const std::vector<RegTree *> &trees, std::vector<GradStats> *p_sums) {
     bst_node_t offset = 0;
     for (auto tree : trees) {
-      for (bst_node_t nidx = tree->NumNodes() - 1; nidx > RegTree::kRoot; --nidx) {
-        if (!(*tree)[nidx].IsDeleted()) {
-          (*p_sums)[offset + (*tree)[nidx].Parent()].Add((*p_sums)[offset + nidx]);
-        }
-      }
+      FoldNode(*tree, RegTree::kRoot, p_sums->data() + offset);
       offset += tree->NumNodes();
     }
   }

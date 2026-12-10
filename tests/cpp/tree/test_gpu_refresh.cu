@@ -43,24 +43,37 @@ TEST(GPUUpdater, RefreshMatchesCPU) {
         RandomDataGenerator{kRows, kCols, sparsity}.Seed(3).GenerateDMatrix()};
     auto gpair = GenerateRandomGradients(&cpu_ctx, kRows, 1);
 
+    auto split = [](RegTree* t, bst_node_t nidx, bst_feature_t fidx, bool left) {
+      t->Expand({{nidx, fidx, 0.5f, left}, {0.0, 0.0f}, {0.2f, 0.0f}, {0.8f, 0.0f}, 0.0f});
+    };
     // Three levels, a mix of default directions.
     RegTree tree{1u, kCols};
-    tree.Expand({{0, 2, 0.5f, false}, {0.0, 0.0f}, {0.2f, 0.0f}, {0.8f, 0.0f}, 0.0f});
-    tree.Expand({{1, 3, 0.5f, true}, {0.0, 0.0f}, {0.2f, 0.0f}, {0.8f, 0.0f}, 0.0f});
+    split(&tree, 0, 2, false);
+    split(&tree, 1, 3, true);
+    // Node 5's children reuse freed ids, so they are smaller than 5.
+    RegTree reused{1u, kCols};
+    split(&reused, 0, 2, false);
+    split(&reused, 1, 3, true);
+    split(&reused, 2, 4, false);
+    reused.CollapseToLeaf(1, 0.1f);
+    split(&reused, 5, 5, true);
+    ASSERT_LT(reused[5].LeftChild(), 5);
 
-    for (bool refresh_leaf : {true, false}) {
-      std::vector<bst_node_t> h_pos, d_pos;
-      auto h_tree = Refresh(&cpu_ctx, tree, p_fmat.get(), &gpair, refresh_leaf, &h_pos);
-      auto d_tree = Refresh(&cuda_ctx, tree, p_fmat.get(), &gpair, refresh_leaf, &d_pos);
+    for (RegTree const* t : {&tree, &reused}) {
+      for (bool refresh_leaf : {true, false}) {
+        std::vector<bst_node_t> h_pos, d_pos;
+        auto h_tree = Refresh(&cpu_ctx, *t, p_fmat.get(), &gpair, refresh_leaf, &h_pos);
+        auto d_tree = Refresh(&cuda_ctx, *t, p_fmat.get(), &gpair, refresh_leaf, &d_pos);
 
-      ASSERT_EQ(h_pos, d_pos);
-      ASSERT_EQ(h_tree->NumNodes(), d_tree->NumNodes());
-      for (bst_node_t nidx = 0; nidx < h_tree->NumNodes(); ++nidx) {
-        ASSERT_NEAR(h_tree->Stat(nidx).sum_hess, d_tree->Stat(nidx).sum_hess, 1e-4);
-        ASSERT_NEAR(h_tree->Stat(nidx).base_weight, d_tree->Stat(nidx).base_weight, 1e-5);
-        ASSERT_NEAR(h_tree->Stat(nidx).loss_chg, d_tree->Stat(nidx).loss_chg, 1e-4);
-        if ((*h_tree)[nidx].IsLeaf()) {
-          ASSERT_NEAR((*h_tree)[nidx].LeafValue(), (*d_tree)[nidx].LeafValue(), 1e-5);
+        ASSERT_EQ(h_pos, d_pos);
+        ASSERT_EQ(h_tree->NumNodes(), d_tree->NumNodes());
+        for (bst_node_t nidx = 0; nidx < h_tree->NumNodes(); ++nidx) {
+          ASSERT_NEAR(h_tree->Stat(nidx).sum_hess, d_tree->Stat(nidx).sum_hess, 1e-4);
+          ASSERT_NEAR(h_tree->Stat(nidx).base_weight, d_tree->Stat(nidx).base_weight, 1e-5);
+          ASSERT_NEAR(h_tree->Stat(nidx).loss_chg, d_tree->Stat(nidx).loss_chg, 1e-4);
+          if ((*h_tree)[nidx].IsLeaf()) {
+            ASSERT_NEAR((*h_tree)[nidx].LeafValue(), (*d_tree)[nidx].LeafValue(), 1e-5);
+          }
         }
       }
     }
