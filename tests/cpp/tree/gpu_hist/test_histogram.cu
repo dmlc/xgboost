@@ -82,31 +82,35 @@ TEST(Histogram, DeviceHistogramStorage) {
   hist.AllocateHistograms(&ctx, {0, 1, 2, 3, 4, 5});  // Combine the empty blocks.
   ASSERT_EQ(hist.GetNodeHistogram(5).data(), hist.GetNodeHistogram(0).data() + 5 * bins);
 
-  // Evict just enough leaves for three cached parents and their directly built children.
+  // Evicting parent 4 while making room adds its sibling to the contiguous build.
   hist.Reset(bins, 6, 6 * bytes);
   hist.AllocateHistograms(&ctx, {0, 1, 2, 3, 4, 5});
   for (bst_node_t i = 0; i < 6; ++i) {
     hist.Retain(i, 0);
   }
-  hist.MakeRoomForChildren({{0, 6, 9}, {1, 7, 10}, {2, 8, 11}});
-  hist.AllocateHistograms(&ctx, {6, 7, 8});
-  ASSERT_TRUE(hist.HistogramExists(2));
+  auto children = hist.AllocateChildren(&ctx, {{4, 6, 9}, {1, 7, 10}, {0, 8, 11}});
+  ASSERT_EQ(children.build, (std::vector<bst_node_t>{6, 9, 7, 8}));
+  ASSERT_EQ(children.to_reduce.size(), 4 * bins);
+  for (std::size_t i = 0; i < children.build.size(); ++i) {
+    ASSERT_EQ(hist.GetNodeHistogram(children.build[i]).data(),
+              children.to_reduce.data() + i * bins);
+  }
+  ASSERT_EQ(children.subtract.size(), 2);
   ASSERT_FALSE(hist.HistogramExists(3));
 
   // A two-slot workspace can expand both a retained parent and a missing parent.
   hist.Reset(bins, 2, bytes);
   ASSERT_EQ(hist.MaxBatchSize(), 1);
   hist.AllocateHistograms(&ctx, {0});
-  hist.MakeRoomForChildren({{0, 1, 2}});
-  hist.AllocateHistograms(&ctx, {1});
   auto* parent = hist.GetNodeHistogram(0).data();
-  hist.Transfer(0, 2);
+  children = hist.AllocateChildren(&ctx, {{0, 1, 2}});
+  ASSERT_EQ(children.build, (std::vector<bst_node_t>{1}));
   ASSERT_EQ(hist.GetNodeHistogram(2).data(), parent);
   ASSERT_FALSE(hist.HistogramExists(0));
   hist.Retain(1, 0);
   hist.Retain(2, 0);
-  hist.MakeRoomForChildren({{3, 4, 5}});
-  hist.AllocateHistograms(&ctx, {4, 5});
+  children = hist.AllocateChildren(&ctx, {{3, 4, 5}});
+  ASSERT_EQ(children.build, (std::vector<bst_node_t>{4, 5}));
 }
 
 TEST(Histogram, SubtractionTrick) {

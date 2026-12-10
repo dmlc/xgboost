@@ -437,14 +437,14 @@ struct GPUHistMakerDevice {
     this->evaluator_.AllocNodeSum(kRootNIdx);
     cuda_impl::CalcRootSum(ctx_, this->d_gpair.View(ctx_->Device()),
                            this->evaluator_.GetNodeSum(kRootNIdx));
-    histogram_.AllocateHistograms(ctx_, {kRootNIdx});
+    auto root_hist = histogram_.AllocateHistograms(ctx_, {kRootNIdx});
     std::int32_t k = 0;
     CHECK_EQ(p_fmat->NumBatches(), this->partitioners_.Size());
     for (auto const& page : p_fmat->GetBatches<EllpackPage>(ctx_, StaticBatch(true))) {
       this->BuildHist(page, k, {kRootNIdx});
       ++k;
     }
-    this->histogram_.AllReduceHist(ctx_, kRootNIdx, 1);
+    histogram_.AllReduceHist(ctx_, root_hist);
 
     // Generate first split
     auto entry = this->pinned.GetSpan<GPUExpandEntry>(1);

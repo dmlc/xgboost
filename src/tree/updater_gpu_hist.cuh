@@ -357,14 +357,14 @@ class MultiTargetHistMaker {
                 this->evaluator_.GetNodeSum(RegTree::kRoot));
 
     // Build the root histogram.
-    histogram_.AllocateHistograms(ctx_, {RegTree::kRoot});
+    auto root_hist = histogram_.AllocateHistograms(ctx_, {RegTree::kRoot});
     CHECK_EQ(p_fmat->NumBatches(), this->partitioners_.Size());
     std::int32_t k = 0;
     for (auto const& page : p_fmat->GetBatches<EllpackPage>(ctx_, StaticBatch(true))) {
       this->BuildHist(page, k, RegTree::kRoot);
       ++k;
     }
-    this->histogram_.AllReduceHist(ctx_, RegTree::kRoot, 1);
+    histogram_.AllReduceHist(ctx_, root_hist);
 
     auto entry = this->pinned_.GetSpan<GPUExpandEntry>(1);
     this->EvaluateSplits(p_fmat, *p_tree, {}, entry);

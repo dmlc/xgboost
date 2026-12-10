@@ -85,6 +85,16 @@ struct HistogramSplit {
   bst_node_t parent, build, sibling;
 };
 
+struct HistogramBatch {
+  struct Subtraction {
+    GradientPairInt64* sibling;  // Owns the parent's bins until subtraction.
+    GradientPairInt64 const* built;
+  };
+  std::vector<bst_node_t> build;
+  common::Span<GradientPairInt64> to_reduce;  // Histograms for build, in the same order.
+  std::vector<Subtraction> subtract;
+};
+
 /** @brief Reusable contiguous runs of histogram slots. Live histograms never move. */
 class DeviceHistogramStorage {
   struct Block {
@@ -109,7 +119,9 @@ class DeviceHistogramStorage {
   std::size_t allocated_{0}, max_slots_{0}, max_cached_{0};
   bst_bin_t bins_{0};
 
-  [[nodiscard]] std::size_t MaxContiguousSlots() const;
+  // An empty result for a nonempty request means eviction is needed.
+  [[nodiscard]] common::Span<GradientPairInt64> TryAllocate(Context const* ctx,
+                                                            std::vector<bst_node_t> const& nodes);
 
  public:
   void Reset(bst_bin_t bins, std::size_t max_cached, std::size_t workspace_bytes);
@@ -117,9 +129,10 @@ class DeviceHistogramStorage {
   [[nodiscard]] bst_bin_t Bins() const { return bins_; }
   // A cache miss requires two free histogram slots per parent.
   [[nodiscard]] std::size_t MaxBatchSize() const { return max_slots_ / 2; }
-  void MakeRoomForChildren(std::vector<HistogramSplit> const& splits);
-  void AllocateHistograms(Context const* ctx, std::vector<bst_node_t> const& nodes);
-  void Transfer(bst_node_t parent, bst_node_t child);
+  common::Span<GradientPairInt64> AllocateHistograms(Context const* ctx,
+                                                     std::vector<bst_node_t> const& nodes);
+  [[nodiscard]] HistogramBatch AllocateChildren(Context const* ctx,
+                                                std::vector<HistogramSplit> const& splits);
   void Release(bst_node_t nidx);
   void Retain(bst_node_t nidx, float priority);
   [[nodiscard]] common::Span<GradientPairInt64> GetNodeHistogram(bst_node_t nidx) const;
@@ -162,23 +175,14 @@ class DeviceHistogramBuilder {
   void Release(bst_node_t nidx) { hist_.Release(nidx); }
   void Retain(bst_node_t nidx, float priority) { hist_.Retain(nidx, priority); }
 
-  // num histograms is the number of contiguous histograms in memory to reduce over
-  void AllReduceHist(Context const* ctx, bst_node_t nidx, std::size_t num_histograms);
-
-  struct Batch {
-    struct Subtraction {
-      GradientPairInt64* sibling;  // Owns the parent's bins until subtraction.
-      GradientPairInt64 const* built;
-    };
-    std::vector<bst_node_t> build;
-    std::vector<Subtraction> subtract;
-  };
-
-  void AllocateHistograms(Context const* ctx, std::vector<bst_node_t> const& nodes) {
-    hist_.AllocateHistograms(ctx, nodes);
+  void AllReduceHist(Context const* ctx, common::Span<GradientPairInt64> histograms);
+  auto AllocateHistograms(Context const* ctx, std::vector<bst_node_t> const& nodes) {
+    return hist_.AllocateHistograms(ctx, nodes);
   }
-  [[nodiscard]] Batch AllocateChildren(Context const* ctx,
-                                       std::vector<HistogramSplit> const& splits);
-  void ReduceHist(Context const* ctx, Batch const& batch);
+  [[nodiscard]] auto AllocateChildren(Context const* ctx,
+                                      std::vector<HistogramSplit> const& splits) {
+    return hist_.AllocateChildren(ctx, splits);
+  }
+  void ReduceHist(Context const* ctx, HistogramBatch const& batch);
 };
 }  // namespace xgboost::tree
