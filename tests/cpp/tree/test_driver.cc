@@ -14,6 +14,8 @@ namespace {
 CPUExpandEntry MakeCPUExpandEntry(bst_node_t nidx, bst_node_t depth, float loss_chg) {
   CPUExpandEntry entry{nidx, depth};
   entry.split.loss_chg = loss_chg;
+  entry.split.left_sum.emplace_back(0.0, 2.0);
+  entry.split.right_sum.emplace_back(0.0, 2.0);
   return entry;
 }
 }  // namespace

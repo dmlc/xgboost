@@ -8,7 +8,7 @@
 #include <cstddef>    // for size_t
 #include <cstdint>    // for uint32_t, int32_t
 #include <memory>     // for allocator, unique_ptr, make_unique, shared_ptr
-#include <utility>    // for move, pair
+#include <utility>    // for move
 #include <vector>     // for vector
 
 #include "../collective/aggregator.h"        // for GlobalSum
@@ -89,18 +89,6 @@ void CheckPartitionerLeaves(std::vector<CommonRowPartitioner> const &partitioner
   }
 }
 
-std::pair<double, double> ChildHessians(CPUExpandEntry const &entry) {
-  double left{0.0}, right{0.0};
-  auto n_targets = entry.split.left_sum.size();
-  for (std::size_t t = 0; t < n_targets; ++t) {
-    left += entry.split.left_sum[t].GetHess();
-    right += entry.split.right_sum[t].GetHess();
-  }
-  // Match the normalized Hessian trace used by the multi-target split evaluator.
-  auto k = static_cast<double>(n_targets);
-  return {left / k, right / k};
-}
-
 template <typename Updater>
 void UpdateTree(common::Monitor *monitor, linalg::MatrixView<GradientPair const> gpair,
                 Updater *updater, DMatrix *p_fmat, TrainParam const *param,
@@ -111,38 +99,21 @@ void UpdateTree(common::Monitor *monitor, linalg::MatrixView<GradientPair const>
   Driver<CPUExpandEntry> driver{ScaleMinSplitLoss(*param, gpair.Shape(1), p_tree->NumTargets())};
   auto const &tree = *p_tree;
   driver.Push(updater->InitRoot(p_fmat, gpair, p_tree));
-  auto expand_set = driver.Pop();
-
-  /**
-   * Note for update position
-   * Root:
-   *   Not applied: No need to update position as initialization has got all the rows ordered.
-   *   Applied: Update position is run on applied nodes so the rows are partitioned.
-   * Non-root:
-   *   Not applied: That node is root of the subtree, same rule as root.
-   *   Applied: Ditto
-   */
-  while (!expand_set.empty()) {
-    // candidates that can be further splited.
-    std::vector<CPUExpandEntry> valid_candidates;
-    // candidaates that can be applied.
-    std::vector<CPUExpandEntry> applied;
-    for (auto const &candidate : expand_set) {
+  while (true) {
+    auto [accepted, evaluate] = driver.Pop();
+    if (accepted.empty()) {
+      break;
+    }
+    for (auto const &candidate : accepted) {
       updater->ApplyTreeSplit(candidate, p_tree);
       CHECK_GT(p_tree->LeftChild(candidate.nid), candidate.nid);
-      applied.push_back(candidate);
-      auto [left_hess, right_hess] = ChildHessians(candidate);
-      if (driver.IsChildValid(candidate, left_hess, right_hess)) {
-        valid_candidates.emplace_back(candidate);
-      }
     }
-
-    updater->UpdatePosition(p_fmat, p_tree, applied);
+    updater->UpdatePosition(p_fmat, p_tree, accepted);
 
     std::vector<CPUExpandEntry> best_splits;
-    if (!valid_candidates.empty()) {
-      updater->BuildHistogram(p_fmat, p_tree, valid_candidates, gpair);
-      for (auto const &candidate : valid_candidates) {
+    if (!evaluate.empty()) {
+      updater->BuildHistogram(p_fmat, p_tree, evaluate, gpair);
+      for (auto const &candidate : evaluate) {
         auto left_child_nidx = tree.LeftChild(candidate.nid);
         auto right_child_nidx = tree.RightChild(candidate.nid);
         auto child_depth = candidate.depth + 1;
@@ -154,7 +125,6 @@ void UpdateTree(common::Monitor *monitor, linalg::MatrixView<GradientPair const>
       updater->EvaluateSplits(p_fmat, &best_splits);
     }
     driver.Push(best_splits.begin(), best_splits.end());
-    expand_set = driver.Pop();
   }
 
   auto &h_out_position = p_out_position->HostVector();

@@ -6,6 +6,7 @@
 
 #include <cstdint>  // for uint32_t
 #include <limits>   // for numeric_limits
+#include <utility>  // for pair
 
 #include "xgboost/base.h"  // for bst_bin_t, bst_node_t
 
@@ -59,6 +60,7 @@ struct GPUExpandEntry {
   // Cut value for numerical splits, NaN for categorical splits.
   float fvalue{0};
 
+  [[nodiscard]] std::pair<double, double> ChildHessians() const { return {left_hess, right_hess}; }
   [[nodiscard]] float GetLossChange() const { return split.loss_chg; }
   [[nodiscard]] bst_node_t GetNodeId() const { return nidx; }
 };

@@ -622,26 +622,18 @@ class MultiTargetHistMaker {
     this->Reset(split_gpair, p_fmat);
     driver.Push({this->InitRoot(p_fmat, p_tree)});
 
-    // The set of leaves that can be expanded asynchronously
-    auto expand_set = driver.Pop();
-    while (!expand_set.empty()) {
-      this->ApplySplit(expand_set, p_tree);
-      // Get the candidates we are allowed to expand further
-      // e.g. We do not bother further processing nodes whose children are beyond max depth
-      std::vector<GPUExpandEntry> valid_candidates;
-      std::copy_if(expand_set.begin(), expand_set.end(), std::back_inserter(valid_candidates),
-                   [&](auto const& e) { return driver.IsChildValid(e); });
+    while (true) {
+      auto [accepted, evaluate] = driver.Pop(ChildCheck::kDepthAndLeaves);
+      if (accepted.empty()) {
+        break;
+      }
+      this->ApplySplit(accepted, p_tree);
+      auto new_candidates = pinned_.GetSpan(evaluate.size() * 2, GPUExpandEntry{});
+      this->PartitionAndBuildHist(p_fmat, accepted, evaluate, p_tree);
 
-      // Allocate children nodes.
-      auto new_candidates = pinned_.GetSpan(valid_candidates.size() * 2, GPUExpandEntry{});
-
-      this->PartitionAndBuildHist(p_fmat, expand_set, valid_candidates, p_tree);
-
-      this->EvaluateSplits(p_fmat, *p_tree, valid_candidates, new_candidates);
+      this->EvaluateSplits(p_fmat, *p_tree, evaluate, new_candidates);
 
       driver.Push(new_candidates.begin(), new_candidates.end());
-
-      expand_set = driver.Pop();
     }
 
     if (p_fmat->SingleColBlock()) {

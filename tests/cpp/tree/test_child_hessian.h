@@ -33,7 +33,19 @@ void TestDriverChildHessian(MakeEntry make_entry) {
   Driver<ExpandEntryT> driver{param};
   auto entry = make_entry(0, 0, 1.0f);
   driver.Push(entry);
-  ASSERT_EQ(driver.Pop().size(), 1);
+  auto [accepted, evaluate] = driver.Pop();
+  ASSERT_EQ(accepted.size(), 1);
+  EXPECT_TRUE(evaluate.empty());
   EXPECT_FALSE(driver.IsChildValid(entry, 4.0, 4.0));
+
+  // The first split could grow children on its own, but the batch exhausts the leaf budget.
+  param.max_leaves = 3;
+  param.grow_policy = TrainParam::kDepthWise;
+  Driver<ExpandEntryT> depthwise{param};
+  depthwise.Push(make_entry(1, 1, 1.0f));
+  depthwise.Push(make_entry(2, 1, 1.0f));
+  auto batch = depthwise.Pop(ChildCheck::kDepthAndLeaves);
+  EXPECT_EQ(batch.first.size(), 2);
+  EXPECT_TRUE(batch.second.empty());
 }
 }  // namespace xgboost::tree
