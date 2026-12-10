@@ -49,7 +49,7 @@ std::vector<GradStats> RefreshStats(Context const* ctx, DMatrix* p_fmat,
   for (auto const& batch : p_fmat->GetBatches<SparsePage>()) {
     predictor::SparsePageView page{ctx, batch, p_fmat->Info().num_col_};
     auto const base_rowid = batch.base_rowid;
-    dh::LaunchN(page.NumRows(), ctx->CUDACtx()->Stream(), [=] XGBOOST_DEVICE(std::size_t i) {
+    dh::LaunchN(page.NumRows(), ctx->CUDACtx()->Stream(), [=] __device__(std::size_t i) {
       auto const ridx = base_rowid + i;
       auto const g = gpair(ridx, 0);
       for (std::size_t t = 0; t < s_views.size(); ++t) {
