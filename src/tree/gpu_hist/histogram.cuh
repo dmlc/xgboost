@@ -95,13 +95,14 @@ struct GPUExpandEntry;
 class DeviceHistogramStorage {
  private:
   using GradientSumT = GradientPairInt64;
+  using Buffer = dh::device_vector<GradientSumT::ValueT>;
   std::size_t max_cached_nodes_{0};
   /** @brief Map nidx to starting index of its histogram. */
   std::map<int, size_t> nidx_map_;
   // Large buffer caching histograms. Histograms are zeroed when allocated, not on reset.
-  dh::device_vector<typename GradientSumT::ValueT> data_;
+  Buffer data_;
   // Reusable scratch space for a batch that does not fit in the persistent cache.
-  dh::device_vector<typename GradientSumT::ValueT> overflow_;
+  Buffer overflow_;
   std::map<int, size_t> overflow_nidx_map_;
   // The total number of bins across all features and targets
   bst_bin_t n_total_bins_;
@@ -111,6 +112,11 @@ class DeviceHistogramStorage {
 
   [[nodiscard]] bool FitsInCache(std::size_t count) const {
     return nidx_map_.size() + count <= max_cached_nodes_;
+  }
+
+  [[nodiscard]] common::Span<GradientSumT> HistogramAt(Buffer& buffer, std::size_t offset) const {
+    auto ptr = buffer.data().get() + offset;
+    return {reinterpret_cast<GradientSumT*>(ptr), static_cast<std::size_t>(n_total_bins_)};
   }
 
  public:
@@ -139,83 +145,65 @@ class DeviceHistogramStorage {
 
   // Transfer the parent's slot to the child computed by subtraction.
   [[nodiscard]] common::Span<GradientSumT> ReuseParent(bst_node_t parent, bst_node_t sibling) {
-    bool cached = nidx_map_.count(parent) != 0;
+    auto it = nidx_map_.find(parent);
+    bool const cached = it != nidx_map_.end();
     auto& offsets = cached ? nidx_map_ : overflow_nidx_map_;
-    auto slot = offsets.extract(parent);
+    auto slot = cached ? offsets.extract(it) : offsets.extract(parent);
     if (slot.empty()) {
       return {};
     }
-    auto& buffer = cached ? data_ : overflow_;
-    auto ptr = buffer.data().get() + slot.mapped();
+    auto offset = slot.mapped();
     slot.key() = sibling;
     CHECK(offsets.insert(std::move(slot)).inserted);
-    return {reinterpret_cast<GradientSumT*>(ptr), static_cast<std::size_t>(n_total_bins_)};
+    return this->HistogramAt(cached ? data_ : overflow_, offset);
   }
 
   void AllocateHistograms(Context const* ctx, std::vector<bst_node_t> const& new_nidxs) {
     for (int nidx : new_nidxs) {
       CHECK(!HistogramExists(nidx));
     }
-    // Number of items currently used in data
-    const size_t used_size = nidx_map_.size() * HistogramSize();
-    auto const n_nodes = nidx_map_.size() + new_nidxs.size();
-    const size_t new_used_size = n_nodes * HistogramSize();
     CHECK_GT(n_total_bins_, 0);
     // Keep the entire batch contiguous for AllReduceHist.
-    if (!this->FitsInCache(new_nidxs.size())) {
+    bool const cached = this->FitsInCache(new_nidxs.size());
+    auto& offsets = cached ? nidx_map_ : overflow_nidx_map_;
+    auto& buffer = cached ? data_ : overflow_;
+    auto const hist_size = this->HistogramSize();
+    auto const batch_size = new_nidxs.size() * hist_size;
+    auto const start = cached ? offsets.size() * hist_size : 0;
+    if (cached) {
+      CHECK_GE(data_.size(), start);
+      if (data_.size() < start + batch_size) {
+        auto n_nodes = offsets.size() + new_nidxs.size();
+        auto nodes = std::clamp(2 * (data_.size() / hist_size), n_nodes, max_cached_nodes_);
+        // Thrust can double capacity on resize. Reserve exactly the bounded growth first.
+        data_.reserve(nodes * hist_size);
+        data_.resize(nodes * hist_size);
+      }
+    } else {
       overflow_nidx_map_.clear();
-      auto batch_size = HistogramSize() * new_nidxs.size();
       if (batch_size > overflow_.size()) {
         // Discard the obsolete batch before growing to avoid copying it or doubling its capacity.
-        decltype(overflow_){}.swap(overflow_);
+        Buffer{}.swap(overflow_);
         overflow_.resize(batch_size);
       }
-      auto d_data = overflow_.data().get();
-      dh::LaunchN(batch_size, ctx->CUDACtx()->Stream(),
-                  [=] __device__(size_t idx) { d_data[idx] = 0.0; });
-      // Append new histograms
-      for (int nidx : new_nidxs) {
-        overflow_nidx_map_[nidx] = overflow_nidx_map_.size() * HistogramSize();
-      }
-    } else {
-      CHECK_GE(data_.size(), used_size);
-      // Expand if necessary
-      if (data_.size() < new_used_size) {
-        auto nodes = std::clamp(2 * (data_.size() / HistogramSize()), n_nodes, max_cached_nodes_);
-        // Thrust can double capacity on resize. Reserve exactly the bounded growth first.
-        data_.reserve(nodes * HistogramSize());
-        data_.resize(nodes * HistogramSize());
-      }
-      // Append new histograms
-      for (int nidx : new_nidxs) {
-        nidx_map_[nidx] = nidx_map_.size() * HistogramSize();
-      }
-      // Zero memory
-      auto d_data = data_.data().get() + used_size;
-      dh::LaunchN(HistogramSize() * new_nidxs.size(), ctx->CUDACtx()->Stream(),
-                  [=] __device__(size_t idx) { d_data[idx] = 0.0; });
     }
 
-    CHECK_GE(data_.size(), nidx_map_.size() * HistogramSize());
+    CHECK_GE(buffer.size(), start + batch_size);
+    for (auto nidx : new_nidxs) {
+      CHECK(offsets.emplace(nidx, offsets.size() * hist_size).second);
+    }
+    auto d_data = buffer.data().get() + start;
+    dh::LaunchN(batch_size, ctx->CUDACtx()->Stream(),
+                [=] __device__(size_t idx) { d_data[idx] = 0; });
   }
 
-  /**
-   * \summary   Return pointer to histogram memory for a given node.
-   * \param nidx    Tree node index.
-   * \return    hist pointer.
-   */
-  common::Span<GradientSumT> GetNodeHistogram(int nidx) {
-    CHECK(this->HistogramExists(nidx));
-
-    if (nidx_map_.find(nidx) != nidx_map_.cend()) {
-      // Fetch from normal cache
-      auto ptr = data_.data().get() + nidx_map_.at(nidx);
-      return {reinterpret_cast<GradientSumT*>(ptr), static_cast<std::size_t>(n_total_bins_)};
-    } else {
-      // Fetch from overflow
-      auto ptr = overflow_.data().get() + overflow_nidx_map_.at(nidx);
-      return {reinterpret_cast<GradientSumT*>(ptr), static_cast<std::size_t>(n_total_bins_)};
+  common::Span<GradientSumT> GetNodeHistogram(bst_node_t nidx) {
+    if (auto it = nidx_map_.find(nidx); it != nidx_map_.end()) {
+      return this->HistogramAt(data_, it->second);
     }
+    auto it = overflow_nidx_map_.find(nidx);
+    CHECK(it != overflow_nidx_map_.end());
+    return this->HistogramAt(overflow_, it->second);
   }
 };
 
