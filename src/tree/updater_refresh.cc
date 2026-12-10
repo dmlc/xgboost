@@ -132,7 +132,7 @@ class TreeRefresher : public TreeUpdater {
     return std::move(stemp[0]);
   }
   // Inner node = sum of its children. Ids don't order them: pruned ids get reused.
-  static void FoldNode(RegTree const &tree, bst_node_t nidx, GradStats *sums) {
+  static void FoldNode(RegTree &tree, bst_node_t nidx, GradStats *sums) {
     if (tree[nidx].IsLeaf()) {
       return;
     }
