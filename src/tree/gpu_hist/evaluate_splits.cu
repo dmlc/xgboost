@@ -254,7 +254,8 @@ template <std::size_t kTargets>
 __global__ __launch_bounds__(dh::WarpThreads()) void EvaluateSplitsKernel(
     common::Span<EvaluateSplitInputs const> nodes, EvaluateSplitSharedInputs shared,
     common::Span<bst_bin_t const> sorted_idx, TreeEvaluator::SplitEvaluator<EvalParam> evaluator,
-    common::Span<GradientPairInt64> scan_sums, common::Span<DeviceSplitCandidate> out) {
+    ::xgboost::detail::NodeBitFields masks, common::Span<GradientPairInt64> scan_sums,
+    common::Span<DeviceSplitCandidate> out) {
   using Enumerator = EvaluateSplitAgent<kTargets>;
   __shared__ typename Enumerator::TempStorage storage;
   DeviceSplitCandidate best;
@@ -270,7 +271,8 @@ __global__ __launch_bounds__(dh::WarpThreads()) void EvaluateSplitsKernel(
   }
   // Features are sampled, some blocks may not have any feature to work on.
   auto fidx_in_set = blockIdx.x % n_features;
-  if (fidx_in_set >= node.feature_set.size()) {
+  if (fidx_in_set >= node.feature_set.size() ||
+      !masks.Allows(node.parent, node.feature_set[fidx_in_set])) {
     if (lane_idx == 0) {
       out[blockIdx.x] = best;
     }
@@ -520,8 +522,8 @@ void GPUHistEvaluator::EvaluateSplits(Context const *ctx,
   CHECK_LE(n_blocks, std::numeric_limits<std::uint32_t>::max());
   dh::LaunchKernel{static_cast<std::uint32_t>(n_blocks), dh::WarpThreads(), 0,  // NOLINT
                    ctx->CUDACtx()->Stream()}(kernel, d_inputs, shared_inputs, d_sorted_idx,
-                                             evaluator, dh::ToSpan(this->scan_sums_),
-                                             dh::ToSpan(d_splits));
+                                             evaluator, interaction_constraints_.FeatureMasks(),
+                                             dh::ToSpan(this->scan_sums_), dh::ToSpan(d_splits));
 
   // Find the best split for each node, then calculate and persist weights and categories.
   constexpr std::int32_t kFinalizeThreads = 256;
@@ -529,6 +531,7 @@ void GPUHistEvaluator::EvaluateSplits(Context const *ctx,
       FinalizeSplitsKernel<kFinalizeThreads>, d_inputs, shared_inputs, d_sorted_idx, evaluator,
       dh::ToSpan(d_splits), this->GetNodeWeights(), dh::ToSpan(this->split_sums_),
       dh::ToSpan(this->split_cats_), out_splits);
+  interaction_constraints_.Update(ctx, d_inputs, out_splits, max_nidx);
 }
 
 void GPUHistEvaluator::CopyToHost(Context const *ctx, bst_node_t first_nidx, bst_node_t last_nidx) {

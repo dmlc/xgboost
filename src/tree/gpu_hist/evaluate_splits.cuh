@@ -16,6 +16,7 @@
 #include "../../common/cuda_pinned_allocator.h"  // for PinnedAllocator
 #include "../../common/device_helpers.cuh"       // for PinnedMemory
 #include "../../common/device_vector.cuh"        // for DeviceUVector, CachingDeviceUVector
+#include "../constraints.cuh"                    // for FeatureInteractionConstraintDevice
 #include "../split_evaluator.h"                  // for TreeEvaluator, EvalParam
 #include "expand_entry.cuh"                      // for GPUExpandEntry
 #include "quantiser.cuh"                         // for GradientQuantiser
@@ -31,6 +32,7 @@ namespace tree {
 struct EvaluateSplitInputs {
   bst_node_t nidx;
   bst_node_t depth;
+  bst_node_t parent;  // Node whose winning split defines the allowed features, or -1 at the root.
   // len == n_targets
   common::Span<GradientPairInt64 const> parent_sum;
   common::Span<bst_feature_t const> feature_set;
@@ -111,6 +113,7 @@ class GPUHistEvaluator {
 
   [[nodiscard]] bst_target_t Targets() const { return this->tree_evaluator_->Targets(); }
 
+  FeatureInteractionConstraintDevice interaction_constraints_;
   std::unique_ptr<TreeEvaluator> tree_evaluator_{nullptr};
   // The caller synchronizes the stream after ApplyTreeSplit before the buffers are reused.
   dh::PinnedMemory h_splits_;
