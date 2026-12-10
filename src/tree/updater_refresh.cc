@@ -5,6 +5,7 @@
  * \author Tianqi Chen
  */
 #include <limits>
+#include <utility>  // for as_const
 #include <vector>
 
 #include "../collective/allreduce.h"
@@ -14,6 +15,7 @@
 #include "./param.h"
 #include "./split_gain.h"  // for CalcGain, CalcWeight
 #include "sample_position.h"
+#include "updater_refresh.h"  // for cuda_impl::RefreshStats
 #include "xgboost/gradient.h"  // for GradientContainer
 #include "xgboost/json.h"
 #include "xgboost/tree_updater.h"
@@ -44,7 +46,34 @@ class TreeRefresher : public TreeUpdater {
 
     auto gpair = in_gpair->Grad();
     CHECK_EQ(gpair->Shape(1), 1) << MTNotImplemented();
-    const std::vector<GradientPair> &gpair_h = gpair->Data()->ConstHostVector();
+    CHECK_EQ(out_position.size(), trees.size());
+    std::vector<GradStats> sum_grad;
+    if (ctx_->IsCUDA()) {
+      sum_grad = cuda_impl::RefreshStats(ctx_, p_fmat, std::as_const(*gpair).View(ctx_->Device()),
+                                         trees, out_position);
+      FoldLeaves(trees, &sum_grad);
+    } else {
+      sum_grad = this->CPUStats(*gpair, p_fmat, out_position, trees);
+    }
+
+    // Synchronize the aggregated result.
+    // x2 for gradient and hessian.
+    auto rc = collective::Allreduce(
+        ctx_, linalg::MakeVec(&sum_grad.data()->sum_grad, sum_grad.size() * 2),
+        collective::Op::kSum);
+    collective::SafeColl(rc);
+    bst_node_t offset = 0;
+    for (auto tree : trees) {
+      this->Refresh(param, dmlc::BeginPtr(sum_grad) + offset, 0, tree);
+      offset += tree->NumNodes();
+    }
+  }
+
+ private:
+  std::vector<GradStats> CPUStats(linalg::Matrix<GradientPair> const &gpair, DMatrix *p_fmat,
+                                  common::Span<HostDeviceVector<bst_node_t>> out_position,
+                                  const std::vector<RegTree *> &trees) {
+    const std::vector<GradientPair> &gpair_h = gpair.Data()->ConstHostVector();
     // Thread local variables.
     std::vector<std::vector<GradStats>> stemp;
     std::vector<RegTree::FVec> fvec_temp;
@@ -63,7 +92,6 @@ class TreeRefresher : public TreeUpdater {
       fvec_temp[tid].Init(trees.front()->NumFeatures());
     });
 
-    CHECK_EQ(out_position.size(), trees.size());
     const MetaInfo &info = p_fmat->Info();
     std::vector<std::vector<bst_node_t> *> h_position(trees.size());
     for (std::size_t i = 0; i < trees.size(); ++i) {
@@ -101,22 +129,21 @@ class TreeRefresher : public TreeUpdater {
         stemp[0][nid].Add(stemp[tid][nid]);
       }
     });
-
-    // Synchronize the aggregated result.
-    auto &sum_grad = stemp[0];
-    // x2 for gradient and hessian.
-    auto rc = collective::Allreduce(
-        ctx_, linalg::MakeVec(&sum_grad.data()->sum_grad, sum_grad.size() * 2),
-        collective::Op::kSum);
-    collective::SafeColl(rc);
+    return std::move(stemp[0]);
+  }
+  // Leaves hold the sums from the GPU; an inner node is the sum of its children and children
+  // always have larger ids than their parent.
+  static void FoldLeaves(const std::vector<RegTree *> &trees, std::vector<GradStats> *p_sums) {
     bst_node_t offset = 0;
     for (auto tree : trees) {
-      this->Refresh(param, dmlc::BeginPtr(sum_grad) + offset, 0, tree);
+      for (bst_node_t nidx = tree->NumNodes() - 1; nidx > RegTree::kRoot; --nidx) {
+        if (!(*tree)[nidx].IsDeleted()) {
+          (*p_sums)[offset + (*tree)[nidx].Parent()].Add((*p_sums)[offset + nidx]);
+        }
+      }
       offset += tree->NumNodes();
     }
   }
-
- private:
   inline static bst_node_t AddStats(const RegTree &tree, const RegTree::FVec &feat,
                                     const std::vector<GradientPair> &gpair, const MetaInfo &,
                                     const bst_uint ridx, GradStats *gstats) {
