@@ -301,6 +301,8 @@ inline void VerifyTweedieNLogLik(DeviceOrd device) {
   EXPECT_NEAR(GetMetricEval(metric.get(), {1, 4}, {1, 2}, {1, 3}, {}), 5.5, 1e-6);
   EXPECT_EQ(GetMetricEval(metric.get(), {1, 4}, {1, 2}, {0, 0}, {}), 0);
   EXPECT_EQ(GetMetricEval(metric.get(), HostDeviceVector<float>{}, {}, {}, {}), 0);
+  // A zero label with a prediction that underflows to 0 has a loss of 0, not NaN.
+  EXPECT_EQ(GetMetricEval(metric.get(), {0}, {0}, {}, {}), 0);
   metric.reset(Metric::Create("tweedie-nloglik@1.2", &ctx));
   metric->Configure({});
   EXPECT_NEAR(GetMetricEval(metric.get(), {1}, {1}, {}, {}), 6.25, 1e-5);
