@@ -34,7 +34,7 @@ from scipy import sparse
 
 import xgboost as xgb
 from xgboost import RabitTracker
-from xgboost.core import ArrayLike
+from xgboost.core import ArrayLike, _softmax
 
 from .._typing import PathLike
 from .data import (
@@ -538,14 +538,6 @@ def root_mean_square(y_true: np.ndarray, y_score: np.ndarray) -> float:
     return rmse
 
 
-def softmax(x: np.ndarray) -> np.ndarray:
-    # Subtract the maximum first, as the native objective does.  The custom
-    # softprob objective below is compared with the native one at tight
-    # tolerance, so the arithmetic has to match closely.
-    e = np.exp(x - np.max(x))
-    return e / np.sum(e)
-
-
 def softprob_obj(
     classes: int, use_cupy: bool = False, order: str = "C", gdtype: str = "float32"
 ) -> Callable[[np.ndarray, np.ndarray], Tuple[np.ndarray, np.ndarray]]:
@@ -577,7 +569,7 @@ def softprob_obj(
         eps = 1e-16
         for r in range(predt.shape[0]):
             target = labels[r]
-            p = softmax(predt[r, :])
+            p = _softmax(predt[r, :])
             for c in range(predt.shape[1]):
                 assert target >= 0 or target <= classes
                 g = p[c] - 1.0 if c == target else p[c]
