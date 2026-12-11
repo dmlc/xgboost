@@ -222,8 +222,7 @@ class TreeEvaluator {
                                               GradientSumT const& left,
                                               GradientSumT const& right) const {
       if (!has_constraint) {
-        return tree::CalcGain(param, left.GetGrad(), left.GetHess()) +
-               tree::CalcGain(param, right.GetGrad(), right.GetHess());
+        return tree::CalcGainPair(param, left, right);
       }
       constexpr double kNegInf = -std::numeric_limits<double>::infinity();
       auto l_w = this->CalcWeight(nidx, t, param, left);
