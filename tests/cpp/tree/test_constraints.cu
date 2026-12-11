@@ -77,10 +77,7 @@ TEST(GPUFeatureInteractionConstraint, Init) {
     FConstraintWrapper constraints;
     constraints.Reset(&ctx, param, kFeatures);
     ASSERT_EQ(constraints.Features(), kFeatures);
-    auto masks = constraints.FeatureMasks();
-    for (bst_node_t nidx = 0; nidx < param.MaxNodes(); ++nidx) {
-      CompareBitField(masks[nidx], {});
-    }
+    EXPECT_TRUE(constraints.FeatureMasks().words.empty());
   }
 
   {
@@ -118,7 +115,7 @@ TEST(GPUFeatureInteractionConstraint, Init) {
     constraints.Split(&ctx, -1, 0, 128);
     CompareBitField(constraints.FeatureMasks()[0], {3, 5, 127, 128});
     constraints.Reset(&ctx, param, kFeatures);
-    CompareBitField(constraints.FeatureMasks()[0], {});
+    EXPECT_TRUE(constraints.FeatureMasks().words.empty());
   }
 }
 

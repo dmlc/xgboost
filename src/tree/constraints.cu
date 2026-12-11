@@ -1,7 +1,7 @@
 /**
  * Copyright 2019-2026, XGBoost contributors
  */
-#include <algorithm>     // for max, min
+#include <algorithm>     // for clamp, max
 #include <cuda/std/bit>  // for bit_ceil
 #include <limits>        // for numeric_limits
 #include <string>        // for string
@@ -74,9 +74,7 @@ void FeatureInteractionConstraintDevice::Reset(Context const* ctx, tree::TrainPa
     state_.emplace(ctx, spec, n_features);
   }
 
-  auto n_words = LBitField64::ComputeStorageSize(this->Features());
   state_->node_constraints.clear();
-  state_->node_constraints.resize(param.MaxNodes() * n_words, 0, ctx->CUDACtx()->Stream());
   state_->node_groups.clear();
 }
 

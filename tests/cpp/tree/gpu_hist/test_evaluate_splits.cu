@@ -218,6 +218,33 @@ TEST_F(TestCategoricalSplitWithMissing, GPUHistEvaluator) {
                     eval.quantiser.ToFloatingPoint(r.right_sum[0]));
 }
 
+TEST(GpuHist, ReserveChildWorkIds) {
+  auto ctx = MakeCUDACtx(0);
+  auto param = ZeroParam();
+  EvalHelper eval{&ctx, param, {0, 2}, {0, 1}};
+  Node root{0, {0, 2}, {{-1, 1}, {1, 1}}};
+  auto first = eval.EvaluateOne(root, {0}).entry;
+  EXPECT_EQ(first.left_work_id, 1);
+  EXPECT_EQ(first.RightWorkId(), 2);
+
+  auto right = root, left = root;
+  right.nidx = first.RightWorkId();
+  left.nidx = first.left_work_id;
+  right.parent = left.parent = root.nidx;
+  auto batch = eval.Evaluate({right, left}, {0});
+  EXPECT_EQ(batch[0].entry.work_id, 2);
+  EXPECT_EQ(batch[0].entry.left_work_id, 3);
+  EXPECT_EQ(batch[0].entry.RightWorkId(), 4);
+  EXPECT_EQ(batch[1].entry.work_id, 1);
+  EXPECT_EQ(batch[1].entry.left_work_id, 5);
+  EXPECT_EQ(batch[1].entry.RightWorkId(), 6);
+
+  auto shared = eval.Shared();
+  eval.evaluator.Reset(&ctx, shared.feature_segments, shared.n_total_bins_per_target,
+                       shared.feature_types, false, param, shared.Targets());
+  EXPECT_EQ(eval.EvaluateOne(root, {0}).entry.left_work_id, 1);
+}
+
 TEST(GpuHist, EvaluateInteractionConstraints) {
   auto ctx = MakeCUDACtx(0);
   auto param = ZeroParam();

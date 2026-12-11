@@ -131,18 +131,18 @@ class GPUHistEvaluator {
   dh::DeviceUVector<CatWordT> split_cats_;
   std::size_t node_cat_storage_size_{0};
   // Host copies of node weights and categories for the scalar tree.
-  std::vector<float> h_node_weights_;
+  std::vector<float, common::cuda_impl::PinnedAllocator<float>> h_node_weights_;
   std::vector<CatWordT, CatAlloc> h_split_cats_;
   // Node-local bin indices sorted by the category score, used by partition-based splits.
   dh::DeviceUVector<bst_bin_t> sorted_idx_;
   // Feature index for each bin. Empty when no feature needs partition-based evaluation.
   dh::DeviceUVector<bst_feature_t> feature_idx_;
 
-  // Grow a buffer indexed by work ID to hold up to max_nidx. The size is at least doubled to
+  // Grow a buffer indexed by work ID to hold up to max_work_id. The size is at least doubled to
   // amortize the allocation for the loss-guide policy, which adds a few nodes at a time.
   template <typename T>
-  static void Grow(dh::DeviceUVector<T>* vec, bst_node_t max_nidx, std::size_t n_per_node) {
-    auto required = static_cast<std::size_t>(max_nidx + 1) * n_per_node;
+  static void Grow(dh::DeviceUVector<T>* vec, bst_node_t max_work_id, std::size_t n_per_node) {
+    auto required = static_cast<std::size_t>(max_work_id + 1) * n_per_node;
     if (vec->size() < required) {
       // Both growth and host transfers can copy slots for unevaluated nodes.
       vec->resize(std::max(required, vec->size() * 2), T{});
@@ -163,11 +163,11 @@ class GPUHistEvaluator {
   /**
    * @brief Evaluate a batch of nodes.
    *
-   * @param max_nidx Maximum work ID among the nodes being evaluated. Used to allocate
+   * @param max_work_id Maximum work ID among the nodes being evaluated. Used to allocate
    *                 weight storage on demand.
    */
   void EvaluateSplits(Context const* ctx, common::Span<EvaluateSplitInputs const> d_inputs,
-                      EvaluateSplitSharedInputs const& shared_inputs, bst_node_t max_nidx,
+                      EvaluateSplitSharedInputs const& shared_inputs, bst_node_t max_work_id,
                       common::Span<GPUExpandEntry> out_splits);
 
   /**
@@ -198,10 +198,10 @@ class GPUHistEvaluator {
   }
 
   /**
-   * @brief Copy node weights and categories in [first_nidx, last_nidx] to the host. The
+   * @brief Copy node weights and categories in [first_work_id, last_work_id] to the host. The
    *        copy is ordered on the CUDA stream of the context.
    */
-  void CopyToHost(Context const* ctx, bst_node_t first_nidx, bst_node_t last_nidx);
+  void CopyToHost(Context const* ctx, bst_node_t first_work_id, bst_node_t last_work_id);
   [[nodiscard]] NodeWeightBuffer GetHostNodeWeights() {
     common::Span<float> weights{this->h_node_weights_.data(), this->h_node_weights_.size()};
     return NodeWeightBuffer{weights, this->Targets()};

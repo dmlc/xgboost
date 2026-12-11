@@ -439,7 +439,7 @@ class RowPartitioner {
   /**
    * \brief Gets the row indices of training instances in a given node.
    */
-  common::Span<const RowIndexT> GetRows(bst_node_t nidx);
+  common::Span<const RowIndexT> GetRows(bst_node_t work_id);
 
   /**
    * @brief Gets both row buffers, see @ref RowBuffers.
@@ -457,7 +457,7 @@ class RowPartitioner {
   /**
    * @brief Convenience method for testing.
    */
-  std::vector<RowIndexT> GetRowsHost(bst_node_t nidx);
+  std::vector<RowIndexT> GetRowsHost(bst_node_t work_id);
 
   [[nodiscard]] std::vector<LeafInfo> GetLeaves() const {
     std::vector<LeafInfo> leaves;

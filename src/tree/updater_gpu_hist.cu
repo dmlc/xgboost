@@ -161,7 +161,8 @@ struct GPUHistMakerDevice {
                       common::Span<GPUExpandEntry> h_out) {
     cuda_impl::EvaluateSplits(this->ctx_, p_fmat, *this->cuts_, *this->quantiser, this->param,
                               this->column_sampler_.get(), &this->histogram_,
-                              this->evaluator_.get(), true, candidates, h_out);
+                              this->evaluator_.get(), cuda_impl::WeightLocation::kHost, candidates,
+                              h_out);
   }
 
   // Build histograms for all the nodes in one kernel launch.
@@ -393,6 +394,9 @@ struct GPUHistMakerDevice {
            {weights.Left(work_id)[0], static_cast<float>(candidate.left_hess)},
            {weights.Right(work_id)[0], static_cast<float>(candidate.right_hess)},
            split.loss_chg});
+      CHECK_EQ(p_tree->GetSplitTypes(DeviceOrd::CPU())[work_to_node->at(work_id)] ==
+                   FeatureType::kCategorical,
+               split.IsCategorical());
       cuda_impl::MapChildren(*p_tree, candidate, work_to_node);
     }
     this->evaluator_->ApplyTreeSplit(ctx_, candidates);

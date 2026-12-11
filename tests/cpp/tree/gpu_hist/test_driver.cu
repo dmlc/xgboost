@@ -16,9 +16,7 @@ namespace {
 GPUExpandEntry MakeGPUExpandEntry(bst_node_t nidx, bst_node_t depth, float loss_chg) {
   DeviceSplitCandidate split;
   split.loss_chg = loss_chg;
-  GPUExpandEntry entry{nidx, depth, split, 1.0, 1.0};
-  entry.left_work_id = 2 * nidx + 1;
-  return entry;
+  return GPUExpandEntry{nidx, depth, split, 2 * nidx + 1, 1.0, 1.0};
 }
 }  // namespace
 
@@ -30,7 +28,7 @@ TEST(GpuHist, DriverDepthWise) {
   EXPECT_TRUE(driver.Pop().accepted.empty());
   DeviceSplitCandidate split;
   split.loss_chg = 1.0f;
-  GPUExpandEntry root{0, 0, split, 1.0, 1.0};
+  GPUExpandEntry root{0, 0, split, 1, 1.0, 1.0};
   driver.Push({root});
   EXPECT_EQ(driver.Pop().accepted.front().work_id, 0);
   driver.Push({MakeGPUExpandEntry(1, 1, split.loss_chg)});
@@ -66,7 +64,7 @@ TEST(GpuHist, DriverLossGuided) {
 
   Driver<GPUExpandEntry> driver(p, 1, 1);
   EXPECT_TRUE(driver.Pop().accepted.empty());
-  GPUExpandEntry root{0, 0, high_gain, 1.0, 1.0};
+  GPUExpandEntry root{0, 0, high_gain, 1, 1.0, 1.0};
   driver.Push({root});
   EXPECT_EQ(driver.Pop().accepted.front().work_id, 0);
   // Select high gain first

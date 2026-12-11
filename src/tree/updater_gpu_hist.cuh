@@ -100,8 +100,6 @@ inline void MapChildren(RegTree const& tree, GPUExpandEntry const& entry,
                         std::vector<bst_node_t>* work_to_node) {
   auto& ids = *work_to_node;
   auto node_id = ids.at(entry.work_id);
-  CHECK_EQ(tree.GetSplitTypes(DeviceOrd::CPU())[node_id] == FeatureType::kCategorical,
-           entry.split.IsCategorical());
   if (static_cast<std::size_t>(entry.RightWorkId()) >= ids.size()) {
     ids.resize(entry.RightWorkId() + 1, RegTree::kInvalidNodeId);
   }
@@ -157,6 +155,8 @@ inline void CalcRootSum(Context const* ctx, linalg::MatrixView<GradientPairInt64
   collective::SafeColl(rc);
 }
 
+enum class WeightLocation { kHost, kDevice };
+
 /**
  * @brief Evaluate the root or the children of the candidates and return the winners on the host.
  */
@@ -164,7 +164,7 @@ inline void EvaluateSplits(Context const* ctx, DMatrix const* p_fmat,
                            common::HistogramCuts const& cuts,
                            GradientQuantiserGroup const& quantiser, TrainParam const& param,
                            common::ColumnSampler* column_sampler, DeviceHistogramBuilder* histogram,
-                           GPUHistEvaluator* evaluator, bool copy_weights,
+                           GPUHistEvaluator* evaluator, WeightLocation weights,
                            std::vector<GPUExpandEntry> const& candidates,
                            common::Span<GPUExpandEntry> h_out) {
   auto stream = ctx->CUDACtx()->Stream();
@@ -219,7 +219,7 @@ inline void EvaluateSplits(Context const* ctx, DMatrix const* p_fmat,
   evaluator->EvaluateSplits(ctx, dh::ToSpan(d_inputs), shared, last->work_id, dh::ToSpan(d_out));
   dh::safe_cuda(
       cudaMemcpyAsync(h_out.data(), d_out.data(), h_out.size_bytes(), cudaMemcpyDefault, stream));
-  if (copy_weights) {
+  if (weights == WeightLocation::kHost) {
     // The scalar tree is expanded on the host.
     evaluator->CopyToHost(ctx, first->work_id, last->work_id);
   }
@@ -289,7 +289,7 @@ class MultiTargetHistMaker {
                       common::Span<GPUExpandEntry> h_out) {
     cuda_impl::EvaluateSplits(this->ctx_, p_fmat, *this->cuts_, *this->split_quantizer_,
                               this->param_, this->column_sampler_.get(), &this->histogram_,
-                              &this->evaluator_, false, candidates, h_out);
+                              &this->evaluator_, WeightLocation::kDevice, candidates, h_out);
   }
 
  public:
@@ -405,6 +405,9 @@ class MultiTargetHistMaker {
     p_tree->Expand(this->ctx_, batch);
 
     for (auto const& entry : h_candidates) {
+      CHECK_EQ(p_tree->GetSplitTypes(DeviceOrd::CPU())[work_to_node->at(entry.work_id)] ==
+                   FeatureType::kCategorical,
+               entry.split.IsCategorical());
       MapChildren(*p_tree, entry, work_to_node);
     }
     this->evaluator_.ApplyTreeSplit(this->ctx_, h_candidates);
@@ -426,8 +429,8 @@ class MultiTargetHistMaker {
 
     auto d_full_grad = this->value_gpair_.View(this->ctx_->Device());
     auto d_roundings = this->value_quantizer_->DeviceSpan();
-    // Node indices for all leaves
-    std::vector<bst_node_t> leaves_idx(n_leaves);
+    // The evaluator stores monotone bounds by work ID.
+    std::vector<bst_node_t> leaf_work_ids(n_leaves);
 
 #if THRUST_MAJOR_VERSION >= 3
     // do nothing
@@ -445,15 +448,14 @@ class MultiTargetHistMaker {
       CHECK_EQ(leaves.size(), n_leaves);
       LeafGradSum(this->ctx_, leaves, d_roundings, p_part->GetBuffers(), d_full_grad, d_out_sum);
       if (batch_idx == 0) {
-        // Populate the node indices
-        std::transform(leaves.begin(), leaves.end(), leaves_idx.begin(),
+        std::transform(leaves.begin(), leaves.end(), leaf_work_ids.begin(),
                        [](LeafInfo const& leaf) { return leaf.work_id; });
       }
       // Sanity check: all partitioners should have the same set of leaves
       if (this->hist_param_->debug_synchronize) {
-        auto it =
-            common::MakeIndexTransformIter([&](std::size_t i) { return leaves.at(i).work_id; });
-        CHECK(std::equal(it, it + n_leaves, leaves_idx.cbegin()));
+        auto it = common::MakeIndexTransformIter(
+            [&](std::size_t i) { return leaves.at(i).work_id; });
+        CHECK(std::equal(it, it + n_leaves, leaf_work_ids.cbegin()));
       }
       ++batch_idx;
     }
@@ -465,15 +467,15 @@ class MultiTargetHistMaker {
 
     auto param = EvalParam{this->param_};
     auto out_weight = linalg::Empty<float>(this->ctx_, n_leaves, p_tree->NumTargets());
-    dh::device_vector<bst_node_t> d_leaves{leaves_idx};
+    dh::device_vector<bst_node_t> d_leaves{leaf_work_ids};
     LeafWeight(this->ctx_, param, this->evaluator_.GetEvaluator(), dh::ToSpan(d_leaves),
                this->value_quantizer_->DeviceSpan(), out_sum.View(this->ctx_->Device()),
                out_weight.View(this->ctx_->Device()));
 
-    for (auto& id : leaves_idx) {
-      id = work_to_node[id];
-    }
-    p_tree->FinalizeLeaves(leaves_idx, out_weight.Data()->ConstHostSpan(),
+    std::vector<bst_node_t> leaf_node_ids(n_leaves);
+    std::transform(leaf_work_ids.begin(), leaf_work_ids.end(), leaf_node_ids.begin(),
+                   [&](bst_node_t id) { return work_to_node[id]; });
+    p_tree->FinalizeLeaves(leaf_node_ids, out_weight.Data()->ConstHostSpan(),
                            this->param_.learning_rate);
   }
 

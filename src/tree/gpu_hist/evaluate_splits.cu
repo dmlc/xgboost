@@ -490,7 +490,7 @@ __global__ __launch_bounds__(kBlockThreads) void FinalizeSplitsKernel(
 void GPUHistEvaluator::EvaluateSplits(Context const *ctx,
                                       common::Span<EvaluateSplitInputs const> d_inputs,
                                       EvaluateSplitSharedInputs const &shared_inputs,
-                                      bst_node_t max_nidx,
+                                      bst_node_t max_work_id,
                                       common::Span<GPUExpandEntry> out_splits) {
   xgboost_NVTX_FN_RANGE();
   auto n_targets = shared_inputs.Targets();
@@ -507,9 +507,9 @@ void GPUHistEvaluator::EvaluateSplits(Context const *ctx,
 
   // Allocate weight and split sum storage on demand for the maximum node ID being evaluated.
   this->node_cat_storage_size_ = shared_inputs.cat_storage_size;
-  Grow(&this->node_weights_, max_nidx, n_targets * NodeWeightBuffer::kWeightsPerNode);
-  Grow(&this->split_sums_, max_nidx, n_targets);
-  Grow(&this->split_cats_, max_nidx, this->node_cat_storage_size_);
+  Grow(&this->node_weights_, max_work_id, n_targets * NodeWeightBuffer::kWeightsPerNode);
+  Grow(&this->split_sums_, max_work_id, n_targets);
+  Grow(&this->split_cats_, max_work_id, this->node_cat_storage_size_);
 
   auto d_sorted_idx = this->SortHistogram(ctx, d_inputs, shared_inputs);
 
@@ -537,21 +537,22 @@ void GPUHistEvaluator::EvaluateSplits(Context const *ctx,
       dh::ToSpan(d_splits), this->GetNodeWeights(), dh::ToSpan(this->split_sums_),
       dh::ToSpan(this->split_cats_), next_work_id_, out_splits);
   next_work_id_ += 2 * out_splits.size();
-  interaction_constraints_.Update(ctx, d_inputs, out_splits, max_nidx);
+  interaction_constraints_.Update(ctx, d_inputs, out_splits, max_work_id);
 }
 
-void GPUHistEvaluator::CopyToHost(Context const *ctx, bst_node_t first_nidx, bst_node_t last_nidx) {
-  CHECK_LE(first_nidx, last_nidx);
+void GPUHistEvaluator::CopyToHost(Context const *ctx, bst_node_t first_work_id,
+                                  bst_node_t last_work_id) {
+  CHECK_LE(first_work_id, last_work_id);
   auto copy = [&](auto const &d_vec, auto *h_vec, std::size_t n_per_node) {
     if (n_per_node == 0) {
       return;
     }
-    auto required = static_cast<std::size_t>(last_nidx + 1) * n_per_node;
+    auto required = static_cast<std::size_t>(last_work_id + 1) * n_per_node;
     CHECK_GE(d_vec.size(), required);
     if (h_vec->size() < required) {
       h_vec->resize(required);
     }
-    auto offset = static_cast<std::size_t>(first_nidx) * n_per_node;
+    auto offset = static_cast<std::size_t>(first_work_id) * n_per_node;
     auto n_bytes = (required - offset) * sizeof(*h_vec->data());
     dh::safe_cuda(cudaMemcpyAsync(h_vec->data() + offset, d_vec.data() + offset, n_bytes,
                                   cudaMemcpyDeviceToHost, ctx->CUDACtx()->Stream()));
@@ -566,12 +567,12 @@ void GPUHistEvaluator::ApplyTreeSplit(Context const *ctx,
   xgboost_NVTX_FN_RANGE();
   CHECK(!h_candidates.empty());
   auto h_splits = this->h_splits_.GetSpan<NodeSplit>(h_candidates.size());
-  bst_node_t max_nidx{0};
+  bst_node_t max_work_id{0};
   for (std::size_t i = 0; i < h_candidates.size(); ++i) {
     auto const &c = h_candidates[i];
     h_splits[i] = {c.work_id, c.left_work_id, c.RightWorkId(), static_cast<bst_feature_t>(c.findex),
                    c.split.dir};
-    max_nidx = std::max({max_nidx, h_splits[i].left_work_id, h_splits[i].right_work_id});
+    max_work_id = std::max({max_work_id, h_splits[i].left_work_id, h_splits[i].right_work_id});
   }
   this->d_splits_.resize(h_splits.size());
   dh::safe_cuda(cudaMemcpyAsync(this->d_splits_.data(), h_splits.data(), h_splits.size_bytes(),
@@ -579,7 +580,7 @@ void GPUHistEvaluator::ApplyTreeSplit(Context const *ctx,
   auto d_splits = dh::ToSpan(this->d_splits_);
 
   auto weights = this->GetNodeWeights();
-  this->tree_evaluator_->AddSplits(d_splits.size(), max_nidx,
+  this->tree_evaluator_->AddSplits(d_splits.size(), max_work_id,
                                    [=] XGBOOST_DEVICE(std::size_t i, bst_target_t t) {
                                      auto const &s = d_splits[i];
                                      return TreeEvaluator::SplitBounds{s.work_id,
@@ -591,7 +592,7 @@ void GPUHistEvaluator::ApplyTreeSplit(Context const *ctx,
                                    });
 
   // Assign the child node sums for the next evaluation.
-  this->AllocNodeSum(max_nidx);
+  this->AllocNodeSum(max_work_id);
   auto node_sums = dh::ToSpan(this->node_sums_);
   auto split_sums = dh::ToSpan(this->split_sums_);
   auto n_targets = this->Targets();
