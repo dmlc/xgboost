@@ -4,6 +4,8 @@
  * \brief refresh the statistics and leaf value on the tree on the dataset
  * \author Tianqi Chen
  */
+#include "updater_refresh.h"  // for cuda_impl::RefreshStats
+
 #include <limits>
 #include <utility>  // for as_const
 #include <vector>
@@ -15,7 +17,6 @@
 #include "./param.h"
 #include "./split_gain.h"  // for CalcGain, CalcWeight
 #include "sample_position.h"
-#include "updater_refresh.h"  // for cuda_impl::RefreshStats
 #include "xgboost/gradient.h"  // for GradientContainer
 #include "xgboost/json.h"
 #include "xgboost/tree_updater.h"
@@ -132,11 +133,11 @@ class TreeRefresher : public TreeUpdater {
     return std::move(stemp[0]);
   }
   // Inner node = sum of its children. Ids don't order them: pruned ids get reused.
-  static void FoldNode(RegTree &tree, bst_node_t nidx, GradStats *sums) {
-    if (tree[nidx].IsLeaf()) {
+  static void FoldNode(RegTree *tree, bst_node_t nidx, GradStats *sums) {
+    if ((*tree)[nidx].IsLeaf()) {
       return;
     }
-    for (auto child : {tree[nidx].LeftChild(), tree[nidx].RightChild()}) {
+    for (auto child : {(*tree)[nidx].LeftChild(), (*tree)[nidx].RightChild()}) {
       FoldNode(tree, child, sums);
       sums[nidx].Add(sums[child]);
     }
@@ -144,7 +145,7 @@ class TreeRefresher : public TreeUpdater {
   static void FoldLeaves(const std::vector<RegTree *> &trees, std::vector<GradStats> *p_sums) {
     bst_node_t offset = 0;
     for (auto tree : trees) {
-      FoldNode(*tree, RegTree::kRoot, p_sums->data() + offset);
+      FoldNode(tree, RegTree::kRoot, p_sums->data() + offset);
       offset += tree->NumNodes();
     }
   }

@@ -5,8 +5,8 @@
  */
 #include <vector>  // for vector
 
-#include "../common/cuda_context.cuh"    // for CUDAContext
-#include "../common/device_helpers.cuh"  // for LaunchN, ToSpan, CopyDeviceSpanToVector
+#include "../common/cuda_context.cuh"          // for CUDAContext
+#include "../common/device_helpers.cuh"        // for LaunchN, ToSpan, CopyDeviceSpanToVector
 #include "../predictor/gpu_data_accessor.cuh"  // for SparsePageView
 #include "../predictor/predict_fn.h"           // for GetNextNode
 #include "param.h"                             // for GradStats
@@ -47,7 +47,7 @@ std::vector<GradStats> RefreshStats(Context const* ctx, DMatrix* p_fmat,
   auto s_sums = dh::ToSpan(sums);
 
   for (auto const& batch : p_fmat->GetBatches<SparsePage>()) {
-    predictor::SparsePageView page{ctx, batch, p_fmat->Info().num_col_};
+    predictor::SparsePageView page{ctx, batch, static_cast<bst_feature_t>(p_fmat->Info().num_col_)};
     auto const base_rowid = batch.base_rowid;
     dh::LaunchN(page.NumRows(), ctx->CUDACtx()->Stream(), [=] __device__(std::size_t i) {
       auto const ridx = base_rowid + i;
