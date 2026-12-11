@@ -3,7 +3,7 @@
  */
 #include <gtest/gtest.h>
 
-#include "../../../../src/tree/gpu_hist/driver.cuh"
+#include "../../../../src/tree/driver.h"
 #include "../../../../src/tree/gpu_hist/expand_entry.cuh"
 #include "../../../../src/tree/gpu_hist/quantiser.cuh"
 #include "../test_child_hessian.h"
@@ -101,7 +101,7 @@ TEST(GpuHist, LossGuidePreparedChildren) {
     TrainParam param;
     param.UpdateAllowUnknown(
         Args{{"grow_policy", "lossguide"}, {"max_leaves", std::to_string(leaves)}});
-    GPUDriver driver{param, 1, 1};
+    Driver<GPUExpandEntry> driver{param, 1, 1, EnableLookahead{}};
     driver.Push({entry(1, 10, 3), entry(2, 8, 5)});
     auto [accepted, evaluate] = driver.Pop();
     ASSERT_EQ(accepted.size(), 1);
@@ -141,7 +141,7 @@ TEST(GpuHist, LossGuideSpeculativeBudget) {
     param.UpdateAllowUnknown(Args{{"grow_policy", "lossguide"},
                                   {"max_depth", "12"},
                                   {"max_leaves", std::to_string(max_leaves)}});
-    GPUDriver driver{param, 1, 1};
+    Driver<GPUExpandEntry> driver{param, 1, 1, EnableLookahead{}};
     Driver<GPUExpandEntry> reference{param, 1, 1};
     auto entry = [](bst_node_t id, bst_node_t depth) {
       auto e = MakeGPUExpandEntry(id, depth, (id % 2 ? 100.0f : 1.0f) + depth);

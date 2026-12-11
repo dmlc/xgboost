@@ -7,9 +7,12 @@
 
 #include <cstddef>     // for size_t
 #include <functional>  // for function
-#include <queue>       // for priority_queue
-#include <utility>     // for move
-#include <vector>      // for vector
+#include <memory>
+#include <queue>  // for priority_queue
+#include <set>
+#include <unordered_map>
+#include <utility>  // for move
+#include <vector>   // for vector
 
 #include "./param.h"  // for TrainParam
 
@@ -47,6 +50,82 @@ template <typename ExpandEntryT>
   return true;
 }
 
+// Select this constructor for updaters that can evaluate children before tree commitment.
+struct EnableLookahead {};
+
+struct SplitWorkIds {
+  bst_node_t parent, left, right;
+};
+
+// Entries used with lookahead supply stable work IDs for both children before commitment.
+template <typename Entry>
+class LossGuideLookahead {
+  struct HigherGain {
+    bool operator()(Entry const& l, Entry const& r) const { return LossGuide(r, l); }
+  };
+
+  SplitWorkIds (*ids_)(Entry const&);
+  std::size_t const max_pending_;
+  // Unprepared leaves, including descendants whose parents have yet to commit.
+  std::set<Entry, HigherGain> frontier_;
+  // Reserve two result slots per speculative parent. Only commitment releases the pair.
+  std::unordered_map<bst_node_t, Entry> held_;
+
+ public:
+  LossGuideLookahead(std::size_t max_pending, SplitWorkIds (*ids)(Entry const&))
+      : ids_{ids}, max_pending_{max_pending} {}
+
+  bool Ready(Entry const& entry) {
+    auto slot = held_.find(ids_(entry).parent);
+    if (slot != held_.end()) {
+      slot->second = entry;
+    }
+    if (entry.GetLossChange() > 0) {
+      frontier_.insert(entry);
+    }
+    return slot == held_.end();
+  }
+
+  template <typename Batch, typename Queue, typename CanPrepare>
+  void Prepare(Batch* batch, Queue* queue, CanPrepare can_prepare, std::size_t max_batch) {
+    auto& [accepted, evaluate] = *batch;
+    if (accepted.empty()) {
+      return;
+    }
+    auto const& winner = accepted.front();
+    auto winner_ids = ids_(winner);
+    auto left = held_.find(winner_ids.left);
+    if (left != held_.end()) {
+      for (auto id : {winner_ids.left, winner_ids.right}) {
+        auto slot = held_.extract(id);
+        CHECK(!slot.empty());
+        auto const& child = slot.mapped();
+        CHECK_EQ(ids_(child).parent, id);
+        if (child.GetLossChange() > 0) {
+          queue->push(child);
+        }
+      }
+      evaluate.clear();
+      return;
+    }
+
+    frontier_.erase(winner);
+    // Fill an evaluation batch only when the committed path needs child evaluation.
+    if (!evaluate.empty()) {
+      while (!frontier_.empty() && held_.size() / 2 < max_pending_ && evaluate.size() < max_batch) {
+        auto node = frontier_.extract(frontier_.begin());
+        auto const& entry = node.value();
+        if (can_prepare(entry)) {
+          auto ids = ids_(entry);
+          held_.try_emplace(ids.left);
+          held_.try_emplace(ids.right);
+          evaluate.push_back(entry);
+        }
+      }
+    }
+  }
+};
+
 // Drives execution of tree building on device
 template <typename ExpandEntryT>
 class Driver {
@@ -74,11 +153,24 @@ class Driver {
     // Projected gains sum over the split targets, so scale their threshold by the same ratio.
     param_.min_split_loss *= static_cast<float>(n_split_targets) / n_targets;
   }
+  Driver(TrainParam param, std::size_t n_split_targets, std::size_t n_targets, EnableLookahead,
+         std::size_t max_node_batch_size = 256)
+      : Driver{param, n_split_targets, n_targets, max_node_batch_size} {
+    // Per-level and per-node sampling must consume random draws in ordinary order.
+    if (param.grow_policy == TrainParam::kLossGuide && param.max_leaves >= 2 &&
+        param.colsample_bynode == 1.0f && param.colsample_bylevel == 1.0f) {
+      lookahead_ = std::make_unique<LossGuideLookahead<ExpandEntryT>>(
+          param.max_leaves / 2, [](ExpandEntryT const& e) -> SplitWorkIds {
+            return {e.work_id, e.left_work_id, e.RightWorkId()};
+          });
+    }
+  }
+
   template <typename EntryIterT>
   void Push(EntryIterT begin, EntryIterT end) {
     for (auto it = begin; it != end; ++it) {
       const ExpandEntryT& e = *it;
-      if (e.GetLossChange() > 0.0f) {
+      if ((!lookahead_ || lookahead_->Ready(e)) && e.GetLossChange() > 0.0f) {
         queue_.push(e);
       }
     }
@@ -86,7 +178,11 @@ class Driver {
   void Push(const std::vector<ExpandEntryT>& entries) {
     this->Push(entries.begin(), entries.end());
   }
-  void Push(ExpandEntryT const& e) { queue_.push(e); }
+  void Push(ExpandEntryT const& e) {
+    if (!lookahead_ || lookahead_->Ready(e)) {
+      queue_.push(e);
+    }
+  }
 
   bool IsEmpty() { return queue_.empty(); }
 
@@ -96,6 +192,9 @@ class Driver {
    *   - `accepted` contains the splits to apply to the tree.
    *   - `evaluate` contains the parents from `accepted` whose children should be evaluated
    *     for further splitting. Both siblings are processed together for histogram subtraction.
+   *
+   * With lookahead, evaluate can also contain uncommitted parents, or omit parents whose
+   * children have already been evaluated. Only accepted splits enter the tree.
    *
    * Child eligibility uses the leaf count after accepting the whole batch. A batch that fills
    * the leaf budget can therefore have accepted splits and an empty evaluation list.
@@ -129,12 +228,15 @@ class Driver {
         batch.evaluate.push_back(entry);
       }
     }
+    if (lookahead_) {
+      lookahead_->Prepare(
+          &batch, &queue_,
+          [&](auto const& entry) {
+            return IsValidExpandEntry(entry, param_, num_leaves_ + 1) && this->IsChildValid(entry);
+          },
+          max_node_batch_size_);
+    }
     return batch;
-  }
-
- protected:
-  bool CanPrepare(ExpandEntryT const& entry) const {
-    return IsValidExpandEntry(entry, param_, num_leaves_ + 1) && this->IsChildValid(entry);
   }
 
  private:
@@ -150,5 +252,6 @@ class Driver {
   bst_node_t num_leaves_ = 1;
   std::size_t max_node_batch_size_;
   ExpandQueue queue_;
+  std::unique_ptr<LossGuideLookahead<ExpandEntryT>> lookahead_;
 };
 }  // namespace xgboost::tree

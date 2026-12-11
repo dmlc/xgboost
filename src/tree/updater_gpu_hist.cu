@@ -421,7 +421,7 @@ struct GPUHistMakerDevice {
 
   void UpdateTree(HostDeviceVector<GradientPair>* gpair_all, DMatrix* p_fmat, RegTree* p_tree,
                   HostDeviceVector<bst_node_t>* p_out_position) {
-    GPUDriver driver{param, 1, 1, cuda_impl::kMaxNodeBatchSize};
+    Driver<GPUExpandEntry> driver{param, 1, 1, EnableLookahead{}, cuda_impl::kMaxNodeBatchSize};
 
     p_fmat = this->Reset(gpair_all, p_fmat);
     std::vector<bst_node_t> work_to_node{RegTree::kRoot};

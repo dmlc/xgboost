@@ -19,7 +19,7 @@
 #include "../common/nvtx_utils.h"            // for xgboost_NVTX_FN_RANGE
 #include "../common/random.h"                // for ColumnSampler
 #include "../data/batch_utils.h"             // for DftPrefetchBatches, StaticBatch
-#include "gpu_hist/driver.cuh"                          // for Driver
+#include "driver.h"                          // for Driver
 #include "gpu_hist/evaluate_splits.cuh"      // for GPUHistEvaluator
 #include "gpu_hist/expand_entry.cuh"         // for GPUExpandEntry
 #include "gpu_hist/feature_groups.cuh"       // for FeatureGroups
@@ -598,7 +598,7 @@ class MultiTargetHistMaker {
     }
     CHECK_LE(split_grad->Shape(1), p_tree->NumTargets());
 
-    GPUDriver driver{param_, split_grad->Shape(1), p_tree->NumTargets(),
+    Driver<GPUExpandEntry> driver{param_, split_grad->Shape(1), p_tree->NumTargets(), EnableLookahead{},
                                   kMaxNodeBatchSize};
     this->Reset(split_grad, p_fmat);
     std::vector<bst_node_t> work_to_node{RegTree::kRoot};
