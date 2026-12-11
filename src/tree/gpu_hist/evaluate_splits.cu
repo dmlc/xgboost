@@ -21,8 +21,7 @@
 #include "../hist/scan_bins.h"            // for ReverseBin, PartitionScanSize, PartitionRightSize
 #include "../split_gain.h"                // for ThresholdLossChange
 #include "evaluate_splits.cuh"
-#include "histogram.cuh"         // for LoadGpair
-#include "xgboost/tree_model.h"  // for RegTree
+#include "histogram.cuh"  // for LoadGpair
 
 namespace xgboost::tree {
 namespace {
@@ -103,7 +102,7 @@ struct EvaluateSplitAgent {
     common::Span<GradientQuantiser const, kTargets> roundings{shared.roundings.data(),
                                                               this->Targets()};
     QuantizedGradientSum<kTargets> parent{node.parent_sum.data(), roundings};
-    parent_gain = evaluator.CalcGain(node.nidx, shared.param, parent);
+    parent_gain = evaluator.CalcGain(node.work_id, shared.param, parent);
   }
 
   template <SplitKind kKind, DefaultDirection kDir>
@@ -198,7 +197,7 @@ struct EvaluateSplitAgent {
         auto const &right = kDir == kRightDir ? sibling : child;
         left_hess += left.GetHess();
         right_hess += right.GetHess();
-        gain += evaluator.CalcTargetSplitGain(shared.param, node.nidx, fidx, t, n_targets == 1,
+        gain += evaluator.CalcTargetSplitGain(shared.param, node.work_id, fidx, t, n_targets == 1,
                                               left, right);
       }
       float loss_chg = -std::numeric_limits<float>::infinity();
@@ -272,7 +271,7 @@ __global__ __launch_bounds__(dh::WarpThreads()) void EvaluateSplitsKernel(
   // Features are sampled, some blocks may not have any feature to work on.
   auto fidx_in_set = blockIdx.x % n_features;
   if (fidx_in_set >= node.feature_set.size() ||
-      !masks.Allows(node.parent, node.feature_set[fidx_in_set])) {
+      !masks.Allows(node.parent_work_id, node.feature_set[fidx_in_set])) {
     if (lane_idx == 0) {
       out[blockIdx.x] = best;
     }
@@ -360,7 +359,7 @@ __device__ void SetSplitValue(EvaluateSplitSharedInputs const &shared,
 
   entry->fvalue = std::numeric_limits<float>::quiet_NaN();
   auto size = shared.cat_storage_size;
-  auto node_cats = d_split_cats.subspan(entry->nidx * size, size);
+  auto node_cats = d_split_cats.subspan(entry->work_id * size, size);
   thrust::fill_n(thrust::seq, node_cats.data(), node_cats.size(), CatWordT{0});
   common::CatBitField cats{node_cats};
   if (split.kind == SplitKind::kOneHot) {
@@ -403,16 +402,16 @@ __device__ void SetNodeWeights(EvaluateSplitInputs const &input,
                                TreeEvaluator::SplitEvaluator<EvalParam> evaluator,
                                common::Span<GradientPairInt64 const> child_sum,
                                GPUHistEvaluator::NodeWeightBuffer weights, GPUExpandEntry *entry) {
-  auto nidx = input.nidx;
-  auto base_weight = weights.Base(nidx);
-  auto left_weight = weights.Left(nidx);
-  auto right_weight = weights.Right(nidx);
+  auto work_id = input.work_id;
+  auto base_weight = weights.Base(work_id);
+  auto left_weight = weights.Left(work_id);
+  auto right_weight = weights.Right(work_id);
   double2 hess{0.0, 0.0};
   auto targets = shared.Targets();
   for (bst_target_t t = threadIdx.x; t < targets; t += kBlockThreads) {
     auto const &rounding = shared.roundings[t];
     auto parent = rounding.ToFloatingPoint(input.parent_sum[t]);
-    base_weight[t] = evaluator.CalcWeight(nidx, t, shared.param, parent);
+    base_weight[t] = evaluator.CalcWeight(work_id, t, shared.param, parent);
     if (child_sum.empty()) {
       // A node without a split keeps its total Hessian in left_hess.
       hess.x += parent.GetHess();
@@ -423,7 +422,8 @@ __device__ void SetNodeWeights(EvaluateSplitInputs const &input,
     auto sibling = rounding.ToFloatingPoint(input.parent_sum[t] - sum);
     auto const &left = entry->split.dir == kRightDir ? child : sibling;
     auto const &right = entry->split.dir == kRightDir ? sibling : child;
-    auto [lw, rw] = evaluator.CalcSplitWeights(shared.param, nidx, entry->findex, t, left, right);
+    auto [lw, rw] =
+        evaluator.CalcSplitWeights(shared.param, work_id, entry->findex, t, left, right);
     left_weight[t] = lw;
     right_weight[t] = rw;
     hess.x += left.GetHess();
@@ -449,20 +449,22 @@ __global__ __launch_bounds__(kBlockThreads) void FinalizeSplitsKernel(
     common::Span<bst_bin_t const> d_sorted_idx, TreeEvaluator::SplitEvaluator<EvalParam> evaluator,
     common::Span<DeviceSplitCandidate const> d_splits, GPUHistEvaluator::NodeWeightBuffer d_weights,
     common::Span<GradientPairInt64> d_split_sums, common::Span<CatWordT> d_split_cats,
-    common::Span<GPUExpandEntry> out_splits) {
+    bst_node_t first_child_work_id, common::Span<GPUExpandEntry> out_splits) {
   std::size_t nidx_in_set = blockIdx.x;
   auto const &input = d_inputs[nidx_in_set];
   auto n_features = shared.max_active_feature;
   auto node_splits = d_splits.subspan(nidx_in_set * n_features, n_features);
   auto best = BestSplitIndex<kBlockThreads>(node_splits);
-  GPUExpandEntry entry{input.nidx, input.depth};
+  GPUExpandEntry entry{input.work_id, input.depth};
+  entry.left_work_id = first_child_work_id + 2 * nidx_in_set;
   common::Span<GradientPairInt64> split_sum;
   if (best < node_splits.size() && node_splits[best].bin >= 0) {
     auto const split = node_splits[best];
     auto fidx = input.feature_set[best];
     auto begin = static_cast<bst_bin_t>(shared.feature_segments[fidx]);
     auto n_targets = shared.Targets();
-    split_sum = d_split_sums.subspan(static_cast<std::size_t>(input.nidx) * n_targets, n_targets);
+    split_sum =
+        d_split_sums.subspan(static_cast<std::size_t>(input.work_id) * n_targets, n_targets);
     common::Span<bst_bin_t const> node_sorted_idx;
     if (split.kind == SplitKind::kPartition) {
       auto n_bins = shared.n_total_bins_per_target;
@@ -526,11 +528,15 @@ void GPUHistEvaluator::EvaluateSplits(Context const *ctx,
                                              dh::ToSpan(this->scan_sums_), dh::ToSpan(d_splits));
 
   // Find the best split for each node, then calculate and persist weights and categories.
+  // Reserve a pair per result independently of the order in which the driver accepts it.
+  CHECK_LE(out_splits.size(),
+           static_cast<std::size_t>((std::numeric_limits<bst_node_t>::max() - next_work_id_) / 2));
   constexpr std::int32_t kFinalizeThreads = 256;
   dh::LaunchKernel{n_nodes, kFinalizeThreads, 0, ctx->CUDACtx()->Stream()}(  // NOLINT
       FinalizeSplitsKernel<kFinalizeThreads>, d_inputs, shared_inputs, d_sorted_idx, evaluator,
       dh::ToSpan(d_splits), this->GetNodeWeights(), dh::ToSpan(this->split_sums_),
-      dh::ToSpan(this->split_cats_), out_splits);
+      dh::ToSpan(this->split_cats_), next_work_id_, out_splits);
+  next_work_id_ += 2 * out_splits.size();
   interaction_constraints_.Update(ctx, d_inputs, out_splits, max_nidx);
 }
 
@@ -555,7 +561,7 @@ void GPUHistEvaluator::CopyToHost(Context const *ctx, bst_node_t first_nidx, bst
   copy(this->split_cats_, &this->h_split_cats_, this->node_cat_storage_size_);
 }
 
-void GPUHistEvaluator::ApplyTreeSplit(Context const *ctx, RegTree const *p_tree,
+void GPUHistEvaluator::ApplyTreeSplit(Context const *ctx,
                                       common::Span<GPUExpandEntry const> h_candidates) {
   xgboost_NVTX_FN_RANGE();
   CHECK(!h_candidates.empty());
@@ -563,9 +569,9 @@ void GPUHistEvaluator::ApplyTreeSplit(Context const *ctx, RegTree const *p_tree,
   bst_node_t max_nidx{0};
   for (std::size_t i = 0; i < h_candidates.size(); ++i) {
     auto const &c = h_candidates[i];
-    h_splits[i] = {c.nidx, p_tree->LeftChild(c.nidx), p_tree->RightChild(c.nidx),
-                   static_cast<bst_feature_t>(c.findex), c.split.dir};
-    max_nidx = std::max({max_nidx, h_splits[i].left_nidx, h_splits[i].right_nidx});
+    h_splits[i] = {c.work_id, c.left_work_id, c.RightWorkId(), static_cast<bst_feature_t>(c.findex),
+                   c.split.dir};
+    max_nidx = std::max({max_nidx, h_splits[i].left_work_id, h_splits[i].right_work_id});
   }
   this->d_splits_.resize(h_splits.size());
   dh::safe_cuda(cudaMemcpyAsync(this->d_splits_.data(), h_splits.data(), h_splits.size_bytes(),
@@ -576,12 +582,12 @@ void GPUHistEvaluator::ApplyTreeSplit(Context const *ctx, RegTree const *p_tree,
   this->tree_evaluator_->AddSplits(d_splits.size(), max_nidx,
                                    [=] XGBOOST_DEVICE(std::size_t i, bst_target_t t) {
                                      auto const &s = d_splits[i];
-                                     return TreeEvaluator::SplitBounds{s.nidx,
-                                                                       s.left_nidx,
-                                                                       s.right_nidx,
+                                     return TreeEvaluator::SplitBounds{s.work_id,
+                                                                       s.left_work_id,
+                                                                       s.right_work_id,
                                                                        s.fidx,
-                                                                       weights.Left(s.nidx)[t],
-                                                                       weights.Right(s.nidx)[t]};
+                                                                       weights.Left(s.work_id)[t],
+                                                                       weights.Right(s.work_id)[t]};
                                    });
 
   // Assign the child node sums for the next evaluation.
@@ -593,10 +599,10 @@ void GPUHistEvaluator::ApplyTreeSplit(Context const *ctx, RegTree const *p_tree,
               [=] XGBOOST_DEVICE(std::size_t i) {
                 auto const &s = d_splits[i / n_targets];
                 auto t = i % n_targets;
-                auto parent = node_sums[s.nidx * n_targets + t];
-                auto child = split_sums[s.nidx * n_targets + t];
-                auto non_missing = s.dir == kRightDir ? s.left_nidx : s.right_nidx;
-                auto missing = s.dir == kRightDir ? s.right_nidx : s.left_nidx;
+                auto parent = node_sums[s.work_id * n_targets + t];
+                auto child = split_sums[s.work_id * n_targets + t];
+                auto non_missing = s.dir == kRightDir ? s.left_work_id : s.right_work_id;
+                auto missing = s.dir == kRightDir ? s.right_work_id : s.left_work_id;
                 node_sums[non_missing * n_targets + t] = child;
                 node_sums[missing * n_targets + t] = parent - child;
               });

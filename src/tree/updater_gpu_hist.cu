@@ -157,12 +157,11 @@ struct GPUHistMakerDevice {
     this->monitor.Stop(__func__);
   }
 
-  void EvaluateSplits(DMatrix const* p_fmat, RegTree const& tree,
-                      std::vector<GPUExpandEntry> const& candidates,
+  void EvaluateSplits(DMatrix const* p_fmat, std::vector<GPUExpandEntry> const& candidates,
                       common::Span<GPUExpandEntry> h_out) {
     cuda_impl::EvaluateSplits(this->ctx_, p_fmat, *this->cuts_, *this->quantiser, this->param,
                               this->column_sampler_.get(), &this->histogram_,
-                              this->evaluator_.get(), tree, candidates, h_out);
+                              this->evaluator_.get(), true, candidates, h_out);
   }
 
   // Build histograms for all the nodes in one kernel launch.
@@ -230,7 +229,7 @@ struct GPUHistMakerDevice {
     bst_idx_t n_samples = 0;
     for (auto const& c : candidates) {
       for (auto const& part : this->partitioners_) {
-        n_samples += part->GetRows(c.nidx).size();
+        n_samples += part->GetRows(c.work_id).size();
       }
     }
     // avoid copy if the kernel is small.
@@ -240,7 +239,7 @@ struct GPUHistMakerDevice {
   // Update position and build histogram. We merge these two functions for external
   // memory, where we want to bundle as many computation as possible for each data read.
   void PartitionAndBuildHist(DMatrix* p_fmat, common::Span<GPUExpandEntry const> expand_set,
-                             common::Span<GPUExpandEntry const> candidates, RegTree const* p_tree) {
+                             common::Span<GPUExpandEntry const> candidates) {
     if (expand_set.empty()) {
       return;
     }
@@ -256,7 +255,7 @@ struct GPUHistMakerDevice {
     auto partitions = is_single_block ? candidates : expand_set;
 
     // Prepare for build hist
-    auto hist_nodes = cuda_impl::AssignNodes(*p_tree, candidates);
+    auto hist_nodes = cuda_impl::AssignNodes(candidates);
     auto prefetch_copy = !hist_nodes.build.empty() && this->NeedCopy(p_fmat, candidates);
 
     this->histogram_.AllocateChildren(ctx_, hist_nodes.parents, hist_nodes.build,
@@ -273,7 +272,7 @@ struct GPUHistMakerDevice {
 
         // Partition rows.
         monitor.Start("UpdatePositionBatch");
-        partitioners_.At(k)->UpdatePositionBatch(ctx_, *p_tree, partitions, go_left);
+        partitioners_.At(k)->UpdatePositionBatch(ctx_, partitions, go_left);
         monitor.Stop("UpdatePositionBatch");
 
         // Build histograms.
@@ -316,6 +315,7 @@ struct GPUHistMakerDevice {
   // instances to their final leaf. This information is used later to update the
   // prediction cache
   void FinalisePosition(DMatrix* p_fmat, RegTree const* p_tree,
+                        common::Span<bst_node_t const> work_to_node,
                         HostDeviceVector<bst_node_t>* p_out_position) {
     xgboost_NVTX_FN_RANGE();
 
@@ -332,7 +332,7 @@ struct GPUHistMakerDevice {
         auto base_ridx = batch_ptr_[k];
         auto n_samples = batch_ptr_.at(k + 1) - base_ridx;
         part->FinalisePosition(ctx_, d_out_position.subspan(base_ridx, n_samples), base_ridx,
-                               cuda_impl::EncodeOp{gpair});
+                               cuda_impl::EncodeOp{gpair}, work_to_node);
       }
       return;
     }
@@ -355,17 +355,19 @@ struct GPUHistMakerDevice {
                                                                     dh::ToSpan(segments),
                                                                     dh::ToSpan(categories),
                                                                     {d_matrix},
-                                                                    cuda_impl::EncodeOp{gpair}});
+                                                                    cuda_impl::EncodeOp{gpair}},
+            work_to_node);
       });
     }
   }
 
-  void ApplySplit(std::vector<GPUExpandEntry> const& candidates, RegTree* p_tree) {
+  void ApplySplit(std::vector<GPUExpandEntry> const& candidates,
+                  std::vector<bst_node_t>* work_to_node, RegTree* p_tree) {
     auto weights = this->evaluator_->GetHostNodeWeights();
     for (auto const& candidate : candidates) {
       // Sanity check - have we created a leaf with no training instances?
       if (!collective::IsDistributed() && partitioners_.Size() == 1) {
-        CHECK(partitioners_.Front()->GetRows(candidate.nidx).size() > 0)
+        CHECK(partitioners_.Front()->GetRows(candidate.work_id).size() > 0)
             << "No training instances in this leaf!";
       }
 
@@ -374,7 +376,7 @@ struct GPUHistMakerDevice {
       if (split.IsCategorical()) {
         // should be set to nan in evaluation split.
         CHECK(common::CheckNAN(candidate.fvalue));
-        cat_bits = this->evaluator_->GetHostCategories()[candidate.nidx];
+        cat_bits = this->evaluator_->GetHostCategories()[candidate.work_id];
         auto n_words =
             common::CatBitField::ComputeStorageSize(cuts_->FeatureBins(candidate.findex));
         CHECK_LE(n_words, cat_bits.size());
@@ -382,16 +384,18 @@ struct GPUHistMakerDevice {
       } else {
         CHECK(!common::CheckNAN(candidate.fvalue));
       }
-      auto nidx = candidate.nidx;
+      auto work_id = candidate.work_id;
       p_tree->Expand(
-          {SplitInfo{nidx, static_cast<bst_feature_t>(candidate.findex), candidate.fvalue,
-                     split.dir == kLeftDir, cat_bits},
-           {weights.Base(nidx)[0], static_cast<float>(candidate.left_hess + candidate.right_hess)},
-           {weights.Left(nidx)[0], static_cast<float>(candidate.left_hess)},
-           {weights.Right(nidx)[0], static_cast<float>(candidate.right_hess)},
+          {SplitInfo{work_to_node->at(work_id), static_cast<bst_feature_t>(candidate.findex),
+                     candidate.fvalue, split.dir == kLeftDir, cat_bits},
+           {weights.Base(work_id)[0],
+            static_cast<float>(candidate.left_hess + candidate.right_hess)},
+           {weights.Left(work_id)[0], static_cast<float>(candidate.left_hess)},
+           {weights.Right(work_id)[0], static_cast<float>(candidate.right_hess)},
            split.loss_chg});
+      cuda_impl::MapChildren(*p_tree, candidate, work_to_node);
     }
-    this->evaluator_->ApplyTreeSplit(ctx_, p_tree, candidates);
+    this->evaluator_->ApplyTreeSplit(ctx_, candidates);
   }
 
   GPUExpandEntry InitRoot(DMatrix* p_fmat, RegTree* p_tree) {
@@ -411,7 +415,7 @@ struct GPUHistMakerDevice {
 
     // Generate first split
     auto entry = this->pinned.GetSpan<GPUExpandEntry>(1);
-    this->EvaluateSplits(p_fmat, *p_tree, {}, entry);
+    this->EvaluateSplits(p_fmat, {}, entry);
     auto weight = this->evaluator_->GetHostNodeWeights().Base(kRootNIdx)[0];
     p_tree->SetRoot(weight, static_cast<float>(entry[0].left_hess + entry[0].right_hess));
 
@@ -424,6 +428,7 @@ struct GPUHistMakerDevice {
     Driver<GPUExpandEntry> driver{param, 1, 1, cuda_impl::kMaxNodeBatchSize};
 
     this->Reset(gpair_all, p_fmat);
+    std::vector<bst_node_t> work_to_node{RegTree::kRoot};
     driver.Push({this->InitRoot(p_fmat, p_tree)});
 
     while (true) {
@@ -431,11 +436,11 @@ struct GPUHistMakerDevice {
       if (accepted.empty()) {
         break;
       }
-      this->ApplySplit(accepted, p_tree);
+      this->ApplySplit(accepted, &work_to_node, p_tree);
       auto new_candidates = pinned.GetSpan(evaluate.size() * 2, GPUExpandEntry{});
-      this->PartitionAndBuildHist(p_fmat, accepted, evaluate, p_tree);
+      this->PartitionAndBuildHist(p_fmat, accepted, evaluate);
 
-      this->EvaluateSplits(p_fmat, *p_tree, evaluate, new_candidates);
+      this->EvaluateSplits(p_fmat, evaluate, new_candidates);
 
       driver.Push(new_candidates.begin(), new_candidates.end());
     }
@@ -447,7 +452,7 @@ struct GPUHistMakerDevice {
     if (p_fmat->SingleColBlock()) {
       CHECK_GE(p_tree->NumNodes(), this->partitioners_.Front()->GetNumNodes());
     }
-    this->FinalisePosition(p_fmat, p_tree, p_out_position);
+    this->FinalisePosition(p_fmat, p_tree, work_to_node, p_out_position);
     p_tree->FinalizeLeaves(param.learning_rate);
   }
 };

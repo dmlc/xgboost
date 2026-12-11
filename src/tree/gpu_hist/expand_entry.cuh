@@ -47,10 +47,10 @@ static_assert(sizeof(DeviceSplitCandidate) == 16);
 
 /**
  * @brief Split entry for both scalar and vector leaves. Node weights and gradient sums are
- *        stored in the evaluator, indexed by the node ID.
+ *        stored in the evaluator, indexed by work ID.
  */
 struct GPUExpandEntry {
-  bst_node_t nidx{0};
+  bst_node_t work_id{0};
   bst_node_t depth{0};
   DeviceSplitCandidate split{};
   // Sum of hessians across all targets for the left and right children.
@@ -60,9 +60,14 @@ struct GPUExpandEntry {
   // Cut value for numerical splits, NaN for categorical splits.
   float fvalue{0};
 
+  // Reserved during split evaluation, before the entry enters the queue.
+  bst_node_t left_work_id{-1};
+  [[nodiscard]] XGBOOST_DEVICE bst_node_t RightWorkId() const { return left_work_id + 1; }
+
   [[nodiscard]] std::pair<double, double> ChildHessians() const { return {left_hess, right_hess}; }
   [[nodiscard]] float GetLossChange() const { return split.loss_chg; }
-  [[nodiscard]] bst_node_t GetNodeId() const { return nidx; }
+  // Child pairs are reserved in evaluation order, preserving the queue tie-break on creation time.
+  [[nodiscard]] bst_node_t GetQueueOrder() const { return left_work_id; }
 };
 }  // namespace xgboost::tree
 
