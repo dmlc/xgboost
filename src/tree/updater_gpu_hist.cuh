@@ -9,7 +9,7 @@
 #include <algorithm>    // for copy_if, minmax_element, transform
 #include <limits>       // for numeric_limits
 #include <memory>       // for shared_ptr, unique_ptr
-#include <type_traits>  // for is_trivially_copyable_v
+#include <type_traits>  // for remove_reference_t
 #include <vector>       // for vector
 
 #include "../collective/aggregator.h"        // for GlobalSum
@@ -60,12 +60,28 @@ inline BatchParam ApproxBatch(TrainParam const& p, common::Span<float const> hes
   return batch;
 }
 
-template <typename GoLeftOp>
-struct GoLeftWrapperOp {
-  GoLeftOp go_left;
-  template <typename NodeSplitData>
-  __device__ bool operator()(RowIndexT ridx, const NodeSplitData& data) const {
-    return go_left(ridx, data);
+template <typename Accessor>
+struct GoLeftOp {
+  Accessor matrix;
+  GPUHistEvaluator::CategoryStorage node_categories{};
+
+  __device__ bool operator()(RowIndexT row, bst_feature_t feature, float threshold,
+                             bool default_left,
+                             common::Span<CatWordT const> categories) const {
+    float value = matrix.GetFvalue(row, feature);
+    if (isnan(value)) {
+      return default_left;
+    }
+    if (!categories.empty()) {
+      return common::Decision(categories, value);
+    }
+    return value <= threshold;
+  }
+
+  __device__ bool operator()(RowIndexT row, GPUExpandEntry const& entry) const {
+    auto cats =
+        entry.split.IsCategorical() ? node_categories[entry.nidx] : common::Span<CatWordT const>{};
+    return (*this)(row, entry.findex, entry.fvalue, entry.split.dir == kLeftDir, cats);
   }
 };
 
@@ -88,7 +104,7 @@ struct HistogramNodes {
 };
 
 inline HistogramNodes AssignNodes(RegTree const& tree,
-                                  std::vector<GPUExpandEntry> const& candidates) {
+                                  common::Span<GPUExpandEntry const> candidates) {
   HistogramNodes nodes(candidates.size());
   for (std::size_t i = 0; i < candidates.size(); ++i) {
     auto const& e = candidates[i];
@@ -360,7 +376,7 @@ class MultiTargetHistMaker {
       common::Span<CatWordT const> cat_bits;
       if (candidate.split.IsCategorical()) {
         auto fidx = candidate.findex;
-        auto node_cats = this->evaluator_.GetNodeCats(candidate.nidx);
+        auto node_cats = this->evaluator_.GetCategories()[candidate.nidx];
         auto n_bins_feature = this->cuts_->FeatureBins(fidx);
         auto n_words = common::CatBitField::ComputeStorageSize(n_bins_feature);
         CHECK_LE(n_words, node_cats.size());
@@ -438,65 +454,6 @@ class MultiTargetHistMaker {
                            this->param_.learning_rate);
   }
 
-  struct NodeSplitData {
-    bst_feature_t fidx;
-    float fvalue;
-    bool default_left;
-    bool is_cat;
-    common::KCatBitField cats;
-  };
-  static_assert(std::is_trivially_copyable_v<NodeSplitData>);
-
-  struct PartitionNodes {
-    std::vector<bst_node_t> nidx;
-    std::vector<bst_node_t> left_nidx;
-    std::vector<bst_node_t> right_nidx;
-    std::vector<NodeSplitData> split_data;
-
-    explicit PartitionNodes(std::size_t n_candidates)
-        : nidx(n_candidates),
-          left_nidx(n_candidates),
-          right_nidx(n_candidates),
-          split_data(n_candidates) {}
-  };
-
-  PartitionNodes CreatePartitionNodes(RegTree const* p_tree,
-                                      std::vector<GPUExpandEntry> const& candidates) {
-    PartitionNodes nodes(candidates.size());
-    auto split_types = p_tree->GetSplitTypes(DeviceOrd::CPU());
-    for (std::size_t i = 0, n = candidates.size(); i < n; i++) {
-      auto const& e = candidates[i];
-      nodes.nidx.at(i) = e.nidx;
-      nodes.left_nidx[i] = p_tree->LeftChild(e.nidx);
-      nodes.right_nidx[i] = p_tree->RightChild(e.nidx);
-      // Look up the categories by node ID, as the entry may have waited in the loss-guide
-      // queue.
-      nodes.split_data[i] = NodeSplitData{
-          static_cast<bst_feature_t>(e.findex), e.fvalue, e.split.dir == kLeftDir,
-          e.split.IsCategorical(), common::KCatBitField{this->evaluator_.GetNodeCats(e.nidx)}};
-
-      CHECK_EQ(split_types[e.nidx] == FeatureType::kCategorical, e.split.IsCategorical());
-    }
-    return nodes;
-  }
-
-  // TODO(jiamingy): Merge this with the single target version.
-  template <typename Accessor>
-  struct GoLeftOp {
-    Accessor d_matrix;
-    __device__ bool operator()(RowIndexT ridx, NodeSplitData const& data) const {
-      float cut_value = d_matrix.GetFvalue(ridx, data.fidx);
-      // Missing value
-      if (isnan(cut_value)) {
-        return data.default_left;
-      }
-      if (data.is_cat) {
-        return common::Decision(data.cats.Bits(), cut_value);
-      }
-      return cut_value <= data.fvalue;
-    }
-  };
-
   void ReduceHist(DMatrix* p_fmat, HistogramNodes const& nodes) {
     if (nodes.parents.empty()) {
       return;
@@ -524,8 +481,8 @@ class MultiTargetHistMaker {
     }
   }
 
-  void PartitionAndBuildHist(DMatrix* p_fmat, std::vector<GPUExpandEntry> const& expand_set,
-                             std::vector<GPUExpandEntry> const& candidates, RegTree const* p_tree) {
+  void PartitionAndBuildHist(DMatrix* p_fmat, common::Span<GPUExpandEntry const> expand_set,
+                             common::Span<GPUExpandEntry const> candidates, RegTree const* p_tree) {
     if (expand_set.empty()) {
       return;
     }
@@ -535,9 +492,6 @@ class MultiTargetHistMaker {
     CHECK_LE(candidates.size(), expand_set.size());
     // TODO(jiamingy): Implement finalize partition using candidates instead of expand_set when
     // performing in-core training.
-
-    // Prepare for update partition
-    auto nodes = this->CreatePartitionNodes(p_tree, expand_set);
 
     auto hist_nodes = AssignNodes(*p_tree, candidates);
 
@@ -553,12 +507,10 @@ class MultiTargetHistMaker {
       page.Impl()->Visit(this->ctx_, {}, [&](auto&& d_acc) {
         using Acc = std::remove_reference_t<decltype(d_acc)>;
         using GoLeft = GoLeftOp<Acc>;
-        auto go_left = GoLeft{d_acc};
+        auto go_left = GoLeft{d_acc, evaluator_.GetCategories()};
 
         // Partition rows.
-        partitioners_.UpdatePositionBatch(this->ctx_, k, nodes.nidx, nodes.left_nidx,
-                                          nodes.right_nidx, nodes.split_data,
-                                          GoLeftWrapperOp<GoLeft>{go_left});
+        partitioners_.At(k)->UpdatePositionBatch(ctx_, *p_tree, expand_set, go_left);
 
         // Build histograms.
         if (!hist_nodes.build.empty()) {

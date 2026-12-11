@@ -192,7 +192,7 @@ class EvalHelper {
         r.right_sum.push_back(parent[t] - left);
       }
       if (split.IsCategorical()) {
-        r.cats = std::bitset<32>(evaluator.GetHostNodeCats(nidx)[0]);
+        r.cats = std::bitset<32>(evaluator.GetHostCategories()[nidx][0]);
       }
     }
     return results;
