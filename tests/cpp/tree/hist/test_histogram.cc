@@ -426,13 +426,14 @@ TEST(CPUHistogram, BuildHist) {
 }
 
 namespace {
-// Build the histogram of a node holding every other row, so the row-wise kernel prefetches,
-// with a mix of zero, zero-gradient and nonzero gradient pairs, and compare it against a
-// direct sum.
-void TestBuildHistZeroGradient(GHistIndexMatrix const &gmat, std::int32_t n_threads) {
+// Build the histogram of a node with a mix of zero, zero-gradient, zero-hessian and nonzero
+// gradient pairs, and compare it bit for bit against a direct sum. The node holds every other
+// row (so the row-wise kernel prefetches), or every row when `contiguous` is set.
+void TestBuildHistZeroGradient(GHistIndexMatrix const &gmat, std::int32_t n_threads,
+                               bool contiguous) {
   bst_idx_t n_rows = gmat.Size();
   std::vector<bst_idx_t> row_indices;
-  for (bst_idx_t i = 1; i < n_rows; i += 2) {
+  for (bst_idx_t i = contiguous ? 0 : 1; i < n_rows; i += contiguous ? 1 : 2) {
     row_indices.push_back(i);
   }
   std::vector<GradientPair> gpair(n_rows);
@@ -441,6 +442,8 @@ void TestBuildHistZeroGradient(GHistIndexMatrix const &gmat, std::int32_t n_thre
       gpair[i] = GradientPair{0.0f, 0.0f};
     } else if (i % 5 == 0) {
       gpair[i] = GradientPair{0.0f, 0.5f};
+    } else if (i % 11 == 0) {
+      gpair[i] = GradientPair{0.5f, 0.0f};
     } else {
       gpair[i] = GradientPair{0.1f + static_cast<float>(i % 7), 0.5f};
     }
@@ -463,8 +466,8 @@ void TestBuildHistZeroGradient(GHistIndexMatrix const &gmat, std::int32_t n_thre
     }
   }
   for (std::size_t i = 0; i < n_bins; ++i) {
-    ASSERT_NEAR(expected[i].GetGrad(), hist[i].GetGrad(), 1e-6);
-    ASSERT_NEAR(expected[i].GetHess(), hist[i].GetHess(), 1e-6);
+    ASSERT_EQ(expected[i].GetGrad(), hist[i].GetGrad());
+    ASSERT_EQ(expected[i].GetHess(), hist[i].GetHess());
   }
 }
 }  // namespace
@@ -476,7 +479,7 @@ TEST(CPUHistogram, BuildHistZeroGradient) {
     auto p_fmat = RandomDataGenerator(2048, 32, sparsity).Seed(3).GenerateDMatrix();
     auto const &gmat = *(p_fmat->GetBatches<GHistIndexMatrix>(&ctx, {16, 0.5}).begin());
     ASSERT_EQ(gmat.IsDense(), sparsity == 0.0f);
-    TestBuildHistZeroGradient(gmat, 1);
+    TestBuildHistZeroGradient(gmat, 1, false);
   }
 }
 
@@ -498,16 +501,14 @@ TEST(CPUHistogram, BuildSparseHistByBlocksZeroGradient) {
 
   auto p_fmat = RandomDataGenerator(2048, n_features, 0.2).Seed(3).GenerateDMatrix();
   auto const &gmat = *(p_fmat->GetBatches<GHistIndexMatrix>(&ctx, {kMaxBins, 0.5}).begin());
-  // Mirror both checks of `BuildSparseHistByBlocks` (32-column blocks), for the odd rows.
+  // Mirror both checks of `BuildSparseHistByBlocks` (32-column blocks). The node is contiguous,
+  // so all its rows go through a single call and the checks below see the same rows.
   std::size_t n_bins = gmat.cut.Ptrs().back();
   ASSERT_GT(2 * sizeof(double) * n_bins, usable_cache);
-  std::size_t nnz = 0, n_rows = 0;
-  for (bst_idx_t rid = 1; rid < gmat.Size(); rid += 2, ++n_rows) {
-    nnz += gmat.row_ptr[rid + 1] - gmat.row_ptr[rid];
-  }
-  ASSERT_GT(nnz, 2 * (n_rows * ((n_features + 31) / 32) + n_bins));
+  std::size_t nnz = gmat.row_ptr[gmat.Size()] - gmat.row_ptr[0];
+  ASSERT_GT(nnz, 2 * (gmat.Size() * ((n_features + 31) / 32) + n_bins));
 
-  TestBuildHistZeroGradient(gmat, kThreads);
+  TestBuildHistZeroGradient(gmat, kThreads, true);
 }
 
 namespace {

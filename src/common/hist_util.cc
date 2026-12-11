@@ -344,6 +344,7 @@ void RowsWiseBuildHistKernel(Span<GradientPair const> gpair, Span<bst_idx_t cons
                           // 2 FP values: gradient and hessian.
                           // So we need to multiply each row-index/bin-index by 2
                           // to work with gradient pairs as a singe row FP array
+  constexpr std::size_t kMinRowSizeToSkip = 5;
 
   for (std::size_t i = 0; i < size; ++i) {
     const size_t icol_start = kAnyMissing ? get_row_ptr(rid[i]) : get_rid(rid[i]) * n_features;
@@ -360,25 +361,19 @@ void RowsWiseBuildHistKernel(Span<GradientPair const> gpair, Span<bst_idx_t cons
                                            ? get_row_ptr(rid[i + Prefetch::kPrefetchOffset] + 1)
                                            : icol_start_prefetch + n_features;
 
-      // A row with a zero gradient pair is skipped below, so don't fetch its bin indices. Its
-      // gradient pair is prefetched kPrefetchOffset rows before this read.
-      auto const *p_gh_prefetch = p_gpair + two * rid[i + Prefetch::kPrefetchOffset];
-      if (p_gh_prefetch[0] != 0.0f || p_gh_prefetch[1] != 0.0f) {
-        for (size_t j = icol_start_prefetch; j < icol_end_prefetch;
-             j += Prefetch::GetPrefetchStep<uint32_t>()) {
-          PREFETCH_READ_T0(gradient_index + j);
-        }
-      }
-      if (i + 2 * Prefetch::kPrefetchOffset < size) {
-        PREFETCH_READ_T0(p_gpair + two * rid[i + 2 * Prefetch::kPrefetchOffset]);
+      PREFETCH_READ_T0(p_gpair + two * rid[i + Prefetch::kPrefetchOffset]);
+      for (size_t j = icol_start_prefetch; j < icol_end_prefetch;
+           j += Prefetch::GetPrefetchStep<uint32_t>()) {
+        PREFETCH_READ_T0(gradient_index + j);
       }
     }
     const BinIdxType *gr_index_local = gradient_index + icol_start;
 
     // The trick with pgh_t buffer helps the compiler to generate faster binary.
     const float pgh_t[] = {p_gpair[idx_gh], p_gpair[idx_gh + 1]};
-    // A zero gradient pair (e.g. a row left out by `subsample`) adds nothing to any bin.
-    if (pgh_t[0] == 0.0f && pgh_t[1] == 0.0f) {
+    // A zero gradient pair (e.g. a row left out by `subsample`) adds nothing to any bin. Very
+    // short rows are not skipped: a mispredicted branch costs more than their few additions.
+    if (row_size >= kMinRowSizeToSkip && pgh_t[0] == 0.0f && pgh_t[1] == 0.0f) {
       continue;
     }
     for (size_t j = 0; j < row_size; ++j) {
