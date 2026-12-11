@@ -40,58 +40,110 @@ Training with the Pairwise Objective
 
 Notice that the samples are sorted based on their query index in a non-decreasing order. In the above example, the first three samples belong to the first query and the next four samples belong to the second. For the sake of simplicity, we will use a synthetic binary learning-to-rank dataset in the following code snippets, with binary labels representing whether the result is relevant or not, and randomly assign the query group index to each sample. For an example that uses a real world dataset, please see :ref:`sphx_glr_python_examples_learning_to_rank.py`.
 
-.. code-block:: python
+.. tabs::
 
-  from sklearn.datasets import make_classification
-  import numpy as np
+  .. code-tab:: py
 
-  import xgboost as xgb
+    from sklearn.datasets import make_classification
+    import numpy as np
 
-  # Make a synthetic ranking dataset for demonstration
-  seed = 1994
-  X, y = make_classification(random_state=seed)
-  rng = np.random.default_rng(seed)
-  n_query_groups = 3
-  qid = rng.integers(0, n_query_groups, size=X.shape[0])
+    import xgboost as xgb
 
-  # Sort the inputs based on query index
-  sorted_idx = np.argsort(qid)
-  X = X[sorted_idx, :]
-  y = y[sorted_idx]
-  qid = qid[sorted_idx]
+    seed = 1994
+    X, y = make_classification(random_state=seed)
+    rng = np.random.default_rng(seed)
+    n_query_groups = 3
+    qid = rng.integers(0, n_query_groups, size=X.shape[0])
 
-The simplest way to train a ranking model is by using the scikit-learn estimator interface. Continuing the previous snippet, we can train a simple ranking model without tuning:
+    # Sort the inputs based on query index.
+    sorted_idx = np.argsort(qid)
+    X = X[sorted_idx, :]
+    y = y[sorted_idx]
+    qid = qid[sorted_idx]
 
-.. code-block:: python
+  .. code-tab:: r R
 
-  ranker = xgb.XGBRanker(tree_method="hist", lambdarank_num_pair_per_sample=8, objective="rank:ndcg", lambdarank_pair_method="topk")
-  ranker.fit(X, y, qid=qid)
+    library(xgboost)
 
-Please note that, as of writing, there's no learning-to-rank interface in scikit-learn. As a result, the :py:class:`xgboost.XGBRanker` class does not fully conform the scikit-learn estimator guideline and can not be directly used with some of its utility functions. For instances, the ``auc_score`` and ``ndcg_score`` in scikit-learn don't consider query group information nor the pairwise loss. Most of the metrics are implemented as part of XGBoost, but to use scikit-learn utilities like :py:func:`sklearn.model_selection.cross_validation`, we need to make some adjustments in order to pass the ``qid`` as an additional parameter for :py:meth:`xgboost.XGBRanker.score`. Given a data frame ``X`` (either pandas or cuDF), add the column ``qid`` as follows:
+    set.seed(1994)
+    n_samples <- 100L
+    n_query_groups <- 3L
+    x <- matrix(rnorm(n_samples * 4L), nrow = n_samples)
+    y <- as.integer(x[, 1L] + 0.5 * x[, 2L] > 0)
+    qid <- sample.int(n_query_groups, n_samples, replace = TRUE) - 1L
+
+    # Sort the inputs based on query index.
+    sorted_idx <- order(qid)
+    x <- x[sorted_idx, , drop = FALSE]
+    y <- y[sorted_idx]
+    qid <- qid[sorted_idx]
+
+Pass the sorted query IDs alongside the training data. In Python, use ``XGBRanker.fit()``.
+In R, pass ``qid`` to ``xgb.DMatrix()`` and train with ``xgb.train()``.
+
+.. tabs::
+
+  .. code-tab:: py
+
+    ranker = xgb.XGBRanker(
+        tree_method="hist",
+        objective="rank:ndcg",
+        lambdarank_num_pair_per_sample=8,
+        lambdarank_pair_method="topk",
+    )
+    ranker.fit(X, y, qid=qid)
+
+  .. code-tab:: r R
+
+    dtrain <- xgb.DMatrix(x, label = y, qid = qid)
+    params <- xgb.params(
+      tree_method = "hist",
+      objective = "rank:ndcg",
+      lambdarank_num_pair_per_sample = 8L,
+      lambdarank_pair_method = "topk"
+    )
+    ranker <- xgb.train(params, dtrain, nrounds = 100L, verbose = 0)
+
+The models use ``LambdaMART`` with the ``NDCG@8`` metric. The ranker predicts a relevance
+score for each row. Sort rows by descending score within each query group:
+
+.. tabs::
+
+  .. code-tab:: py
+
+    scores = ranker.predict(X)
+    ranked_rows = np.lexsort((-scores, qid))
+    ranked_scores = scores[ranked_rows]
+
+  .. code-tab:: r R
+
+    scores <- predict(ranker, dtrain)
+    ranked_rows <- order(qid, -scores)
+    ranked_scores <- scores[ranked_rows]
+
+Cross-validation with scikit-learn
+==================================
+
+To use :py:func:`sklearn.model_selection.cross_val_score` with
+:py:class:`xgboost.XGBRanker`, add a ``qid`` column to a pandas or cuDF data frame.
+The ranker uses that column to group rows when computing its score. Pass the query IDs
+as ``groups`` to the cross-validator as well, so all results for a query stay in the same
+fold. This example uses one fold per query group.
 
 .. code-block:: python
 
   import pandas as pd
 
-  # `X`, `qid`, and `y` are from the previous snippet, they are all sorted by the `sorted_idx`.
+  # X, qid, and y are already sorted by query ID.
   df = pd.DataFrame(X, columns=[str(i) for i in range(X.shape[1])])
   df["qid"] = qid
 
   ranker.fit(df, y)  # No need to pass qid as a separate argument
 
   from sklearn.model_selection import StratifiedGroupKFold, cross_val_score
-  # Works with cv in scikit-learn, along with HPO utilities like GridSearchCV
-  kfold = StratifiedGroupKFold(shuffle=False)
+  # The number of folds cannot exceed the number of query groups.
+  kfold = StratifiedGroupKFold(n_splits=n_query_groups)
   cross_val_score(ranker, df, y, cv=kfold, groups=df.qid)
-
-The above snippets build a model using ``LambdaMART`` with the ``NDCG@8`` metric. The outputs of a ranker are relevance scores:
-
-.. code-block:: python
-
-  scores = ranker.predict(X)
-  sorted_idx = np.argsort(scores)[::-1]
-  # Sort the relevance scores from most relevant to least relevant
-  scores = scores[sorted_idx]
 
 
 *************
