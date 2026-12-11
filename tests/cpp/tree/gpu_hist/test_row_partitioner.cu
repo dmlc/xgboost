@@ -22,17 +22,16 @@
 #include "../../helpers.h"                 // for RandomDataGenerator
 
 namespace xgboost::tree {
-auto MakeSplit(RegTree* tree, bst_node_t parent) {
-  tree->Expand({{parent, 0, 0.0f, true}, {}, {}, {}, 0.0f});
+auto MakeSplit(bst_node_t parent, bst_node_t left) {
   GPUExpandEntry entry;
-  entry.nidx = parent;
+  entry.work_id = parent;
+  entry.left_work_id = left;
   return entry;
 }
 
 void TestUpdatePositionBatch() {
   const int kNumRows = 10;
   auto ctx = MakeCUDACtx(0);
-  RegTree tree;
   RowPartitioner rp;
   rp.Reset(&ctx, kNumRows, 0);
   auto rows = rp.GetRowsHost(0);
@@ -43,42 +42,78 @@ void TestUpdatePositionBatch() {
   // Send the first five training instances to the right node
   // and the second 5 to the left node
   rp.UpdatePositionBatch(
-      &ctx, tree, std::vector{MakeSplit(&tree, 0)},
+      &ctx, std::vector{MakeSplit(0, 3)},
       [=] __device__(RowPartitioner::RowIndexT ridx, GPUExpandEntry const&) { return ridx > 4; });
-  rows = rp.GetRowsHost(1);
+  rows = rp.GetRowsHost(3);
   for (auto r : rows) {
     EXPECT_GT(r, 4);
   }
-  rows = rp.GetRowsHost(2);
+  rows = rp.GetRowsHost(4);
   for (auto r : rows) {
     EXPECT_LT(r, 5);
   }
 
   // Split the left node again
   rp.UpdatePositionBatch(
-      &ctx, tree, std::vector{MakeSplit(&tree, 1)},
+      &ctx, std::vector{MakeSplit(3, 7)},
       [=] __device__(RowPartitioner::RowIndexT ridx, GPUExpandEntry const&) { return ridx < 7; });
-  EXPECT_EQ(rp.GetRows(3).size(), 2);
-  EXPECT_EQ(rp.GetRows(4).size(), 3);
+  EXPECT_EQ(rp.GetRows(7).size(), 2);
+  EXPECT_EQ(rp.GetRows(8).size(), 3);
 
-  // Regrow node 3 so RegTree reuses the child IDs in reverse order.
-  MakeSplit(&tree, 3);
-  tree.ChangeToLeaf(3, 0.0f);
-  std::vector splits{MakeSplit(&tree, 3)};
-  ASSERT_EQ(tree.LeftChild(3), 6);
-  ASSERT_EQ(tree.RightChild(3), 5);
-  // Send all rows of node 3 left, leaving node 5 empty.
+  // Reserved work IDs can be sparse and their order can differ from the committed tree.
   rp.UpdatePositionBatch(
-      &ctx, tree, splits,
+      &ctx, std::vector{MakeSplit(7, 11)},
       [=] __device__(RowPartitioner::RowIndexT, GPUExpandEntry const&) { return true; });
   // The leaves are in both buffers, and their segments aren't in node order.
   dh::device_vector<bst_node_t> position(kNumRows, -1);
-  rp.FinalisePosition(&ctx, dh::ToSpan(position), 0,
-                      [] XGBOOST_DEVICE(bst_idx_t, bst_node_t nidx) { return nidx; });
+  std::vector<bst_node_t> work_to_node{0, -1, -1, 1, 2, -1, -1, 3, 4, -1, -1, 6, 5};
+  rp.FinalisePosition(
+      &ctx, dh::ToSpan(position), 0, [] XGBOOST_DEVICE(bst_idx_t, bst_node_t nidx) { return nidx; },
+      work_to_node);
   std::vector<bst_node_t> h_position(position.size());
   thrust::copy(position.begin(), position.end(), h_position.begin());
   EXPECT_EQ(h_position, (std::vector<bst_node_t>{2, 2, 2, 2, 2, 6, 6, 4, 4, 4}));
 }
+
+void TestRemapWorkIds() {
+  auto ctx = MakeCUDACtx(0);
+  RowPartitioner part;
+  part.Reset(&ctx, 8, 0);
+  // Work IDs 1 and 2 were reserved but never materialized.
+  part.UpdatePositionBatch(&ctx, std::vector{MakeSplit(0, 3)},
+                           [] __device__(bst_idx_t row, GPUExpandEntry const&) { return row < 6; });
+  auto leaves = part.GetLeaves();
+  ASSERT_EQ(leaves.size(), 2);
+  EXPECT_EQ(leaves[0].work_id, 3);
+  EXPECT_EQ(leaves[1].work_id, 4);
+
+  std::vector<bst_node_t> model_ids{0, -1, -1, 1, 2};
+  // Prepare a split below work node 3 without committing it to the model.
+  part.UpdatePositionBatch(
+      &ctx, std::vector{MakeSplit(3, 5)},
+      [] __device__(bst_idx_t row, GPUExpandEntry const&) { return row % 2 == 0; });
+  // Split only one speculative child. It writes into the committed parent's buffer.
+  part.UpdatePositionBatch(
+      &ctx, std::vector{MakeSplit(5, 7)},
+      [] __device__(bst_idx_t row, GPUExpandEntry const&) { return row == 0; });
+  auto committed = part.GetLeaves(model_ids);
+  ASSERT_EQ(committed.size(), 2);
+  EXPECT_EQ(committed[0].work_id, 3);
+  EXPECT_EQ(committed[0].node.segment.Size(), 6);
+  EXPECT_EQ(committed[1].work_id, 4);
+  dh::device_vector<bst_node_t> positions(8, -1);
+  part.FinalisePosition(
+      &ctx, dh::ToSpan(positions), 0,
+      [] __device__(bst_idx_t, bst_node_t model_id) { return model_id; }, model_ids);
+  std::vector<bst_node_t> host(8);
+  thrust::copy(positions.begin(), positions.end(), host.begin());
+  EXPECT_EQ(host, (std::vector<bst_node_t>{1, 1, 1, 1, 1, 1, 2, 2}));
+  auto rows = part.GetRowsHost(3);
+  std::sort(rows.begin(), rows.end());
+  EXPECT_EQ(rows, (std::vector<RowPartitioner::RowIndexT>{0, 1, 2, 3, 4, 5}));
+}
+
+TEST(RowPartitioner, RemapWorkIds) { TestRemapWorkIds(); }
 
 TEST(RowPartitioner, Batch) { TestUpdatePositionBatch(); }
 
@@ -189,7 +224,7 @@ void GetSplit(RegTree* tree, float split_value, std::vector<GPUExpandEntry>* can
   CHECK(!tree->IsMultiTarget());
   tree->Expand(
       {{RegTree::kRoot, 0, split_value, true}, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, 0.0f});
-  candidates->front().nidx = 0;
+  candidates->front() = MakeSplit(0, 1);
   candidates->front().fvalue = split_value;
   candidates->front().findex = 0;
 }
@@ -237,11 +272,11 @@ void TestExternalMemory() {
     partitioners.emplace_back(std::make_unique<RowPartitioner>());
     partitioners.back()->Reset(&ctx, page.Size(), page.BaseRowId());
     page.Impl()->Visit(&ctx, {}, [&](auto&& acc) {
-      partitioners.back()->UpdatePositionBatch(&ctx, tree, candidates, LessThanOp{acc});
+      partitioners.back()->UpdatePositionBatch(&ctx, candidates, LessThanOp{acc});
     });
     partitioners.back()->FinalisePosition(
         &ctx, dh::ToSpan(position).subspan(page.BaseRowId(), page.Size()), page.BaseRowId(),
-        encode_op);
+        encode_op, std::vector<bst_node_t>{0, 1, 2});
   }
 
   bst_idx_t n_left{0};
@@ -266,8 +301,8 @@ void TestExternalMemory() {
   bst_idx_t n_checked = 0;
   for (auto const& partitioner : partitioners) {
     for (auto const& leaf : partitioner->GetLeaves()) {
-      for (auto ridx : partitioner->GetRowsHost(leaf.nidx)) {
-        ASSERT_EQ(SamplePosition::Decode(h_position.at(ridx)), leaf.nidx);
+      for (auto ridx : partitioner->GetRowsHost(leaf.work_id)) {
+        ASSERT_EQ(SamplePosition::Decode(h_position.at(ridx)), leaf.work_id);
         ASSERT_EQ(SamplePosition::IsValid(h_position[ridx]), ridx < n_rows / 2);
         ++n_checked;
       }
@@ -283,13 +318,12 @@ namespace {
 void TestEmptyNode(std::int32_t n_workers) {
   collective::TestDistributedGlobal(n_workers, [] {
     auto ctx = MakeCUDACtx(DistGpuIdx());
-    RegTree tree;
     RowPartitioner partitioner;
     bst_idx_t n_samples = (collective::GetRank() == 0) ? 0 : 1024;
     bst_idx_t base_rowid = 0;
     partitioner.Reset(&ctx, n_samples, base_rowid);
     partitioner.UpdatePositionBatch(
-        &ctx, tree, std::vector{MakeSplit(&tree, 0)},
+        &ctx, std::vector{MakeSplit(0, 1)},
         [] XGBOOST_DEVICE(bst_idx_t ridx, GPUExpandEntry const&) { return ridx < 3; });
     ASSERT_EQ(partitioner.GetNumNodes(), 3);
     if (collective::GetRank() == 0) {

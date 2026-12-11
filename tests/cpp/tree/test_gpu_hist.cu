@@ -146,6 +146,41 @@ TEST(GpuHist, ExternalMemory) {
   }
 }
 
+TEST(GpuHist, LossGuideLeafPositions) {
+  constexpr bst_idx_t kRows = 4096;
+  auto ctx = MakeCUDACtx(0);
+  for (auto batches : {1, 4}) {
+    auto data = RandomDataGenerator{kRows, 8, 0.0f}.Batches(batches).GenerateSparsePageDMatrix(
+        "temp", true);
+    ASSERT_EQ(data->SingleColBlock(), batches == 1);
+    auto gradients = GenerateRandomGradients(&ctx, kRows, 1);
+    TrainParam param;
+    param.UpdateAllowUnknown(
+        Args{{"grow_policy", "lossguide"}, {"max_leaves", "31"}, {"max_depth", "9"}});
+    ObjInfo task{ObjInfo::kRegression};
+    std::unique_ptr<TreeUpdater> updater{TreeUpdater::Create("grow_gpu_hist", &ctx, &task)};
+    updater->Configure({});
+    RegTree tree;
+    std::vector<HostDeviceVector<bst_node_t>> positions(1);
+    updater->Update(&param, &gradients, data.get(), positions, {&tree});
+    ASSERT_GT(tree.NumNodes(), 3);
+    auto output = positions.front().ConstHostSpan();
+    ASSERT_EQ(output.size(), kRows);
+    for (auto const& page : data->GetBatches<SparsePage>()) {
+      auto rows = page.GetView();
+      for (bst_idx_t i = 0; i < rows.Size(); ++i) {
+        auto id = RegTree::kRoot;
+        while (!tree[id].IsLeaf()) {
+          auto const& node = tree[id];
+          auto x = rows[i][node.SplitIndex()].fvalue;
+          id = x < node.SplitCond() ? node.LeftChild() : node.RightChild();
+        }
+        ASSERT_EQ(output[page.base_rowid + i], id);
+      }
+    }
+  }
+}
+
 TEST(GpuHist, ExternalMemoryWithSampling) {
   constexpr size_t kRows = 4096, kCols = 2;
   constexpr float kSubsample = 0.5;
