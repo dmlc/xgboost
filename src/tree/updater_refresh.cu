@@ -7,6 +7,7 @@
 
 #include "../common/cuda_context.cuh"          // for CUDAContext
 #include "../common/device_helpers.cuh"        // for LaunchN, ToSpan, CopyDeviceSpanToVector
+#include "../common/kernel.h"                   // for KernelRegistration
 #include "../predictor/gpu_data_accessor.cuh"  // for SparsePageView
 #include "../predictor/predict_fn.h"           // for GetNextNode
 #include "param.h"                             // for GradStats
@@ -15,11 +16,31 @@
 #include "updater_refresh.h"
 #include "xgboost/data.h"  // for DMatrix, SparsePage
 
-namespace xgboost::tree::cuda_impl {
-std::vector<GradStats> RefreshStats(Context const* ctx, DMatrix* p_fmat,
-                                    linalg::MatrixView<GradientPair const> gpair,
-                                    std::vector<RegTree*> const& trees,
-                                    common::Span<HostDeviceVector<bst_node_t>> out_position) {
+namespace xgboost::tree {
+namespace {
+// Inner node = sum of its children. Ids don't order them: pruned ids get reused.
+void FoldNode(RegTree* tree, bst_node_t nidx, GradStats* sums) {
+  if ((*tree)[nidx].IsLeaf()) {
+    return;
+  }
+  for (auto child : {(*tree)[nidx].LeftChild(), (*tree)[nidx].RightChild()}) {
+    FoldNode(tree, child, sums);
+    sums[nidx].Add(sums[child]);
+  }
+}
+void FoldLeaves(std::vector<RegTree*> const& trees, std::vector<GradStats>* p_sums) {
+  bst_node_t offset = 0;
+  for (auto tree : trees) {
+    FoldNode(tree, RegTree::kRoot, p_sums->data() + offset);
+    offset += tree->NumNodes();
+  }
+}
+
+std::vector<GradStats> RefreshStatsCUDA(Context const* ctx,
+                                        linalg::Matrix<GradientPair> const& in_gpair,
+                                        DMatrix* p_fmat, std::vector<RegTree*> const& trees,
+                                        common::Span<HostDeviceVector<bst_node_t>> out_position) {
+  auto gpair = in_gpair.View(ctx->Device());
   curt::SetDevice(ctx->Ordinal());
   auto n_trees = trees.size();
   auto n_rows = p_fmat->Info().num_row_;
@@ -70,6 +91,12 @@ std::vector<GradStats> RefreshStats(Context const* ctx, DMatrix* p_fmat,
 
   std::vector<GradStats> h_sums(n_nodes);
   dh::CopyDeviceSpanToVector(&h_sums, s_sums);
+  // The kernel only sums leaves, inner nodes follow from their children.
+  FoldLeaves(trees, &h_sums);
   return h_sums;
 }
-}  // namespace xgboost::tree::cuda_impl
+
+common::KernelRegistration<RefreshStatsKernel> const kRefreshStatsCUDA{DeviceOrd::kCUDA,
+                                                                       &RefreshStatsCUDA};
+}  // namespace
+}  // namespace xgboost::tree
