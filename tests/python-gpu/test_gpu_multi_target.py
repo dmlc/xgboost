@@ -1,6 +1,7 @@
 """Tests for the CUDA implementation of multi-target."""
 
 # pylint: disable=too-many-positional-arguments,missing-function-docstring
+import json
 from typing import Any, Callable, Dict, Optional
 
 import numpy as np
@@ -53,6 +54,33 @@ def test_multilabel(learning_rate: Optional[float]) -> None:
 @pytest.mark.parametrize("weighted", [True, False])
 def test_quantile_loss(weighted: bool) -> None:
     run_quantile_loss("cuda", weighted)
+
+
+def test_projected_leaf_storage_order() -> None:
+    rng = np.random.default_rng(42)
+    X = rng.normal(size=(512, 8))
+    y = X @ rng.normal(size=(8, 4))
+    booster = xgb.train(
+        {
+            "device": "cuda",
+            "tree_method": "hist",
+            "multi_strategy": "multi_output_tree",
+            "multi_projection_ratio": 0.5,
+            "grow_policy": "lossguide",
+            "max_leaves": 16,
+        },
+        xgb.DMatrix(X, y),
+        num_boost_round=1,
+    )
+    tree = json.loads(booster.save_raw(raw_format="json"))["learner"][
+        "gradient_booster"
+    ]["model"]["trees"][0]
+    # The right-child field of each leaf indexes its serialized vector of weights.
+    slots = [
+        r for l, r in zip(tree["left_children"], tree["right_children"]) if l == -1
+    ]
+    assert len(slots) == 16
+    assert slots == list(range(len(slots)))
 
 
 def test_expectile_loss() -> None:

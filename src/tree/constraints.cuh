@@ -6,10 +6,10 @@
 #ifndef XGBOOST_TREE_CONSTRAINTS_CUH_
 #define XGBOOST_TREE_CONSTRAINTS_CUH_
 
-#include <cstddef>    // for size_t
-#include <cstdint>    // for uint32_t
-#include <optional>   // for optional
-#include <string>     // for string
+#include <cstddef>   // for size_t
+#include <cstdint>   // for uint32_t
+#include <optional>  // for optional
+#include <string>    // for string
 
 #include "../common/bitfield.h"          // for LBitField64
 #include "../common/device_helpers.cuh"  // for LaunchKernel
@@ -33,8 +33,8 @@ struct NodeBitFields {
     return words.empty() || parent < 0 || (*this)[parent].Check(fidx);
   }
 
-  [[nodiscard]] XGBOOST_DEVICE LBitField64 operator[](bst_node_t nidx) const {
-    return LBitField64{words.subspan(nidx * words_per_node, words_per_node)};
+  [[nodiscard]] XGBOOST_DEVICE LBitField64 operator[](bst_node_t work_id) const {
+    return LBitField64{words.subspan(work_id * words_per_node, words_per_node)};
   }
 };
 
@@ -64,8 +64,6 @@ struct FeatureInteractionConstraintDevice {
     std::size_t n_multiprocessors;
     std::size_t max_groups_per_feature{0};
 
-    // Maximum number of nodes in the current tree.
-    bst_node_t n_nodes{0};
     // One fixed-width feature mask per node, stored consecutively on the device.
     dh::DeviceUVector<LBitField64::value_type> node_constraints;
     // One bit per interaction group per node. A set bit means the group contains every
@@ -91,7 +89,7 @@ struct FeatureInteractionConstraintDevice {
   void Reset(Context const* ctx, tree::TrainParam const& param, bst_feature_t n_features);
   // Store each winning node's outgoing mask for its children.
   void Update(Context const* ctx, common::Span<tree::EvaluateSplitInputs const> inputs,
-              common::Span<tree::GPUExpandEntry const> winners, bst_node_t max_nidx);
+              common::Span<tree::GPUExpandEntry const> winners, bst_node_t max_work_id);
 };
 
 }  // namespace xgboost
