@@ -375,7 +375,7 @@ struct GPUHistMakerDevice {
       if (split.IsCategorical()) {
         // should be set to nan in evaluation split.
         CHECK(common::CheckNAN(candidate.fvalue));
-        cat_bits = this->evaluator_->GetHostNodeCats(candidate.nidx);
+        cat_bits = this->evaluator_->GetHostCategories()[candidate.nidx];
         auto n_words =
             common::CatBitField::ComputeStorageSize(cuts_->FeatureBins(candidate.findex));
         CHECK_LE(n_words, cat_bits.size());
