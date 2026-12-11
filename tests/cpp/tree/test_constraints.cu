@@ -25,10 +25,10 @@ struct FConstraintWrapper : public FeatureInteractionConstraintDevice {
 
   void Split(Context const* ctx, bst_node_t parent, bst_node_t nidx, bst_feature_t fidx) {
     tree::EvaluateSplitInputs input{};
-    input.parent = parent;
-    input.nidx = nidx;
+    input.parent_work_id = parent;
+    input.work_id = nidx;
     tree::GPUExpandEntry winner{};
-    winner.nidx = nidx;
+    winner.work_id = nidx;
     winner.findex = fidx;
     winner.split.loss_chg = 1.0f;
     dh::device_vector<tree::EvaluateSplitInputs> inputs(1, input);

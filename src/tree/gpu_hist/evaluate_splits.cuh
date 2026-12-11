@@ -24,15 +24,13 @@
 #include "xgboost/context.h"                     // for Context
 #include "xgboost/span.h"                        // for Span
 
-namespace xgboost {
-class RegTree;
-
-namespace tree {
+namespace xgboost::tree {
 // Input for evaluation kernel for each tree node.
 struct EvaluateSplitInputs {
-  bst_node_t nidx;
+  bst_node_t work_id;
   bst_node_t depth;
-  bst_node_t parent;  // Node whose winning split defines the allowed features, or -1 at the root.
+  bst_node_t
+      parent_work_id;  // Node whose winning split defines the allowed features, or -1 at the root.
   // len == n_targets
   common::Span<GradientPairInt64 const> parent_sum;
   common::Span<bst_feature_t const> feature_set;
@@ -79,14 +77,14 @@ class GPUHistEvaluator {
  public:
   // Split applied to the tree, with the IDs of the new children.
   struct NodeSplit {
-    bst_node_t nidx;
-    bst_node_t left_nidx;
-    bst_node_t right_nidx;
+    bst_node_t work_id;
+    bst_node_t left_work_id;
+    bst_node_t right_work_id;
     bst_feature_t fidx;
     DefaultDirection dir;
   };
 
-  /** @brief Buffer to access node weights indexed by node id. */
+  /** @brief Buffer to access node weights indexed by work ID. */
   struct NodeWeightBuffer {
     // * 3 because of base, left, right weights per node.
     constexpr static std::size_t kWeightsPerNode = 3;
@@ -95,16 +93,16 @@ class GPUHistEvaluator {
     bst_target_t n_targets;
 
     // Get the base weight buffer for a node
-    [[nodiscard]] XGBOOST_DEVICE common::Span<float> Base(bst_node_t nidx) const {
-      return weights.subspan(nidx * n_targets * kWeightsPerNode, n_targets);
+    [[nodiscard]] XGBOOST_DEVICE common::Span<float> Base(bst_node_t work_id) const {
+      return weights.subspan(work_id * n_targets * kWeightsPerNode, n_targets);
     }
     // Get the left child weight buffer for a node
-    [[nodiscard]] XGBOOST_DEVICE common::Span<float> Left(bst_node_t nidx) const {
-      return weights.subspan(nidx * n_targets * kWeightsPerNode + n_targets, n_targets);
+    [[nodiscard]] XGBOOST_DEVICE common::Span<float> Left(bst_node_t work_id) const {
+      return weights.subspan(work_id * n_targets * kWeightsPerNode + n_targets, n_targets);
     }
     // Get the right child weight buffer for a node
-    [[nodiscard]] XGBOOST_DEVICE common::Span<float> Right(bst_node_t nidx) const {
-      return weights.subspan(nidx * n_targets * kWeightsPerNode + n_targets * 2, n_targets);
+    [[nodiscard]] XGBOOST_DEVICE common::Span<float> Right(bst_node_t work_id) const {
+      return weights.subspan(work_id * n_targets * kWeightsPerNode + n_targets * 2, n_targets);
     }
   };
 
@@ -113,23 +111,22 @@ class GPUHistEvaluator {
 
   [[nodiscard]] bst_target_t Targets() const { return this->tree_evaluator_->Targets(); }
 
+  bst_node_t next_work_id_{1};
   FeatureInteractionConstraintDevice interaction_constraints_;
   std::unique_ptr<TreeEvaluator> tree_evaluator_{nullptr};
   // The caller synchronizes the stream after ApplyTreeSplit before the buffers are reused.
   dh::PinnedMemory h_splits_;
   dh::CachingDeviceUVector<NodeSplit> d_splits_;
-  // Persistent buffer for node weights, indexed by node id.
+  // Persistent buffer for node weights, indexed by work ID.
   dh::DeviceUVector<float> node_weights_;
   // Evaluation workspace, indexed by (node in batch, sampled feature, target).
   dh::DeviceUVector<GradientPairInt64> scan_sums_;
   // Buffer for node gradient sums. Nodes stored in this buffer are valid nodes (exist in
   // the output tree) instead of candidates. Shape: [n_nodes, n_targets]
   dh::DeviceUVector<GradientPairInt64> node_sums_;
-  // Buffer for gradient sums of the child without missing values, indexed by parent node ID. This
-  // buffer is needed because we don't have the child node index during evaluation, which
-  // is only available after applying split to the tree.
+  // Winning child sums, indexed by parent work ID until the split is accepted.
   dh::DeviceUVector<GradientPairInt64> split_sums_;
-  // Category bit fields for evaluated nodes, indexed by node id. They must remain valid
+  // Category bit fields for evaluated nodes, indexed by work ID. They must remain valid
   // while candidates are waiting in the loss-guide queue.
   dh::DeviceUVector<CatWordT> split_cats_;
   std::size_t node_cat_storage_size_{0};
@@ -141,7 +138,7 @@ class GPUHistEvaluator {
   // Feature index for each bin. Empty when no feature needs partition-based evaluation.
   dh::DeviceUVector<bst_feature_t> feature_idx_;
 
-  // Grow a buffer indexed by node ID to hold up to max_nidx. The size is at least doubled to
+  // Grow a buffer indexed by work ID to hold up to max_nidx. The size is at least doubled to
   // amortize the allocation for the loss-guide policy, which adds a few nodes at a time.
   template <typename T>
   static void Grow(dh::DeviceUVector<T>* vec, bst_node_t max_nidx, std::size_t n_per_node) {
@@ -166,7 +163,7 @@ class GPUHistEvaluator {
   /**
    * @brief Evaluate a batch of nodes.
    *
-   * @param max_nidx Maximum node ID among the nodes being evaluated. Used to allocate
+   * @param max_nidx Maximum work ID among the nodes being evaluated. Used to allocate
    *                 weight storage on demand.
    */
   void EvaluateSplits(Context const* ctx, common::Span<EvaluateSplitInputs const> d_inputs,
@@ -174,16 +171,16 @@ class GPUHistEvaluator {
                       common::Span<GPUExpandEntry> out_splits);
 
   /**
-   * @brief Allocate storage for node sums up to the given node ID.
+   * @brief Allocate storage for node sums up to the given work ID.
    */
-  void AllocNodeSum(bst_node_t nidx) { Grow(&this->node_sums_, nidx, this->Targets()); }
-  [[nodiscard]] common::Span<GradientPairInt64> GetNodeSum(bst_node_t nidx) {
-    return dh::ToSpan(this->node_sums_).subspan(nidx * this->Targets(), this->Targets());
+  void AllocNodeSum(bst_node_t work_id) { Grow(&this->node_sums_, work_id, this->Targets()); }
+  [[nodiscard]] common::Span<GradientPairInt64> GetNodeSum(bst_node_t work_id) {
+    return dh::ToSpan(this->node_sums_).subspan(work_id * this->Targets(), this->Targets());
   }
-  [[nodiscard]] common::Span<GradientPairInt64 const> GetSplitSum(bst_node_t nidx) const {
+  [[nodiscard]] common::Span<GradientPairInt64 const> GetSplitSum(bst_node_t work_id) const {
     auto n_targets = this->Targets();
-    return dh::ToSpan(this->split_sums_).subspan(static_cast<std::size_t>(nidx) * n_targets,
-                                                n_targets);
+    return dh::ToSpan(this->split_sums_)
+        .subspan(static_cast<std::size_t>(work_id) * n_targets, n_targets);
   }
   [[nodiscard]] NodeWeightBuffer GetNodeWeights() {
     return NodeWeightBuffer{dh::ToSpan(this->node_weights_), this->Targets()};
@@ -191,8 +188,8 @@ class GPUHistEvaluator {
   struct CategoryStorage {
     common::Span<CatWordT const> words;
     std::size_t words_per_node;
-    [[nodiscard]] XGBOOST_DEVICE auto operator[](bst_node_t nidx) const {
-      return words.subspan(nidx * words_per_node, words_per_node);
+    [[nodiscard]] XGBOOST_DEVICE auto operator[](bst_node_t work_id) const {
+      return words.subspan(work_id * words_per_node, words_per_node);
     }
   };
 
@@ -214,11 +211,9 @@ class GPUHistEvaluator {
   }
 
   // Update the tree evaluator state and track child gradient sums after the tree expansion.
-  void ApplyTreeSplit(Context const* ctx, RegTree const* p_tree,
-                      common::Span<GPUExpandEntry const> h_candidates);
+  void ApplyTreeSplit(Context const* ctx, common::Span<GPUExpandEntry const> h_candidates);
 };
 
-}  // namespace tree
-}  // namespace xgboost
+}  // namespace xgboost::tree
 
 #endif  // EVALUATE_SPLITS_CUH_
