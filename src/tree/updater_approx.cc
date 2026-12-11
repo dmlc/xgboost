@@ -126,12 +126,11 @@ class GlobalApproxBuilder {
     return nodes.front();
   }
 
-  void BuildHistogram(DMatrix *p_fmat, RegTree *p_tree,
-                      std::vector<CPUExpandEntry> const &valid_candidates,
+  void BuildHistogram(DMatrix *p_fmat, RegTree *p_tree, std::vector<CPUExpandEntry> const &evaluate,
                       std::vector<GradientPair> const &gpair, common::Span<float> hess) {
     monitor_->Start(__func__);
     this->histogram_builder_.BuildHistLeftRight(
-        ctx_, p_fmat, p_tree->HostScView(), partitioner_, valid_candidates,
+        ctx_, p_fmat, p_tree->HostScView(), partitioner_, evaluate,
         linalg::MakeTensorView(ctx_, gpair, gpair.size(), 1), BatchSpec(*param_, hess));
     monitor_->Stop(__func__);
   }
@@ -166,48 +165,32 @@ class GlobalApproxBuilder {
     p_last_tree_ = p_tree;
     this->InitData(p_fmat, p_tree, hess);
 
-    Driver<CPUExpandEntry> driver(*param_);
+    Driver<CPUExpandEntry> driver(*param_, 1, 1);
     auto &tree = *p_tree;
     driver.Push({this->InitRoot(p_fmat, gpair, hess, p_tree)});
-    auto expand_set = driver.Pop();
-
-    /**
-     * Note for update position
-     * Root:
-     *   Not applied: No need to update position as initialization has got all the rows ordered.
-     *   Applied: Update position is run on applied nodes so the rows are partitioned.
-     * Non-root:
-     *   Not applied: That node is root of the subtree, same rule as root.
-     *   Applied: Ditto
-     */
-
-    while (!expand_set.empty()) {
-      // candidates that can be further splited.
-      std::vector<CPUExpandEntry> valid_candidates;
-      // candidates that can be applied.
-      std::vector<CPUExpandEntry> applied;
-      for (auto const &candidate : expand_set) {
+    while (true) {
+      auto [accepted, evaluate] = driver.Pop();
+      if (accepted.empty()) {
+        break;
+      }
+      for (auto const &candidate : accepted) {
         evaluator_.ApplyTreeSplit(candidate, p_tree);
-        applied.push_back(candidate);
-        if (driver.IsChildValid(candidate, candidate.split.left_sum[0].GetHess(),
-                                candidate.split.right_sum[0].GetHess())) {
-          valid_candidates.emplace_back(candidate);
-        }
       }
 
+      // Partition rows for every accepted split, including those whose children stay leaves.
       monitor_->Start("UpdatePosition");
       size_t page_id = 0;
       for (auto const &page :
            p_fmat->GetBatches<GHistIndexMatrix>(ctx_, BatchSpec(*param_, hess))) {
-        partitioner_.at(page_id).UpdatePosition(ctx_, page, applied, p_tree->HostScView());
+        partitioner_.at(page_id).UpdatePosition(ctx_, page, accepted, p_tree->HostScView());
         page_id++;
       }
       monitor_->Stop("UpdatePosition");
 
       std::vector<CPUExpandEntry> best_splits;
-      if (!valid_candidates.empty()) {
-        this->BuildHistogram(p_fmat, p_tree, valid_candidates, gpair, hess);
-        for (auto const &candidate : valid_candidates) {
+      if (!evaluate.empty()) {
+        this->BuildHistogram(p_fmat, p_tree, evaluate, gpair, hess);
+        for (auto const &candidate : evaluate) {
           int left_child_nidx = tree[candidate.nid].LeftChild();
           int right_child_nidx = tree[candidate.nid].RightChild();
           CPUExpandEntry l_best{left_child_nidx, tree.GetDepth(left_child_nidx)};
@@ -222,7 +205,6 @@ class GlobalApproxBuilder {
         monitor_->Stop("EvaluateSplits");
       }
       driver.Push(best_splits.begin(), best_splits.end());
-      expand_set = driver.Pop();
     }
 
     auto &h_position = p_out_position->HostVector();

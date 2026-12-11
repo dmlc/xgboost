@@ -188,9 +188,16 @@ class GPUHistEvaluator {
   [[nodiscard]] NodeWeightBuffer GetNodeWeights() {
     return NodeWeightBuffer{dh::ToSpan(this->node_weights_), this->Targets()};
   }
-  [[nodiscard]] common::Span<CatWordT const> GetNodeCats(bst_node_t nidx) const {
-    return dh::ToSpan(this->split_cats_)
-        .subspan(nidx * this->node_cat_storage_size_, this->node_cat_storage_size_);
+  struct CategoryStorage {
+    common::Span<CatWordT const> words;
+    std::size_t words_per_node;
+    [[nodiscard]] XGBOOST_DEVICE auto operator[](bst_node_t nidx) const {
+      return words.subspan(nidx * words_per_node, words_per_node);
+    }
+  };
+
+  [[nodiscard]] CategoryStorage GetCategories() const {
+    return {dh::ToSpan(this->split_cats_), this->node_cat_storage_size_};
   }
 
   /**
@@ -202,9 +209,8 @@ class GPUHistEvaluator {
     common::Span<float> weights{this->h_node_weights_.data(), this->h_node_weights_.size()};
     return NodeWeightBuffer{weights, this->Targets()};
   }
-  [[nodiscard]] common::Span<CatWordT const> GetHostNodeCats(bst_node_t nidx) const {
-    return common::Span{this->h_split_cats_.data(), this->h_split_cats_.size()}.subspan(
-        nidx * this->node_cat_storage_size_, this->node_cat_storage_size_);
+  [[nodiscard]] CategoryStorage GetHostCategories() const {
+    return {this->h_split_cats_, this->node_cat_storage_size_};
   }
 
   // Update the tree evaluator state and track child gradient sums after the tree expansion.

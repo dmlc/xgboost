@@ -450,7 +450,7 @@ void TestNormalRegression(const Context* ctx) {
   }
 
   info.labels.Reshape(1, 2);
-  EXPECT_ANY_THROW(obj->Targets(info));
+  EXPECT_ANY_THROW(static_cast<void>(obj->Targets(info)));
 }
 
 void TestCoxRegressionGPair(const Context* ctx) {

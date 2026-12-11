@@ -703,6 +703,44 @@ def test_dask_classifier(model: str, client: "Client") -> None:
     run_dask_classifier(X, y_bin, w, model, None, "cpu", client, 2)
 
 
+@pytest.mark.parametrize(
+    "objective,n_classes", [("binary:hinge", 2), ("multi:softmax", 3)]
+)
+def test_dask_classifier_objective(
+    objective: str, n_classes: int, client: "Client"
+) -> None:
+    X, y = make_classification(
+        n_samples=256, n_informative=4, n_classes=n_classes, random_state=1994
+    )
+    dX, dy = da.from_array(X, chunks=64), da.from_array(y, chunks=64)
+    clf = dxgb.DaskXGBClassifier(objective=objective, n_estimators=4)
+    clf.client = client
+    clf.fit(dX, dy)
+
+    config = json.loads(clf.get_booster().save_config())
+    assert config["learner"]["objective"]["name"] == objective
+
+    # Both objectives output the class index.
+    expected = clf.get_booster().inplace_predict(X).astype(np.int64)
+    np.testing.assert_array_equal(clf.predict(dX).compute(), expected)
+    proba = clf.predict_proba(dX).compute()
+    assert proba.shape == (X.shape[0], n_classes)
+    np.testing.assert_array_equal(proba.argmax(axis=1), expected)
+
+
+def test_dask_classifier_logitraw_proba(client: "Client") -> None:
+    X, y = make_classification(n_samples=256, random_state=1994)
+    dX, dy = da.from_array(X, chunks=64), da.from_array(y, chunks=64)
+    clf = dxgb.DaskXGBClassifier(objective="binary:logitraw", n_estimators=4)
+    clf.client = client
+    clf.fit(dX, dy)
+
+    margin = clf.get_booster().inplace_predict(X)
+    proba = clf.predict_proba(dX).compute()
+    np.testing.assert_allclose(proba[:, 1], 1.0 / (1.0 + np.exp(-margin)), rtol=1e-6)
+    np.testing.assert_allclose(proba.sum(axis=1), 1.0, rtol=1e-6)
+
+
 def test_empty_dmatrix_training_continuation(client: "Client") -> None:
     kRows, kCols = 1, 97
     X = dd.from_array(np.random.randn(kRows, kCols))

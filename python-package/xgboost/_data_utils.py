@@ -3,6 +3,7 @@
 import copy
 import ctypes
 import json
+import struct
 import warnings
 from abc import ABC, abstractmethod
 from functools import cache as fcache
@@ -320,41 +321,38 @@ def _arrow_buf_inf(
     return jaif
 
 
-def _arrow_cat_names_inf(cats: "pa.StringArray") -> Tuple[StringArray, Any]:
-    if not TYPE_CHECKING:
+def _arrow_cat_names_inf(
+    cats: Union["pa.StringArray", "pa.LargeStringArray"],
+) -> Tuple[StringArray, Any]:
+    if TYPE_CHECKING:
+        import pyarrow as pa
+    else:
         pa = import_pyarrow()
 
-    # FIXME(jiamingy): Account for offset, need to find an implementation that returns
-    # offset > 0
-    assert cats.offset == 0
-    buffers: List[pa.Buffer] = cats.buffers()
-    mask, offset, data = buffers
-    assert offset.is_cpu
-
-    off_len = len(cats) + 1
-
-    def get_n_bytes(typ: Type) -> int:
-        return off_len * (np.iinfo(typ).bits // 8)
-
-    if offset.size == get_n_bytes(np.int64):
-        if not isinstance(cats, pa.LargeStringArray):
-            arrow_str_error = "Expecting a `pyarrow.Array`."
-            raise TypeError(arrow_str_error + f" Got: {type(cats)}.")
-        # Convert to 32bit integer, arrow recommends against the use of i64. Also,
-        # XGBoost cannot handle large number of categories (> 2**31).
-        i32cats = cats.cast(pa.string())
-        mask, offset, data = i32cats.buffers()
-
-    if offset.size != get_n_bytes(np.int32):
-        raise TypeError(
-            "Arrow dictionary type offsets is required to be 32-bit integer."
+    if cats.offset != 0:
+        raise ValueError(
+            "Arrow dictionary category names with a non-zero array offset are not "
+            "supported. Materialize the category names before passing them to XGBoost."
         )
+
+    mask, offset, data = cats.buffers()
+    if mask is not None and cats.null_count != 0:
+        raise ValueError(
+            "The *names* of categories (index) should not contain missing values."
+        )
+    if isinstance(cats, pa.LargeStringArray):
+        # Arrow narrows the offsets, validates the range, and keeps the string data.
+        cats = cats.cast(pa.string())
+        mask, offset, data = cats.buffers()
+    assert offset.is_cpu
+    if struct.unpack_from("=i", offset)[0] != 0:
+        raise ValueError(
+            "The first byte offset must be zero for Arrow dictionary category names."
+        )
+    off_len = len(cats) + 1
 
     joffset = _arrow_buf_inf(offset.address, "<i4", off_len, None)
     jdata = _arrow_buf_inf(data.address, "|u1", data.size, None)
-    # Categories should not have missing values.
-    assert mask is None
-
     jnames: StringArray = {"offsets": joffset, "values": jdata}
     return jnames, (mask, offset, data)
 
@@ -397,7 +395,7 @@ def _arrow_array_inf(
 
 
 def arrow_cat_inf(  # pylint: disable=too-many-locals
-    cats: "pa.StringArray",
+    cats: Union["pa.StringArray", "pa.LargeStringArray"],
     codes: Union[_ArrayLikeArg, _CudaArrayLikeArg, "pa.IntegerArray"],
 ) -> Tuple[StringArray, ArrayInf, Tuple]:
     """Get the array interface representation of a string-based category array."""
