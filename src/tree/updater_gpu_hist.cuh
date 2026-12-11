@@ -438,6 +438,10 @@ class MultiTargetHistMaker {
     std::int32_t batch_idx = 0;
     for (auto const& p_part : this->partitioners_) {
       auto leaves = p_part->GetLeaves();
+      // FinalizeLeaves stores weights in the order supplied. Preserve model node order.
+      std::sort(leaves.begin(), leaves.end(), [&](LeafInfo const& l, LeafInfo const& r) {
+        return work_to_node[l.work_id] < work_to_node[r.work_id];
+      });
       CHECK_EQ(leaves.size(), n_leaves);
       LeafGradSum(this->ctx_, leaves, d_roundings, p_part->GetBuffers(), d_full_grad, d_out_sum);
       if (batch_idx == 0) {
