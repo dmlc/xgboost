@@ -170,11 +170,9 @@ inline void EvaluateSplits(Context const* ctx, DMatrix const* p_fmat,
   auto stream = ctx->CUDACtx()->Stream();
   if (h_out.empty()) {
     CHECK(candidates.empty());
-    // No children to evaluate. Finish the copy from ApplyTreeSplit's pinned host
-    // buffer before the next batch can overwrite it.
-    stream.Sync();
     return;
   }
+  auto first_child = evaluator->ReserveChildren(h_out.size());
   std::vector<EvaluateSplitInputs> h_inputs;
   // Keep the feature sets alive until the kernel is finished.
   std::vector<std::shared_ptr<HostDeviceVector<bst_feature_t>>> feature_sets;
@@ -182,7 +180,6 @@ inline void EvaluateSplits(Context const* ctx, DMatrix const* p_fmat,
     feature_sets.emplace_back(column_sampler->GetFeatureSet(ctx, depth));
     feature_sets.back()->SetDevice(ctx->Device());
     auto feature_set = feature_sets.back()->ConstDeviceSpan();
-    // The node sum is calculated in the last apply tree split.
     h_inputs.push_back({nidx, depth, parent, evaluator->GetNodeSum(nidx), feature_set,
                         histogram->GetNodeHistogram(nidx)});
   };
@@ -216,7 +213,8 @@ inline void EvaluateSplits(Context const* ctx, DMatrix const* p_fmat,
   auto [first, last] =
       std::minmax_element(h_inputs.begin(), h_inputs.end(),
                           [](auto const& l, auto const& r) { return l.work_id < r.work_id; });
-  evaluator->EvaluateSplits(ctx, dh::ToSpan(d_inputs), shared, last->work_id, dh::ToSpan(d_out));
+  evaluator->EvaluateSplits(ctx, dh::ToSpan(d_inputs), shared, last->work_id, first_child,
+                            dh::ToSpan(d_out));
   dh::safe_cuda(
       cudaMemcpyAsync(h_out.data(), d_out.data(), h_out.size_bytes(), cudaMemcpyDefault, stream));
   if (copy_weights) {
@@ -410,7 +408,6 @@ class MultiTargetHistMaker {
     for (auto const& entry : h_candidates) {
       MapChildren(*p_tree, entry, work_to_node);
     }
-    this->evaluator_.ApplyTreeSplit(this->ctx_, h_candidates);
   }
   /**
    * @brief Calculate output weights using value gradients and finalize prediction leaves.
