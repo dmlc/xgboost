@@ -399,7 +399,6 @@ struct GPUHistMakerDevice {
                split.IsCategorical());
       cuda_impl::MapChildren(*p_tree, candidate, work_to_node);
     }
-    this->evaluator_->ApplyTreeSplit(ctx_, candidates);
   }
 
   GPUExpandEntry InitRoot(DMatrix* p_fmat, RegTree* p_tree) {

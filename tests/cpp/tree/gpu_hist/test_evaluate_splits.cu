@@ -152,6 +152,7 @@ class EvalHelper {
 
   std::vector<Result> Evaluate(std::vector<Node> const& nodes,
                                std::vector<bst_feature_t> const& fset, bool is_dense = false) {
+    auto first_child = evaluator.ReserveChildren(nodes.size());
     auto d_inputs = this->MakeInputs(nodes, fset);
     dh::device_vector<GPUExpandEntry> d_out(nodes.size());
     bst_node_t max_nidx = 0;
@@ -160,7 +161,7 @@ class EvalHelper {
     }
     auto shared = this->Shared();
     shared.is_dense = is_dense;
-    evaluator.EvaluateSplits(ctx_, d_inputs, shared, max_nidx, dh::ToSpan(d_out));
+    evaluator.EvaluateSplits(ctx_, d_inputs, shared, max_nidx, first_child, dh::ToSpan(d_out));
     evaluator.CopyToHost(ctx_, 0, max_nidx);
     ctx_->CUDACtx()->Stream().Sync();
     std::vector<GPUExpandEntry> h_out(d_out.size());
@@ -182,15 +183,11 @@ class EvalHelper {
       }
       r.left_weight = to_vec(weights.Left(nidx));
       r.right_weight = to_vec(weights.Right(nidx));
-      std::vector<GradientPairInt64> child(n_targets_);
-      dh::CopyDeviceSpanToVector(&child, evaluator.GetSplitSum(nidx));
+      r.left_sum.resize(n_targets_);
+      r.right_sum.resize(n_targets_);
+      dh::CopyDeviceSpanToVector(&r.left_sum, evaluator.GetNodeSum(r.entry.left_work_id));
+      dh::CopyDeviceSpanToVector(&r.right_sum, evaluator.GetNodeSum(r.entry.RightWorkId()));
       ctx_->CUDACtx()->Stream().Sync();
-      auto parent = this->ToFixed(nodes[i].parent_sum);
-      for (bst_target_t t = 0; t < n_targets_; ++t) {
-        auto left = split.dir == kRightDir ? child[t] : parent[t] - child[t];
-        r.left_sum.push_back(left);
-        r.right_sum.push_back(parent[t] - left);
-      }
       if (split.IsCategorical()) {
         r.cats = std::bitset<32>(evaluator.GetHostCategories()[nidx][0]);
       }
@@ -243,6 +240,28 @@ TEST(GpuHist, ReserveChildWorkIds) {
   eval.evaluator.Reset(&ctx, shared.feature_segments, shared.n_total_bins_per_target,
                        shared.feature_types, false, param, shared.Targets());
   EXPECT_EQ(eval.EvaluateOne(root, {0}).entry.left_work_id, 1);
+}
+
+TEST(GpuHist, PrepareChildrenWithoutTreeCommit) {
+  auto ctx = MakeCUDACtx(0);
+  auto param = ZeroParam();
+  param.monotone_constraints = {1};
+  EvalHelper eval{&ctx, param, {0, 2}, {0, 1}};
+  auto root = eval.EvaluateOne({0, {0, 2}, {{2, 1}, {-2, 1}}}, {0});
+  ASSERT_GT(root.entry.split.loss_chg, 0.0f);
+  ASSERT_FLOAT_EQ(root.left_weight.front(), -2.0f);
+  ASSERT_FLOAT_EQ(root.right_weight.front(), 2.0f);
+
+  // Evaluate the other sibling while the left one waits. Neither split is committed.
+  eval.EvaluateOne({root.entry.RightWorkId(), {-2, 1}, {{-1, 0.5}, {-1, 0.5}}}, {0});
+  std::vector<GradientPairInt64> left(1);
+  dh::CopyDeviceSpanToVector(&left, eval.evaluator.GetNodeSum(root.entry.left_work_id));
+  ctx.CUDACtx()->Stream().Sync();
+  EXPECT_EQ(left, eval.ToFixed({2, 1}));
+
+  // An unconstrained weight of +2 is clipped by the root's midpoint.
+  auto child = eval.EvaluateOne({root.entry.left_work_id, {-2, 1}, {{-1, 0.5}, {-1, 0.5}}}, {0});
+  EXPECT_FLOAT_EQ(child.base_weight.front(), 0.0f);
 }
 
 TEST(GpuHist, EvaluateInteractionConstraints) {
