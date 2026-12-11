@@ -254,15 +254,17 @@ bool BuildSparseHistByBlocks(Span<GradientPair const> gpair, Span<bst_idx_t cons
   std::vector<size_t> tl_row_sizes(size);
   std::vector<uint32_t> tl_cursors(size, 0);
 
+  auto const *p_gpair = reinterpret_cast<const float *>(gpair.data());
+  const uint32_t two{2};
   for (size_t i = 0; i < size; ++i) {
     tl_row_starts[i] = get_row_ptr(rid[i]);
-    tl_row_sizes[i] = get_row_ptr(rid[i] + 1) - tl_row_starts[i];
+    // A zero gradient pair (e.g. a row left out by `subsample`) adds nothing to any bin.
+    bool const zero_gpair = p_gpair[two * rid[i]] == 0.0f && p_gpair[two * rid[i] + 1] == 0.0f;
+    tl_row_sizes[i] = zero_gpair ? 0 : get_row_ptr(rid[i] + 1) - tl_row_starts[i];
   }
 
-  auto const *p_gpair = reinterpret_cast<const float *>(gpair.data());
   const BinIdxType *gradient_index = gmat.index.data<BinIdxType>();
   auto hist_data = reinterpret_cast<double *>(hist.data());
-  const uint32_t two{2};
 
   for (size_t cid_begin = 0; cid_begin < n_features; cid_begin += kColBlockSize) {
     const size_t cid_end = std::min(cid_begin + kColBlockSize, n_features);
@@ -342,6 +344,7 @@ void RowsWiseBuildHistKernel(Span<GradientPair const> gpair, Span<bst_idx_t cons
                           // 2 FP values: gradient and hessian.
                           // So we need to multiply each row-index/bin-index by 2
                           // to work with gradient pairs as a singe row FP array
+  constexpr std::size_t kMinRowSizeToSkip = 5;
 
   for (std::size_t i = 0; i < size; ++i) {
     const size_t icol_start = kAnyMissing ? get_row_ptr(rid[i]) : get_rid(rid[i]) * n_features;
@@ -368,6 +371,11 @@ void RowsWiseBuildHistKernel(Span<GradientPair const> gpair, Span<bst_idx_t cons
 
     // The trick with pgh_t buffer helps the compiler to generate faster binary.
     const float pgh_t[] = {p_gpair[idx_gh], p_gpair[idx_gh + 1]};
+    // A zero gradient pair (e.g. a row left out by `subsample`) adds nothing to any bin. Very
+    // short rows are not skipped: a mispredicted branch costs more than their few additions.
+    if (row_size >= kMinRowSizeToSkip && pgh_t[0] == 0.0f && pgh_t[1] == 0.0f) {
+      continue;
+    }
     for (size_t j = 0; j < row_size; ++j) {
       const uint32_t idx_bin =
           two * (static_cast<uint32_t>(gr_index_local[j]) + (kAnyMissing ? 0 : offsets[j]));

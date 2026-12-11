@@ -22,6 +22,7 @@
 #include <vector>     // for vector
 
 #include "../../../../src/collective/communicator-inl.h"  // for GetRank, GetWorldSize
+#include "../../../../src/common/cache_manager.h"         // for CacheManager
 #include "../../../../src/common/hist_util.h"             // for GHistRow, HistogramCuts, Sketch...
 #include "../../../../src/common/ref_resource_view.h"     // for RefResourceView
 #include "../../../../src/common/row_set.h"               // for RowSetCollection
@@ -422,6 +423,92 @@ TEST(CPUHistogram, BuildHist) {
   TestBuildHistogram(&ctx, false, false);
   TestBuildHistogram(&ctx, true, true);
   TestBuildHistogram(&ctx, false, true);
+}
+
+namespace {
+// Build the histogram of a node with a mix of zero, zero-gradient, zero-hessian and nonzero
+// gradient pairs, and compare it bit for bit against a direct sum. The node holds every other
+// row (so the row-wise kernel prefetches), or every row when `contiguous` is set.
+void TestBuildHistZeroGradient(GHistIndexMatrix const &gmat, std::int32_t n_threads,
+                               bool contiguous) {
+  bst_idx_t n_rows = gmat.Size();
+  std::vector<bst_idx_t> row_indices;
+  for (bst_idx_t i = contiguous ? 0 : 1; i < n_rows; i += contiguous ? 1 : 2) {
+    row_indices.push_back(i);
+  }
+  std::vector<GradientPair> gpair(n_rows);
+  for (bst_idx_t i = 0; i < n_rows; ++i) {
+    if (i % 3 == 0) {
+      gpair[i] = GradientPair{0.0f, 0.0f};
+    } else if (i % 5 == 0) {
+      gpair[i] = GradientPair{0.0f, 0.5f};
+    } else if (i % 11 == 0) {
+      gpair[i] = GradientPair{0.5f, 0.0f};
+    } else {
+      gpair[i] = GradientPair{0.1f + static_cast<float>(i % 7), 0.5f};
+    }
+  }
+
+  std::size_t n_bins = gmat.cut.Ptrs().back();
+  std::vector<GradientPairPrecise> hist(n_bins);
+  common::Span<GradientPair const> s_gpair{gpair};
+  common::Span<bst_idx_t const> s_rows{row_indices};
+  if (gmat.IsDense()) {
+    common::BuildHist<false>(s_gpair, s_rows, gmat, common::GHistRow{hist}, false, n_threads);
+  } else {
+    common::BuildHist<true>(s_gpair, s_rows, gmat, common::GHistRow{hist}, false, n_threads);
+  }
+
+  std::vector<GradientPairPrecise> expected(n_bins);
+  for (auto rid : row_indices) {
+    for (std::size_t i = gmat.row_ptr[rid]; i < gmat.row_ptr[rid + 1]; ++i) {
+      expected[gmat.index[i]] += GradientPairPrecise{gpair[rid]};
+    }
+  }
+  for (std::size_t i = 0; i < n_bins; ++i) {
+    ASSERT_EQ(expected[i].GetGrad(), hist[i].GetGrad());
+    ASSERT_EQ(expected[i].GetHess(), hist[i].GetHess());
+  }
+}
+}  // namespace
+
+TEST(CPUHistogram, BuildHistZeroGradient) {
+  // Small histograms: the row-wise kernel, with and without missing values.
+  Context ctx;
+  for (float sparsity : {0.0f, 0.2f}) {
+    auto p_fmat = RandomDataGenerator(2048, 32, sparsity).Seed(3).GenerateDMatrix();
+    auto const &gmat = *(p_fmat->GetBatches<GHistIndexMatrix>(&ctx, {16, 0.5}).begin());
+    ASSERT_EQ(gmat.IsDense(), sparsity == 0.0f);
+    TestBuildHistZeroGradient(gmat, 1, false);
+  }
+}
+
+TEST(CPUHistogram, BuildSparseHistByBlocksZeroGradient) {
+  // Size a sparse histogram past the cache budget of `BuildSparseHistByBlocks` so the column-block
+  // path runs. The budget is (L2 + L3 / n_threads) * 0.8; `n_threads` is only used for that
+  // budget, so a large value leaves it at about the L2 size on any machine.
+  Context ctx;
+  std::int32_t constexpr kThreads = 1 << 20;
+  bst_bin_t constexpr kMaxBins = 256;
+  common::CacheManager cache;
+  double usable_cache =
+      0.8 * (static_cast<double>(cache.L2Size()) + static_cast<double>(cache.L3Size()) / kThreads);
+  auto min_bins = static_cast<std::size_t>(usable_cache / (2 * sizeof(double))) + 1;
+  auto n_features = static_cast<bst_feature_t>(min_bins * 5 / 4 / kMaxBins + 1);
+  if (n_features > 8192) {
+    GTEST_SKIP() << "The L2 cache is too large for a quick test.";
+  }
+
+  auto p_fmat = RandomDataGenerator(2048, n_features, 0.2).Seed(3).GenerateDMatrix();
+  auto const &gmat = *(p_fmat->GetBatches<GHistIndexMatrix>(&ctx, {kMaxBins, 0.5}).begin());
+  // Mirror both checks of `BuildSparseHistByBlocks` (32-column blocks). The node is contiguous,
+  // so all its rows go through a single call and the checks below see the same rows.
+  std::size_t n_bins = gmat.cut.Ptrs().back();
+  ASSERT_GT(2 * sizeof(double) * n_bins, usable_cache);
+  std::size_t nnz = gmat.row_ptr[gmat.Size()] - gmat.row_ptr[0];
+  ASSERT_GT(nnz, 2 * (gmat.Size() * ((n_features + 31) / 32) + n_bins));
+
+  TestBuildHistZeroGradient(gmat, kThreads, true);
 }
 
 namespace {
