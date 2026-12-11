@@ -17,7 +17,8 @@
 
 #include "../../../src/common/kernel.h"
 #include "../../../src/predictor/prediction_kernel.h"
-#include "../../../src/tree/param.h"  // for TrainParam
+#include "../../../src/tree/param.h"               // for TrainParam
+#include "../../../src/tree/updater_gpu_hist.cuh"  // for MapChildren
 #include "../helpers.h"
 
 namespace xgboost::tree {
@@ -50,6 +51,23 @@ void UpdateTree(Context const* ctx, GradientContainer* gpair, DMatrix* dmat, Reg
                                                               common::Span{tree_ptrs}, cache);
 }
 }  // anonymous namespace
+
+TEST(GpuHist, MapChildWorkIds) {
+  RegTree tree;
+  std::vector<bst_node_t> ids{RegTree::kRoot};
+  auto expand = [&](bst_node_t work_id, bst_node_t left_work_id) {
+    GPUExpandEntry entry;
+    entry.work_id = work_id;
+    entry.left_work_id = left_work_id;
+    tree.Expand({{ids.at(work_id), 0, 1.0f, true}, {0.0f, 2.0f}, {0.0f, 1.0f}, {0.0f, 1.0f}, 1.0f});
+    cuda_impl::MapChildren(tree, entry, &ids);
+  };
+  expand(0, 1);
+  // Commit the right split before the left. Its reserved work IDs are larger.
+  expand(2, 7);
+  expand(1, 3);
+  EXPECT_EQ(ids, (std::vector<bst_node_t>{0, 1, 2, 5, 6, -1, -1, 3, 4}));
+}
 
 TEST(GpuHist, UniformSampling) {
   constexpr size_t kRows = 4096;
