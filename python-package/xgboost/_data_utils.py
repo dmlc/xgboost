@@ -324,7 +324,9 @@ def _arrow_buf_inf(
 def _arrow_cat_names_inf(
     cats: Union["pa.StringArray", "pa.LargeStringArray"],
 ) -> Tuple[StringArray, Any]:
-    if not TYPE_CHECKING:
+    if TYPE_CHECKING:
+        import pyarrow as pa
+    else:
         pa = import_pyarrow()
 
     if cats.offset != 0:
