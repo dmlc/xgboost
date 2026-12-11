@@ -116,7 +116,7 @@ class MeanAbsoluteError : public ObjFunction {
   void InitEstimation(MetaInfo const& info, linalg::Vector<float>* base_score) const override {
     CheckInitInputs(info);
     auto n_targets = this->Targets(info);
-    HostDeviceVector<float> alpha{{0.5f}};
+    HostDeviceVector<float> alpha{0.5f};
     RadixSelect(ctx_, info.labels, info.weights_, alpha, n_targets, base_score);
     CHECK_EQ(base_score->Size(), n_targets);
   }
