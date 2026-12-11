@@ -383,8 +383,9 @@ struct LeafInfo {
 /** @brief Start of the rows of a leaf, and the buffer holding them. */
 struct LeafStart {
   cuda_impl::RowIndexT begin;
-  bst_node_t nidx;
+  bst_node_t node_id;
   std::int32_t buffer;
+  std::int32_t committed_buffer;
 };
 
 /** \brief Class responsible for tracking subsets of rows as we add splits and
@@ -452,6 +453,10 @@ class RowPartitioner {
    */
   std::size_t Size() const { return ridx_[0].size(); }
 
+  [[nodiscard]] bool IsPartitioned(bst_node_t work_id) const {
+    return ridx_segments_.at(work_id).left_child >= 0;
+  }
+
   [[nodiscard]] bst_node_t GetNumNodes() const { return n_nodes_; }
 
   /**
@@ -459,14 +464,21 @@ class RowPartitioner {
    */
   std::vector<RowIndexT> GetRowsHost(bst_node_t nidx);
 
-  [[nodiscard]] std::vector<LeafInfo> GetLeaves() const {
+  [[nodiscard]] std::vector<LeafInfo> GetLeaves(
+      common::Span<bst_node_t const> work_to_node = {}) const {
     std::vector<LeafInfo> leaves;
-    bst_node_t nidx = 0;
+    bst_node_t work_id = 0;
     for (auto const& node : this->ridx_segments_) {
-      if (node.IsLeaf()) {
-        leaves.emplace_back(LeafInfo{nidx, node});
+      // The first unmapped children mark a committed model leaf, even when its rows
+      // now occupy several descendant segments in different buffers.
+      auto mapped = [&](bst_node_t id) {
+        return static_cast<std::size_t>(id) < work_to_node.size() && work_to_node[id] >= 0;
+      };
+      if (node.buffer >= 0 && (work_to_node.empty() || mapped(work_id)) &&
+          (node.IsLeaf() || (!work_to_node.empty() && !mapped(node.left_child)))) {
+        leaves.push_back({work_id, node});
       }
-      nidx += 1;
+      work_id += 1;
     }
     return leaves;
   }
@@ -544,14 +556,25 @@ class RowPartitioner {
   template <typename FinalisePositionOpT>
   void FinalisePosition(Context const* ctx, common::Span<bst_node_t> d_out_position,
                         bst_idx_t base_ridx, FinalisePositionOpT op,
-                        common::Span<bst_node_t const> work_to_node) const {
+                        common::Span<bst_node_t const> work_to_node = {}) {
     CHECK_GE(d_out_position.size(), this->Size());
     // The leaves with rows, ordered by their segments, which cover all rows.
     std::vector<LeafStart> h_leaves;
-    for (bst_node_t nidx = 0, n = ridx_segments_.size(); nidx < n; ++nidx) {
-      auto const& node = ridx_segments_[nidx];
-      if (node.IsLeaf() && node.segment.Size() != 0) {
-        h_leaves.push_back({node.segment.begin, work_to_node[nidx], node.buffer});
+    std::vector<bst_node_t> descendants;
+    for (auto const& [work_id, node] : this->GetLeaves(work_to_node)) {
+      auto node_id = work_to_node.empty() ? work_id : work_to_node[work_id];
+      descendants.push_back(work_id);
+      while (!descendants.empty()) {
+        auto const& part = ridx_segments_.at(descendants.back());
+        descendants.pop_back();
+        if (part.IsLeaf()) {
+          if (part.segment.Size() != 0) {
+            h_leaves.push_back({part.segment.begin, node_id, part.buffer, node.buffer});
+          }
+        } else {
+          descendants.push_back(part.left_child);
+          descendants.push_back(part.right_child);
+        }
       }
     }
     if (h_leaves.empty()) {
@@ -566,12 +589,17 @@ class RowPartitioner {
 
     // Scatter the leaf of each row into the output, searching the leaf of each row.
     auto d_leaves = dh::ToSpan(d_leaves_storage);
-    auto ridx = this->GetBuffers();
+    auto ridx = this->Buffers();
     dh::LaunchN<1>(this->Size(), ctx->CUDACtx()->Stream(), [=] __device__(std::size_t i) {
       auto begin = dh::MakeTransformIterator<cuda_impl::RowIndexT>(
           d_leaves.data(), [] XGBOOST_DEVICE(LeafStart const& leaf) { return leaf.begin; });
       auto leaf = d_leaves[dh::SegmentId(begin, begin + d_leaves.size(), i)];
-      d_out_position[ridx[leaf.buffer][i] - base_ridx] = leaf.nidx;
+      auto row = ridx[leaf.buffer][i];
+      // Reassemble the committed leaf in one buffer for the vector-leaf gradient reduction.
+      if (leaf.committed_buffer != leaf.buffer) {
+        ridx[leaf.committed_buffer][i] = row;
+      }
+      d_out_position[row - base_ridx] = leaf.node_id;
     });
     // Then finalise the positions in row order, so the reads by `op` are contiguous.
     dh::LaunchN<1>(this->Size(), ctx->CUDACtx()->Stream(), [=] __device__(std::size_t i) {

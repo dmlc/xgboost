@@ -239,21 +239,17 @@ struct GPUHistMakerDevice {
 
   // Update position and build histogram. We merge these two functions for external
   // memory, where we want to bundle as many computation as possible for each data read.
-  void PartitionAndBuildHist(DMatrix* p_fmat, common::Span<GPUExpandEntry const> expand_set,
-                             common::Span<GPUExpandEntry const> candidates) {
-    if (expand_set.empty()) {
+  void PartitionAndBuildHist(DMatrix* p_fmat, std::vector<GPUExpandEntry> accepted,
+                             std::vector<GPUExpandEntry> const& candidates) {
+    bool const is_single_block = p_fmat->SingleColBlock();
+    if (!is_single_block) {
+      cuda_impl::SelectPartitions(param, *partitioners_.Front(), candidates, &accepted);
+    }
+    auto const& partitions = is_single_block ? candidates : accepted;
+    if (partitions.empty()) {
       return;
     }
     monitor.Start(__func__);
-    CHECK_LE(candidates.size(), expand_set.size());
-
-    // Update all the nodes if working with external memory, this saves us from working
-    // with the finalize position call, which adds an additional iteration and requires
-    // special handling for row index.
-    bool const is_single_block = p_fmat->SingleColBlock();
-
-    // Prepare for update partition
-    auto partitions = is_single_block ? candidates : expand_set;
 
     // Prepare for build hist
     auto hist_nodes = cuda_impl::AssignNodes(candidates);
@@ -329,7 +325,7 @@ struct GPUHistMakerDevice {
     if (!p_fmat->SingleColBlock()) {
       for (std::size_t k = 0; k < partitioners_.Size(); ++k) {
         auto& part = partitioners_.At(k);
-        CHECK_EQ(part->GetNumNodes(), p_tree->NumNodes());
+        CHECK_GE(part->GetNumNodes(), p_tree->NumNodes());
         auto base_ridx = batch_ptr_[k];
         auto n_samples = batch_ptr_.at(k + 1) - base_ridx;
         part->FinalisePosition(ctx_, d_out_position.subspan(base_ridx, n_samples), base_ridx,
@@ -425,7 +421,7 @@ struct GPUHistMakerDevice {
 
   void UpdateTree(HostDeviceVector<GradientPair>* gpair_all, DMatrix* p_fmat, RegTree* p_tree,
                   HostDeviceVector<bst_node_t>* p_out_position) {
-    Driver<GPUExpandEntry> driver{param, 1, 1, cuda_impl::kMaxNodeBatchSize};
+    GPUDriver driver{param, 1, 1, cuda_impl::kMaxNodeBatchSize};
 
     p_fmat = this->Reset(gpair_all, p_fmat);
     std::vector<bst_node_t> work_to_node{RegTree::kRoot};
@@ -438,19 +434,11 @@ struct GPUHistMakerDevice {
       }
       this->ApplySplit(accepted, &work_to_node, p_tree);
       auto new_candidates = pinned.GetSpan(evaluate.size() * 2, GPUExpandEntry{});
-      this->PartitionAndBuildHist(p_fmat, accepted, evaluate);
+      this->PartitionAndBuildHist(p_fmat, std::move(accepted), evaluate);
 
       this->EvaluateSplits(p_fmat, evaluate, new_candidates);
 
       driver.Push(new_candidates.begin(), new_candidates.end());
-    }
-    // Row partitioner can have lesser nodes than the tree since we skip some leaf
-    // nodes. These nodes are handled in the `FinalisePosition` call. However, a leaf can
-    // be spliable before evaluation but invalid after evaluation as we have more
-    // restrictions like min loss change after evalaution. Therefore, the check condition
-    // is greater than or equal to.
-    if (p_fmat->SingleColBlock()) {
-      CHECK_GE(p_tree->NumNodes(), this->partitioners_.Front()->GetNumNodes());
     }
     this->FinalisePosition(p_fmat, p_tree, work_to_node, p_out_position);
     p_tree->FinalizeLeaves(param.learning_rate);

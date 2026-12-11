@@ -75,6 +75,46 @@ void TestUpdatePositionBatch() {
   EXPECT_EQ(h_position, (std::vector<bst_node_t>{2, 2, 2, 2, 2, 6, 6, 4, 4, 4}));
 }
 
+void TestRemapWorkIds() {
+  auto ctx = MakeCUDACtx(0);
+  RowPartitioner part;
+  part.Reset(&ctx, 8, 0);
+  // Work IDs 1 and 2 were reserved but never materialized.
+  part.UpdatePositionBatch(&ctx, std::vector{MakeSplit(0, 3)},
+                           [] __device__(bst_idx_t row, GPUExpandEntry const&) { return row < 6; });
+  auto leaves = part.GetLeaves();
+  ASSERT_EQ(leaves.size(), 2);
+  EXPECT_EQ(leaves[0].work_id, 3);
+  EXPECT_EQ(leaves[1].work_id, 4);
+
+  std::vector<bst_node_t> model_ids{0, -1, -1, 1, 2};
+  // Prepare a split below work node 3 without committing it to the model.
+  part.UpdatePositionBatch(
+      &ctx, std::vector{MakeSplit(3, 5)},
+      [] __device__(bst_idx_t row, GPUExpandEntry const&) { return row % 2 == 0; });
+  // Split only one speculative child. It writes into the committed parent's buffer.
+  part.UpdatePositionBatch(
+      &ctx, std::vector{MakeSplit(5, 7)},
+      [] __device__(bst_idx_t row, GPUExpandEntry const&) { return row == 0; });
+  auto committed = part.GetLeaves(model_ids);
+  ASSERT_EQ(committed.size(), 2);
+  EXPECT_EQ(committed[0].work_id, 3);
+  EXPECT_EQ(committed[0].node.segment.Size(), 6);
+  EXPECT_EQ(committed[1].work_id, 4);
+  dh::device_vector<bst_node_t> positions(8, -1);
+  part.FinalisePosition(
+      &ctx, dh::ToSpan(positions), 0,
+      [] __device__(bst_idx_t, bst_node_t model_id) { return model_id; }, model_ids);
+  std::vector<bst_node_t> host(8);
+  thrust::copy(positions.begin(), positions.end(), host.begin());
+  EXPECT_EQ(host, (std::vector<bst_node_t>{1, 1, 1, 1, 1, 1, 2, 2}));
+  auto rows = part.GetRowsHost(3);
+  std::sort(rows.begin(), rows.end());
+  EXPECT_EQ(rows, (std::vector<RowPartitioner::RowIndexT>{0, 1, 2, 3, 4, 5}));
+}
+
+TEST(RowPartitioner, RemapWorkIds) { TestRemapWorkIds(); }
+
 TEST(RowPartitioner, Batch) { TestUpdatePositionBatch(); }
 
 void TestSortPositionBatch(const std::vector<int>& ridx_in, const std::vector<Segment>& segments,

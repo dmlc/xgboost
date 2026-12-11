@@ -132,6 +132,11 @@ class Driver {
     return batch;
   }
 
+ protected:
+  bool CanPrepare(ExpandEntryT const& entry) const {
+    return IsValidExpandEntry(entry, param_, num_leaves_ + 1) && this->IsChildValid(entry);
+  }
+
  private:
   bool IsChildValid(ExpandEntryT const& parent) const {
     if (param_.max_depth > 0 && parent.depth + 1 >= param_.max_depth) return false;

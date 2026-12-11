@@ -19,7 +19,7 @@
 #include "../common/nvtx_utils.h"            // for xgboost_NVTX_FN_RANGE
 #include "../common/random.h"                // for ColumnSampler
 #include "../data/batch_utils.h"             // for DftPrefetchBatches, StaticBatch
-#include "driver.h"                          // for Driver
+#include "gpu_hist/driver.cuh"                          // for Driver
 #include "gpu_hist/evaluate_splits.cuh"      // for GPUHistEvaluator
 #include "gpu_hist/expand_entry.cuh"         // for GPUExpandEntry
 #include "gpu_hist/feature_groups.cuh"       // for FeatureGroups
@@ -107,6 +107,25 @@ inline void MapChildren(RegTree const& tree, GPUExpandEntry const& entry,
   }
   ids[entry.left_work_id] = tree.LeftChild(node_id);
   ids[entry.RightWorkId()] = tree.RightChild(node_id);
+}
+
+// External-memory and vector trees need row positions even for terminal children.
+inline void SelectPartitions(TrainParam const& param, RowPartitioner const& partitioner,
+                             std::vector<GPUExpandEntry> const& evaluate,
+                             std::vector<GPUExpandEntry>* accepted) {
+  if (param.grow_policy == TrainParam::kDepthWise) {
+    return;
+  }
+  CHECK_EQ(accepted->size(), 1);
+  auto work_id = accepted->front().work_id;
+  if (partitioner.IsPartitioned(work_id)) {
+    accepted->clear();
+  }
+  for (auto const& entry : evaluate) {
+    if (entry.work_id != work_id) {
+      accepted->push_back(entry);
+    }
+  }
 }
 
 struct HistogramNodes {
@@ -437,7 +456,7 @@ class MultiTargetHistMaker {
 #endif
     std::int32_t batch_idx = 0;
     for (auto const& p_part : this->partitioners_) {
-      auto leaves = p_part->GetLeaves();
+      auto leaves = p_part->GetLeaves(work_to_node);
       // FinalizeLeaves stores weights in the order supplied. Preserve model node order.
       std::sort(leaves.begin(), leaves.end(), [&](LeafInfo const& l, LeafInfo const& r) {
         return work_to_node[l.work_id] < work_to_node[r.work_id];
@@ -504,17 +523,14 @@ class MultiTargetHistMaker {
     }
   }
 
-  void PartitionAndBuildHist(DMatrix* p_fmat, common::Span<GPUExpandEntry const> expand_set,
-                             common::Span<GPUExpandEntry const> candidates) {
-    if (expand_set.empty()) {
+  void PartitionAndBuildHist(DMatrix* p_fmat, std::vector<GPUExpandEntry> partitions,
+                             std::vector<GPUExpandEntry> const& candidates) {
+    SelectPartitions(param_, *partitioners_.Front(), candidates, &partitions);
+    if (partitions.empty()) {
       return;
     }
 
     xgboost_NVTX_FN_RANGE();
-
-    CHECK_LE(candidates.size(), expand_set.size());
-    // TODO(jiamingy): Implement finalize partition using candidates instead of expand_set when
-    // performing in-core training.
 
     auto hist_nodes = AssignNodes(candidates);
 
@@ -533,7 +549,7 @@ class MultiTargetHistMaker {
         auto go_left = GoLeft{d_acc, evaluator_.GetCategories()};
 
         // Partition rows.
-        partitioners_.At(k)->UpdatePositionBatch(ctx_, expand_set, go_left);
+        partitioners_.At(k)->UpdatePositionBatch(ctx_, partitions, go_left);
 
         // Build histograms.
         if (!hist_nodes.build.empty()) {
@@ -558,7 +574,7 @@ class MultiTargetHistMaker {
 
     for (std::size_t k = 0, n = partitioners_.Size(); k < n; ++k) {
       auto& part = partitioners_.At(k);
-      CHECK_EQ(part->GetNumNodes(), p_tree->NumNodes());
+      CHECK_GE(part->GetNumNodes(), p_tree->NumNodes());
       auto base_rowid = batch_ptr_[k];
       auto n_samples = batch_ptr_.at(k + 1) - base_rowid;
       part->FinalisePosition(
@@ -582,7 +598,7 @@ class MultiTargetHistMaker {
     }
     CHECK_LE(split_grad->Shape(1), p_tree->NumTargets());
 
-    Driver<GPUExpandEntry> driver{param_, split_grad->Shape(1), p_tree->NumTargets(),
+    GPUDriver driver{param_, split_grad->Shape(1), p_tree->NumTargets(),
                                   kMaxNodeBatchSize};
     this->Reset(split_grad, p_fmat);
     std::vector<bst_node_t> work_to_node{RegTree::kRoot};
@@ -595,16 +611,13 @@ class MultiTargetHistMaker {
       }
       this->ApplySplit(accepted, &work_to_node, p_tree);
       auto new_candidates = pinned_.GetSpan(evaluate.size() * 2, GPUExpandEntry{});
-      this->PartitionAndBuildHist(p_fmat, accepted, evaluate);
+      this->PartitionAndBuildHist(p_fmat, std::move(accepted), evaluate);
 
       this->EvaluateSplits(p_fmat, evaluate, new_candidates);
 
       driver.Push(new_candidates.begin(), new_candidates.end());
     }
 
-    if (p_fmat->SingleColBlock()) {
-      CHECK_GE(p_tree->NumNodes(), this->partitioners_.Front()->GetNumNodes());
-    }
     this->FinalizePosition(p_fmat, p_tree, work_to_node, p_out_position);
     if (gpair->HasValueGrad()) {
       this->FinalizeLeafWeights(p_tree, work_to_node);
