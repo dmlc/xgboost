@@ -36,8 +36,12 @@ struct SparsePageView {
     auto begin_ptr = d_data.begin() + d_row_ptr[ridx];
     auto end_ptr = d_data.begin() + d_row_ptr[ridx + 1];
     if (end_ptr - begin_ptr == static_cast<decltype(end_ptr - begin_ptr)>(this->NumCols())) {
-      // Bypass span check for dense data
-      return d_data.data()[d_row_ptr[ridx] + fidx].fvalue;
+      // Bypass span check for dense data. The count alone is not enough, a row can hold
+      // duplicate entries, so also check that the slot holds this feature.
+      auto const& e = d_data.data()[d_row_ptr[ridx] + fidx];
+      if (e.index == fidx) {
+        return e.fvalue;
+      }
     }
     common::Span<const Entry>::iterator previous_middle;
     while (end_ptr != begin_ptr) {
