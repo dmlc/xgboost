@@ -1239,12 +1239,16 @@ class XGBModel(XGBModelBase):
 
     def load_model(self, fname: ModelIn) -> None:
         # pylint: disable=attribute-defined-outside-init
-        if not self.__sklearn_is_fitted__():
-            self._Booster = Booster({"n_jobs": self.n_jobs}, model_file=fname)
+        current_booster = self.get_booster() if self.__sklearn_is_fitted__() else None
+        if current_booster is None:
+            booster = Booster({"n_jobs": self.n_jobs}, model_file=fname)
         else:
-            self.get_booster().load_model(fname)
+            # Stage the model with the current configuration until its type is checked.
+            booster = Booster()
+            booster.load_config(current_booster.save_config())
+            booster.load_model(fname)
 
-        meta_str = self.get_booster().attr("scikit_learn")
+        meta_str = booster.attr("scikit_learn")
         if meta_str is not None:
             meta = json.loads(meta_str)
             t = meta.get("_estimator_type", None)
@@ -1254,8 +1258,17 @@ class XGBModel(XGBModelBase):
                     f"{self._get_type()}, got: {t}"
                 )
 
-        self.get_booster().set_attr(scikit_learn=None)
-        config = json.loads(self.get_booster().save_config())
+        booster.set_attr(scikit_learn=None)
+        config = json.loads(booster.save_config())
+        if current_booster is None:
+            self._Booster = booster
+        else:
+            # Keep existing get_booster() references valid. The temporary Booster
+            # releases the old handle.
+            current_booster.handle, booster.handle = (
+                booster.handle,
+                current_booster.handle,
+            )
         self._load_model_attributes(config)
 
     if Booster.load_model.__doc__ is not None:
