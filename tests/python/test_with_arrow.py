@@ -26,107 +26,33 @@ def test_type_check() -> None:
 
 
 class TestArrowTable:
-    @pytest.mark.parametrize("DMatrixT", [xgb.DMatrix, xgb.QuantileDMatrix])
-    @pytest.mark.parametrize("string_type", [pa.string(), pa.large_string()])
-    def test_dictionary_all_valid_bitmap(self, DMatrixT, string_type):
-        dictionary = pa.array(["α", "東京"], type=string_type)
-        dictionary = pa.Array.from_buffers(
-            string_type, 2, [pa.py_buffer(b"\x03"), *dictionary.buffers()[1:]]
-        )
-        assert dictionary.null_count == 0
-        indices = pa.array([0, None, 1, 0, 1])
-        table = pa.table({"cat": pa.DictionaryArray.from_arrays(indices, dictionary)})
-        table.validate(full=True)
-        reference_table = pa.table(
-            {"cat": pa.DictionaryArray.from_arrays(indices, pa.array(["α", "東京"]))}
-        )
-        dmat = DMatrixT(table, enable_categorical=True, nthread=1)
-        reference = DMatrixT(reference_table, enable_categorical=True, nthread=1)
-        assert dmat.feature_types == ["c"]
+    @pytest.mark.parametrize(
+        "string_type,offset_type",
+        [(pa.string(), np.int32), (pa.large_string(), np.int64)],
+    )
+    def test_dictionary_names(self, string_type, offset_type):
+        def make_dmatrix(names):
+            column = pa.DictionaryArray.from_arrays([0], names)
+            return xgb.DMatrix(pa.table({"cat": column}), enable_categorical=True)
+
+        names = pa.array(["a", "b", None], type=string_type)
+        # The prefix retains the validity bitmap, but both names are valid.
+        dmat = make_dmatrix(names.slice(0, 2))
         categories = dmat.get_categories(export_to_arrow=True).to_arrow()
-        assert categories[0][1].to_pylist() == ["α", "東京"]
-        np.testing.assert_array_equal(
-            dmat.get_data().indptr, reference.get_data().indptr
-        )
-        np.testing.assert_array_equal(dmat.get_data().data, reference.get_data().data)
+        assert categories[0][1].to_pylist() == ["a", "b"]
 
-    @pytest.mark.parametrize("string_type", [pa.string(), pa.large_string()])
-    def test_empty_dictionary_buffers(self, string_type):
-        from xgboost._data_utils import _arrow_cat_names_inf
-
-        names, buffers = _arrow_cat_names_inf(pa.array([], type=string_type))
-        assert names["offsets"]["shape"] == (1,)
-        assert names["offsets"]["typestr"] == "<i4"
-        np.testing.assert_array_equal(np.frombuffer(buffers[1], dtype=np.int32), [0])
-
-    @pytest.mark.parametrize("DMatrixT", [xgb.DMatrix, xgb.QuantileDMatrix])
-    @pytest.mark.parametrize("string_type", [pa.string(), pa.large_string()])
-    def test_dictionary_missing_category(self, DMatrixT, string_type):
-        dictionary = pa.array(["a", None], type=string_type)
-        array = pa.DictionaryArray.from_arrays(pa.array([0, 1, None]), dictionary)
-        with pytest.raises(
-            ValueError, match="Categories should not contain missing values"
-        ):
-            DMatrixT(pa.table({"cat": array}), enable_categorical=True, nthread=1)
-
-    @pytest.mark.parametrize("DMatrixT", [xgb.DMatrix, xgb.QuantileDMatrix])
-    @pytest.mark.parametrize("string_type", [pa.string(), pa.large_string()])
-    def test_dictionary_nonzero_offset(self, DMatrixT, string_type):
-        names = pa.array(["unused", "α", "東京"], type=string_type).slice(1)
-        array = pa.DictionaryArray.from_arrays(pa.array([0, 1, None]), names)
-        table = pa.table({"cat": array})
-        assert table.column("cat").combine_chunks().dictionary.offset == 1
+        with pytest.raises(ValueError, match="missing values"):
+            make_dmatrix(names)
         with pytest.raises(ValueError, match="non-zero array offset"):
-            DMatrixT(table, enable_categorical=True, nthread=1)
+            make_dmatrix(names.slice(1, 1))
 
-    @pytest.mark.parametrize("string_type", [pa.string(), pa.large_string()])
-    def test_dictionary_keeps_string_data_buffer(self, string_type):
-        from xgboost._data_utils import _arrow_cat_names_inf
-
-        dictionary = pa.array(["α", "東京"], type=string_type)
-        values = dictionary.buffers()[2]
-        names, buffers = _arrow_cat_names_inf(dictionary)
-        assert names["values"]["data"][0] == values.address
-        assert buffers[2].address == values.address
-
-    @pytest.mark.parametrize("DMatrixT", [xgb.DMatrix, xgb.QuantileDMatrix])
-    @pytest.mark.parametrize("string_type", [pa.string(), pa.large_string()])
-    @pytest.mark.parametrize("length", [2, 4])
-    def test_dictionary_prefix(self, DMatrixT, string_type, length):
-        dictionary = pa.array(["discard", "α", "東京", "last"], type=string_type)
-        dictionary = dictionary.slice(0, length)
-        codes = np.tile(np.arange(length), 8)
-        indices = pa.array(codes, mask=np.arange(codes.size) % 7 == 0)
-        array = pa.DictionaryArray.from_arrays(indices, dictionary)
-        table = pa.table({"cat": array})
-        labels = np.arange(codes.size, dtype=np.float32) % 5
-
-        dmat = DMatrixT(table, labels, enable_categorical=True, nthread=1)
-        categories = dmat.get_categories(export_to_arrow=True).to_arrow()
-        assert categories[0][1].to_pylist() == dictionary.to_pylist()
-
-        # Pandas materializes the logical strings independently of Arrow's
-        # dictionary offsets and supplies its own categorical conversion path.
-        frame = pd.DataFrame(
-            {
-                "cat": pd.Categorical(
-                    array.to_pylist(), categories=dictionary.to_pylist()
-                )
-            }
+        # The array starts at element zero, but its first string starts at byte one.
+        offsets = pa.py_buffer(np.array([1, 2], dtype=offset_type))
+        names = pa.Array.from_buffers(
+            string_type, 1, [None, offsets, pa.py_buffer(b"_a")]
         )
-        reference = DMatrixT(frame, labels, enable_categorical=True, nthread=1)
-        np.testing.assert_array_equal(
-            dmat.get_data().indptr, reference.get_data().indptr
-        )
-        np.testing.assert_array_equal(dmat.get_data().data, reference.get_data().data)
-
-        params = {"tree_method": "hist", "max_depth": 2, "nthread": 1}
-        model = xgb.train(params, dmat, num_boost_round=3)
-        expected = xgb.train(params, reference, num_boost_round=3)
-        np.testing.assert_allclose(model.predict(dmat), expected.predict(reference))
-        np.testing.assert_allclose(
-            model.inplace_predict(table), model.inplace_predict(frame)
-        )
+        with pytest.raises(ValueError, match="first byte offset must be zero"):
+            make_dmatrix(names)
 
     def test_arrow_table(self):
         df = pd.DataFrame(

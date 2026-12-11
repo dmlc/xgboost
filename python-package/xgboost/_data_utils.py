@@ -3,6 +3,7 @@
 import copy
 import ctypes
 import json
+import struct
 import warnings
 from abc import ABC, abstractmethod
 from functools import cache as fcache
@@ -335,11 +336,16 @@ def _arrow_cat_names_inf(
     mask, offset, data = cats.buffers()
     if mask is not None and cats.null_count != 0:
         raise ValueError("Categories should not contain missing values.")
-    if isinstance(cats, pa.LargeStringArray):
+    assert offset.is_cpu
+    is_large_string = isinstance(cats, pa.LargeStringArray)
+    if struct.unpack_from("=q" if is_large_string else "=i", offset)[0] != 0:
+        raise ValueError(
+            "The first byte offset must be zero for Arrow dictionary category names."
+        )
+    if is_large_string:
         # Arrow narrows the offsets, validates the range, and keeps the string data.
         cats = cats.cast(pa.string())
         mask, offset, data = cats.buffers()
-    assert offset.is_cpu
     off_len = len(cats) + 1
 
     joffset = _arrow_buf_inf(offset.address, "<i4", off_len, None)
