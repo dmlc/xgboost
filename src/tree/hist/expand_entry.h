@@ -5,6 +5,7 @@
 #define XGBOOST_TREE_HIST_EXPAND_ENTRY_H_
 
 #include <ostream>  // for ostream
+#include <utility>  // for pair
 #include <vector>   // for vector
 
 #include "../param.h"      // for SplitEntryContainer
@@ -21,6 +22,16 @@ struct CPUExpandEntry {
 
   [[nodiscard]] float GetLossChange() const { return split.loss_chg; }
   [[nodiscard]] bst_node_t GetNodeId() const { return nid; }
+
+  [[nodiscard]] std::pair<double, double> ChildHessians() const {
+    double left{0.0}, right{0.0};
+    auto n_targets = split.left_sum.size();
+    for (std::size_t t = 0; t < n_targets; ++t) {
+      left += split.left_sum[t].GetHess();
+      right += split.right_sum[t].GetHess();
+    }
+    return {left, right};
+  }
 
   CPUExpandEntry() = default;
   CPUExpandEntry(bst_node_t nidx, bst_node_t depth) : nid{nidx}, depth{depth} {}
