@@ -1878,12 +1878,25 @@ class Booster:
 
     @staticmethod
     def _prepare_parameters(params: Iterable[Tuple[str, Any]]) -> List[Tuple[str, str]]:
+        def to_py(value: Any) -> Any:
+            # Since NumPy 2, a scalar inside a list or tuple is printed as
+            # `np.int64(1)`, which the native parameter parser rejects.
+            if isinstance(value, np.generic):
+                return value.item()
+            if isinstance(value, tuple):
+                return tuple(to_py(v) for v in value)
+            if isinstance(value, list):
+                return [to_py(v) for v in value]
+            return value
+
         prepared = []
         for key, val in params:
             if isinstance(val, np.ndarray):
                 val = val.tolist()
             elif hasattr(val, "__cuda_array_interface__") and hasattr(val, "tolist"):
                 val = val.tolist()
+            elif isinstance(val, (list, tuple)):
+                val = to_py(val)
             if val is not None:
                 prepared.append((key, str(val)))
         return prepared

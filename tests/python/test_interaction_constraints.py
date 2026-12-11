@@ -1,3 +1,5 @@
+from typing import Union
+
 import numpy as np
 import pytest
 
@@ -14,8 +16,11 @@ class TestInteractionConstraints:
     def test_exact_interaction_constraints(self) -> None:
         run_interaction_constraints(tree_method="exact", device="cpu")
 
-    def test_hist_interaction_constraints(self) -> None:
-        run_interaction_constraints(tree_method="hist", device="cpu")
+    @pytest.mark.parametrize("constraints", ["[[0, 1]]", [[np.int64(0), np.int64(1)]]])
+    def test_hist_interaction_constraints(self, constraints: Union[str, list]) -> None:
+        run_interaction_constraints(
+            tree_method="hist", device="cpu", interaction_constraints=constraints
+        )
 
     def test_approx_interaction_constraints(self) -> None:
         run_interaction_constraints(tree_method="approx", device="cpu")
