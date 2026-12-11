@@ -115,7 +115,7 @@ struct GPUHistMakerDevice {
   ~GPUHistMakerDevice() = default;
 
   // Reset values for each update iteration
-  [[nodiscard]] DMatrix* Reset(HostDeviceVector<GradientPair> const* dh_gpair, DMatrix* p_fmat) {
+  void Reset(HostDeviceVector<GradientPair> const* dh_gpair, DMatrix* p_fmat) {
     this->monitor.Start(__func__);
     curt::SetDevice(ctx_->Ordinal());
 
@@ -155,7 +155,6 @@ struct GPUHistMakerDevice {
         ctx_, this->hist_param_->MaxCachedHistNodes(ctx_->Device(), cuts_->TotalBins()),
         cuts_->TotalBins(), false);
     this->monitor.Stop(__func__);
-    return p_fmat;
   }
 
   void EvaluateSplits(DMatrix const* p_fmat, RegTree const& tree,
@@ -424,7 +423,7 @@ struct GPUHistMakerDevice {
                   HostDeviceVector<bst_node_t>* p_out_position) {
     Driver<GPUExpandEntry> driver{param, 1, 1, cuda_impl::kMaxNodeBatchSize};
 
-    p_fmat = this->Reset(gpair_all, p_fmat);
+    this->Reset(gpair_all, p_fmat);
     driver.Push({this->InitRoot(p_fmat, p_tree)});
 
     while (true) {
@@ -472,10 +471,8 @@ std::pair<std::shared_ptr<common::HistogramCuts const>, bool> InitBatchCuts(
 
 class GPUHistMaker : public TreeUpdater {
  public:
-  explicit GPUHistMaker(Context const* ctx, ObjInfo const* task)
-      : TreeUpdater(ctx),
-        task_{task},
-        column_sampler_{std::make_shared<common::ColumnSampler>()} {};
+  explicit GPUHistMaker(Context const* ctx)
+      : TreeUpdater(ctx), column_sampler_{std::make_shared<common::ColumnSampler>()} {}
   std::set<std::string> Configure(const Args& args) override {
     // Used in test to count how many configurations are performed
     LOG(DEBUG) << "[GPU Hist]: Configure";
@@ -501,6 +498,7 @@ class GPUHistMaker : public TreeUpdater {
   void Update(TrainParam const* param, GradientContainer* in_gpair, DMatrix* p_fmat,
               common::Span<HostDeviceVector<bst_node_t>> out_position,
               std::vector<RegTree*> const& trees) override {
+    monitor_.Start(__func__);
     in_gpair->gpair.SetDevice(this->ctx_->Device());
 
     // build tree
@@ -509,9 +507,9 @@ class GPUHistMaker : public TreeUpdater {
       if (in_gpair->HasValueGrad()) {
         CHECK(p_tree->IsMultiTarget());
       }
-      this->InitData(param, p_fmat, p_tree);
+      this->InitData(param, p_fmat);
       if (p_tree->IsMultiTarget()) {
-        p_mtimpl_->UpdateTree(in_gpair, p_fmat, task_, p_tree, &out_position[t_idx]);
+        p_mtimpl_->UpdateTree(in_gpair, p_fmat, p_tree, &out_position[t_idx]);
       } else {
         CHECK_EQ(in_gpair->gpair.Shape(1), 1);
         p_scimpl_->UpdateTree(in_gpair->gpair.Data(), p_fmat, p_tree, &out_position[t_idx]);
@@ -540,28 +538,17 @@ class GPUHistMaker : public TreeUpdater {
         this->ctx_, *param, &hist_maker_param_, this->column_sampler_, batch_ptr, cuts,
         dense_compressed);
 
-    p_last_fmat_ = p_fmat;
     initialised_ = true;
     monitor_.Stop(__func__);
   }
 
-  void InitData(TrainParam const* param, DMatrix* dmat, RegTree const* p_tree) {
+  void InitData(TrainParam const* param, DMatrix* dmat) {
     monitor_.Start(__func__);
     if (!initialised_) {
       this->InitDataOnce(param, dmat);
     }
-    p_last_tree_ = p_tree;
     CHECK(hist_maker_param_.GetInitialised());
     monitor_.Stop(__func__);
-  }
-
-  void UpdateTree(TrainParam const* param, linalg::Matrix<GradientPair>* gpair, DMatrix* p_fmat,
-                  RegTree* p_tree, HostDeviceVector<bst_node_t>* p_out_position) {
-    this->InitData(param, p_fmat, p_tree);
-    gpair->SetDevice(ctx_->Device());
-    auto gpair_hdv = gpair->Data();
-    CHECK(!p_tree->IsMultiTarget());
-    p_scimpl_->UpdateTree(gpair_hdv, p_fmat, p_tree, p_out_position);
   }
 
   [[nodiscard]] char const* Name() const override { return "grow_gpu_hist"; }
@@ -576,17 +563,13 @@ class GPUHistMaker : public TreeUpdater {
 
   HistMakerTrainParam hist_maker_param_;
 
-  DMatrix* p_last_fmat_{nullptr};
-  RegTree const* p_last_tree_{nullptr};
-  ObjInfo const* task_{nullptr};
-
   common::Monitor monitor_;
   std::shared_ptr<common::ColumnSampler> column_sampler_;
 };
 
 XGBOOST_REGISTER_TREE_UPDATER(GPUHistMaker, "grow_gpu_hist")
     .describe("Grow tree with GPU.")
-    .set_body([](Context const* ctx, ObjInfo const* task) { return new GPUHistMaker(ctx, task); });
+    .set_body([](Context const* ctx, ObjInfo const*) { return new GPUHistMaker(ctx); });
 
 class GPUGlobalApproxMaker : public TreeUpdater {
  public:
@@ -620,7 +603,7 @@ class GPUGlobalApproxMaker : public TreeUpdater {
               const std::vector<RegTree*>& trees) override {
     monitor_.Start(__func__);
 
-    this->InitDataOnce(p_fmat);
+    this->InitDataOnce();
     auto gpair = in_gpair->Grad();
     // build tree
     hess_.resize(gpair->Size());
@@ -654,7 +637,7 @@ class GPUGlobalApproxMaker : public TreeUpdater {
     monitor_.Stop(__func__);
   }
 
-  void InitDataOnce(DMatrix* p_fmat) {
+  void InitDataOnce() {
     if (this->initialised_) {
       return;
     }
@@ -663,21 +646,19 @@ class GPUGlobalApproxMaker : public TreeUpdater {
     CHECK(ctx_->IsCUDA()) << error::InvalidCUDAOrdinal();
     evaluator_ = std::make_shared<GPUHistEvaluator>();
 
-    p_last_fmat_ = p_fmat;
     initialised_ = true;
     monitor_.Stop(__func__);
   }
 
-  void InitData(DMatrix* p_fmat, RegTree const* p_tree) {
-    this->InitDataOnce(p_fmat);
-    p_last_tree_ = p_tree;
+  void InitData() {
+    this->InitDataOnce();
     CHECK(hist_maker_param_.GetInitialised());
   }
 
   void UpdateTree(HostDeviceVector<GradientPair>* gpair, DMatrix* p_fmat, RegTree* p_tree,
                   HostDeviceVector<bst_node_t>* p_out_position) {
     monitor_.Start("InitData");
-    this->InitData(p_fmat, p_tree);
+    this->InitData();
     monitor_.Stop("InitData");
 
     gpair->SetDevice(ctx_->Device());
@@ -696,8 +677,6 @@ class GPUGlobalApproxMaker : public TreeUpdater {
   std::shared_ptr<GPUHistEvaluator> evaluator_;
   std::unique_ptr<GPUHistMakerDevice> maker_;
 
-  DMatrix* p_last_fmat_{nullptr};
-  RegTree const* p_last_tree_{nullptr};
   ObjInfo const* task_{nullptr};
 
   common::Monitor monitor_;

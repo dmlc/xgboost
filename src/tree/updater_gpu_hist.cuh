@@ -243,11 +243,8 @@ class MultiTargetHistMaker {
 
   dh::PinnedMemory pinned_;
 
-  void BuildHist(EllpackPage const& page, std::int32_t k, bst_node_t nidx) {
-    this->BuildHist(page, k, std::vector{nidx});
-  }
-
-  void BuildHist(EllpackPage const& page, std::int32_t k, std::vector<bst_node_t> build_nodes) {
+  void BuildHist(EllpackPage const& page, std::int32_t k,
+                 std::vector<bst_node_t> const& build_nodes) {
     xgboost_NVTX_FN_RANGE();
 
     auto d_gpair = this->split_gpair_.View(this->ctx_->Device());
@@ -344,7 +341,7 @@ class MultiTargetHistMaker {
     CHECK_EQ(p_fmat->NumBatches(), this->partitioners_.Size());
     std::int32_t k = 0;
     for (auto const& page : p_fmat->GetBatches<EllpackPage>(ctx_, StaticBatch(true))) {
-      this->BuildHist(page, k, RegTree::kRoot);
+      this->BuildHist(page, k, {RegTree::kRoot});
       ++k;
     }
     this->histogram_.AllReduceHist(ctx_, RegTree::kRoot, 1);
@@ -544,7 +541,7 @@ class MultiTargetHistMaker {
     }
   }
 
-  void UpdateTree(GradientContainer* gpair, DMatrix* p_fmat, ObjInfo const* task, RegTree* p_tree,
+  void UpdateTree(GradientContainer* gpair, DMatrix* p_fmat, RegTree* p_tree,
                   HostDeviceVector<bst_node_t>* p_out_position) {
     xgboost_NVTX_FN_RANGE();
 
@@ -556,7 +553,7 @@ class MultiTargetHistMaker {
     }
     CHECK_LE(split_grad->Shape(1), p_tree->NumTargets());
 
-    this->GrowTree(split_grad, p_fmat, task, p_tree, p_out_position);
+    this->GrowTree(split_grad, p_fmat, p_tree, p_out_position);
 
     if (gpair->HasValueGrad()) {
       this->FinalizeLeafWeights(p_tree);
@@ -565,8 +562,8 @@ class MultiTargetHistMaker {
     }
   }
 
-  void GrowTree(linalg::Matrix<GradientPair>* split_gpair, DMatrix* p_fmat, ObjInfo const*,
-                RegTree* p_tree, HostDeviceVector<bst_node_t>* p_out_position) {
+  void GrowTree(linalg::Matrix<GradientPair>* split_gpair, DMatrix* p_fmat, RegTree* p_tree,
+                HostDeviceVector<bst_node_t>* p_out_position) {
     xgboost_NVTX_FN_RANGE();
     Driver<GPUExpandEntry> driver{param_, split_gpair->Shape(1), p_tree->NumTargets(),
                                   kMaxNodeBatchSize};
