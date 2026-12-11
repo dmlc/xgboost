@@ -216,7 +216,7 @@ class NativeLibLoader {
   /**
    * Loads library from current JAR archive
    * <p/>
-   * The file from JAR is copied into system temporary directory and then loaded.
+   * The file from the JAR is copied into a temporary directory and then loaded.
    * The temporary file is deleted after exiting.
    * Method uses String as filename because the pathname is "abstract", not system-dependent.
    * <p/>
@@ -238,7 +238,7 @@ class NativeLibLoader {
   /**
    * Create a temp file that copies the resource from current JAR archive
    * <p/>
-   * The file from JAR is copied into system temp file.
+   * The file is copied into {@code xgboostruntime.tmpdir}, or the JVM temp directory by default.
    * The temporary file is deleted after exiting.
    * Method uses String as filename because the pathname is "abstract", not system-dependent.
    * <p/>
@@ -273,7 +273,12 @@ class NativeLibLoader {
       throw new IllegalArgumentException("The filename has to be at least 3 characters long.");
     }
     // Prepare temporary file
-    File temp = File.createTempFile(prefix, suffix);
+    String tmpdir = System.getProperty("xgboostruntime.tmpdir");
+    File directory = tmpdir == null ? null : new File(tmpdir);
+    if (directory != null && !directory.isDirectory()) {
+      throw new IOException("xgboostruntime.tmpdir is not a directory: " + directory);
+    }
+    File temp = File.createTempFile(prefix, suffix, directory);
     temp.deleteOnExit();
 
     if (!temp.exists()) {
