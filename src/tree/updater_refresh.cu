@@ -7,7 +7,7 @@
 
 #include "../common/cuda_context.cuh"          // for CUDAContext
 #include "../common/device_helpers.cuh"        // for LaunchN, ToSpan, CopyDeviceSpanToVector
-#include "../common/kernel.h"                   // for KernelRegistration
+#include "../common/kernel.h"                  // for KernelRegistration
 #include "../predictor/gpu_data_accessor.cuh"  // for SparsePageView
 #include "../predictor/predict_fn.h"           // for GetNextNode
 #include "param.h"                             // for GradStats

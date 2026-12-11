@@ -37,8 +37,8 @@ inline bst_node_t AddStats(const RegTree &tree, const RegTree::FVec &feat,
   auto sc_tree = tree.HostScView();
   while (!sc_tree.IsLeaf(pid)) {
     unsigned split_index = sc_tree.SplitIndex(pid);
-    pid = predictor::GetNextNode<true, true>(sc_tree, pid, feat.GetFvalue(split_index),
-                                             sc_tree.cats);
+    pid =
+        predictor::GetNextNode<true, true>(sc_tree, pid, feat.GetFvalue(split_index), sc_tree.cats);
     gstats[pid].Add(gpair[ridx]);
   }
   return pid;
@@ -134,8 +134,8 @@ class TreeRefresher : public TreeUpdater {
     auto gpair = in_gpair->Grad();
     CHECK_EQ(gpair->Shape(1), 1) << MTNotImplemented();
     CHECK_EQ(out_position.size(), trees.size());
-    auto sum_grad = common::DispatchKernel<RefreshStatsKernel>(ctx_, *gpair, p_fmat, trees,
-                                                               out_position);
+    auto sum_grad =
+        common::DispatchKernel<RefreshStatsKernel>(ctx_, *gpair, p_fmat, trees, out_position);
 
     // Synchronize the aggregated result.
     // x2 for gradient and hessian.

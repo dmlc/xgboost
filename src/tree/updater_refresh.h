@@ -6,7 +6,7 @@
 
 #include <vector>  // for vector
 
-#include "param.h"           // for GradStats
+#include "param.h"            // for GradStats
 #include "xgboost/context.h"  // for Context
 #include "xgboost/data.h"     // for DMatrix
 #include "xgboost/host_device_vector.h"
