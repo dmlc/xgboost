@@ -338,16 +338,15 @@ def _arrow_cat_names_inf(
         raise ValueError(
             "The *names* of categories (index) should not contain missing values."
         )
-    assert offset.is_cpu
-    is_large_string = isinstance(cats, pa.LargeStringArray)
-    if struct.unpack_from("=q" if is_large_string else "=i", offset)[0] != 0:
-        raise ValueError(
-            "The first byte offset must be zero for Arrow dictionary category names."
-        )
-    if is_large_string:
+    if isinstance(cats, pa.LargeStringArray):
         # Arrow narrows the offsets, validates the range, and keeps the string data.
         cats = cats.cast(pa.string())
         mask, offset, data = cats.buffers()
+    assert offset.is_cpu
+    if struct.unpack_from("=i", offset)[0] != 0:
+        raise ValueError(
+            "The first byte offset must be zero for Arrow dictionary category names."
+        )
     off_len = len(cats) + 1
 
     joffset = _arrow_buf_inf(offset.address, "<i4", off_len, None)
