@@ -335,7 +335,9 @@ def _arrow_cat_names_inf(
 
     mask, offset, data = cats.buffers()
     if mask is not None and cats.null_count != 0:
-        raise ValueError("Categories should not contain missing values.")
+        raise ValueError(
+            "The *names* of categories (index) should not contain missing values."
+        )
     assert offset.is_cpu
     is_large_string = isinstance(cats, pa.LargeStringArray)
     if struct.unpack_from("=q" if is_large_string else "=i", offset)[0] != 0:
