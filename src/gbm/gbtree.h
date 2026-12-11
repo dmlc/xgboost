@@ -185,6 +185,9 @@ bool SliceTrees(bst_layer_t begin, bst_layer_t end, bst_layer_t step, GBTreeMode
  */
 struct PredictionCacheEntry {
   HostDeviceVector<float> predictions;
+  // The base margin is part of the predictions. A copy is kept to check that the base margin of the
+  // DMatrix has not changed since the predictions were made.
+  HostDeviceVector<float> base_margin;
   std::uint32_t version{0};
 
   PredictionCacheEntry() = default;
