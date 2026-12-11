@@ -288,6 +288,12 @@ def c_array(
     return (ctype * len(values))(*values)
 
 
+def _softmax(x: ArrayLike, axis: Optional[int] = None) -> NumpyOrCupy:
+    """Compute softmax along an axis, or over the whole input if axis is None."""
+    exp = np.exp(x - np.max(x, axis=axis, keepdims=True))
+    return exp / exp.sum(axis=axis, keepdims=True)
+
+
 def _prediction_output(
     shape: CNumericPtr, dims: c_bst_ulong, predts: CFloatPtr, is_cuda: bool
 ) -> NumpyOrCupy:

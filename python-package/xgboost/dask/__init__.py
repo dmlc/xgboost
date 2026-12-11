@@ -93,6 +93,7 @@ from ..core import (
     _check_distributed_params,
     _deprecate_positional_args,
     _expect,
+    _softmax,
 )
 from ..sklearn import (
     XGBClassifier,
@@ -1800,11 +1801,7 @@ class DaskXGBClassifier(XGBClassifierMixIn, DaskScikitLearnBase):
                 iteration_range=iteration_range,
             )
 
-            def _softmax(x: Any) -> Any:
-                e = numpy.exp(x - x.max(axis=1, keepdims=True))
-                return e / e.sum(axis=1, keepdims=True)
-
-            return da.map_blocks(_softmax, margin, dtype=margin.dtype)
+            return da.map_blocks(_softmax, margin, axis=1, dtype=margin.dtype)
         predts = await super()._predict_async(
             data=X,
             output_margin=False,
