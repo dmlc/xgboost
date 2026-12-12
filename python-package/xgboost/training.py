@@ -76,7 +76,8 @@ def train(
     num_boost_round :
         Number of boosting iterations.
     evals :
-        List of validation sets for which metrics will evaluated during training.
+        List of validation sets for which metrics will be evaluated during training.
+        Each dataset name must be unique within this list.
         Validation metrics will help us track the performance of the model.
     obj
         Custom objective function.  See :doc:`Custom Objective
@@ -172,9 +173,14 @@ def train(
     callbacks = [] if callbacks is None else copy.copy(list(callbacks))
     evals = list(evals) if evals else []
 
-    for va, _ in evals:
+    eval_names: set[str] = set()
+    for va, name in evals:
         if not isinstance(va, DMatrix):
             raise TypeError("Invalid type for the `evals`.")
+
+        if name in eval_names:
+            raise ValueError(f"Duplicate dataset name: {name!r}")
+        eval_names.add(name)
 
         if (
             isinstance(va, _RefMixIn)
