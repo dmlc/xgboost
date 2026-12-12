@@ -102,6 +102,9 @@ class TestCallbacks:
         assert len(evals_result["Train"]["error"]) == rounds
         assert len(evals_result["Valid"]["error"]) == rounds
 
+        with pytest.raises(ValueError, match="Duplicate dataset name: 'Valid'"):
+            xgb.train({}, D_train, 2, evals=[(D_train, "Valid"), (D_valid, "Valid")])
+
         for name in ["my train", "my\ttrain"]:
             with pytest.raises(
                 ValueError, match="Dataset name should not contain whitespace"
