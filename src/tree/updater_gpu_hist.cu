@@ -76,7 +76,8 @@ struct GPUHistMakerDevice {
   DeviceHistogramBuilder histogram_;
   LowBitHistograms low_bit_hist_;
   std::unique_ptr<FeatureGroups> groups16_, groups32_;
-  std::uint64_t quant_iteration_{0};
+  // Thrust maps seeds 0 and 1 to the same initial state.
+  std::uint32_t rounding_seed_{1};
   std::vector<bst_idx_t> const batch_ptr_;
   HistMakerTrainParam const* hist_param_;
   std::shared_ptr<common::HistogramCuts const> const cuts_;
@@ -139,7 +140,7 @@ struct GPUHistMakerDevice {
           << "Negative Hessians require at least 32-bit histogram fields.";
       low_bit_hist_.Reset(cuts_->TotalBins(),
                           hist_param_->MaxCachedHistNodes(ctx_->Device(), cuts_->TotalBins()));
-      CalcLowBitGpairs(ctx_, gpair, (*quantiser)[0], param.stochastic_rounding, quant_iteration_++,
+      CalcLowBitGpairs(ctx_, gpair, (*quantiser)[0], param.stochastic_rounding, rounding_seed_++,
                        &d_gpair);
     } else {
       quantiser = std::make_unique<GradientQuantiserGroup>(ctx_, gpair);

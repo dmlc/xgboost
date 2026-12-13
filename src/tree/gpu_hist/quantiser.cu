@@ -5,6 +5,7 @@
 #include <thrust/iterator/transform_iterator.h>  // for make_transform_iterator
 
 #include <algorithm>
+#include <cmath>                // for nextafter
 #include <cstdint>              // uint32_t, int32_t
 #include <cuda/functional>      // for proclaim_copyable_arguments
 #include <cuda/std/functional>  // for plus
@@ -15,6 +16,7 @@
 #include "../../common/deterministic.cuh"
 #include "../../common/device_helpers.cuh"
 #include "../../common/linalg_op.cuh"  // for tbegin, tcbegin
+#include "../../common/random.cuh"     // for DefaultRng, UniformRealDistribution
 #include "quantiser.cuh"
 #include "xgboost/base.h"
 
@@ -167,16 +169,6 @@ GradientQuantiserGroup::GradientQuantiserGroup(Context const* ctx,
 }
 
 namespace {
-XGBOOST_DEVICE float HashToUnitFloat(std::uint64_t x) {
-  x ^= x >> 30;
-  x *= 0xbf58476d1ce4e5b9ULL;
-  x ^= x >> 27;
-  x *= 0x94d049bb133111ebULL;
-  x ^= x >> 31;
-  constexpr float kScale = 1.0f / static_cast<float>(1ULL << 24);
-  return static_cast<float>(x >> 40) * kScale;
-}
-
 template <typename Encode>
 void TransformGpairs(Context const* ctx, linalg::MatrixView<GradientPair const> gpairs,
                      linalg::Matrix<GradientPairInt64>* p_out, Encode encode) {
@@ -208,13 +200,21 @@ void CalcQuantizedGpairs(Context const* ctx, linalg::MatrixView<GradientPair con
 }
 
 void CalcLowBitGpairs(Context const* ctx, linalg::MatrixView<GradientPair const> gpairs,
-                      GradientQuantiser quantiser, bool stochastic, std::uint64_t seed,
+                      GradientQuantiser quantiser, bool stochastic_rounding, std::uint32_t seed,
                       linalg::Matrix<GradientPairInt64>* p_out) {
+  // A uniform draw can round to 1 in float. Keep exactly integral values in their bin.
+  auto max_offset = std::nextafter(1.0f, 0.0f);
   TransformGpairs(ctx, gpairs, p_out,
-                  [=] XGBOOST_DEVICE(GradientPair g, std::size_t row, bst_target_t) {
-                    auto index = seed + 2 * static_cast<std::uint64_t>(row);
-                    return quantiser.ToFixedPoint(g, stochastic ? HashToUnitFloat(index) : 0.5f,
-                                                  stochastic ? HashToUnitFloat(index + 1) : 0.5f);
+                  [=] XGBOOST_DEVICE(GradientPair gpair, std::size_t ridx, bst_target_t) {
+                    if (!stochastic_rounding) {
+                      return quantiser.ToFixedPoint(gpair, 0.5f, 0.5f);
+                    }
+                    common::cuda_impl::DefaultRng rng{seed};
+                    rng.discard(2 * ridx);
+                    common::cuda_impl::UniformRealDistribution<float> dist;
+                    auto grad_offset = fminf(dist(rng), max_offset);
+                    auto hess_offset = fminf(dist(rng), max_offset);
+                    return quantiser.ToFixedPoint(gpair, grad_offset, hess_offset);
                   });
 }
 }  // namespace xgboost::tree

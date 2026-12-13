@@ -159,6 +159,6 @@ void CalcQuantizedGpairs(Context const* ctx, linalg::MatrixView<GradientPair con
                          common::Span<GradientQuantiser const> roundings,
                          linalg::Matrix<GradientPairInt64>* p_out);
 void CalcLowBitGpairs(Context const* ctx, linalg::MatrixView<GradientPair const> gpairs,
-                      GradientQuantiser quantiser, bool stochastic, std::uint64_t seed,
+                      GradientQuantiser quantiser, bool stochastic_rounding, std::uint32_t seed,
                       linalg::Matrix<GradientPairInt64>* p_out);
 }  // namespace xgboost::tree
