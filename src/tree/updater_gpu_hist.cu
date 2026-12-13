@@ -362,12 +362,16 @@ struct GPUHistMakerDevice {
         if (param.use_quantized_grad && k == 0) {
           // Multi-page construction starts before later pages have been partitioned.
           // The dataset row count is a safe upper bound across all pages.
-          for (auto const& children : {&hist_nodes.build, &hist_nodes.siblings}) {
-            for (auto id : *children) {
-              auto rows = partitioners_.Size() == 1 ? partitioners_.At(k)->GetRows(id).size()
-                                                    : p_fmat->Info().num_row_;
-              low_bit_hist_.Allocate(ctx_, id, BitsForRows(rows));
-            }
+          auto bits_for_node = [&](bst_node_t id) {
+            auto rows = partitioners_.Size() == 1 ? partitioners_.At(k)->GetRows(id).size()
+                                                  : p_fmat->Info().num_row_;
+            return BitsForRows(rows);
+          };
+          for (std::size_t i = 0; i < hist_nodes.parents.size(); ++i) {
+            auto built = hist_nodes.build[i], sibling = hist_nodes.siblings[i];
+            low_bit_hist_.Allocate(ctx_, built, bits_for_node(built));
+            low_bit_hist_.AllocateSibling(ctx_, hist_nodes.parents[i], sibling,
+                                          bits_for_node(sibling));
           }
         }
         // Build histograms.
