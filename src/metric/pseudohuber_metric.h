@@ -18,7 +18,13 @@ struct EvalRowPseudoHuber {
 
   XGBOOST_DEVICE bst_float operator()(bst_float label, bst_float pred) const {
     auto a = label - pred;
-    return common::Sqr(slope) * (std::sqrt((1 + common::Sqr(a / slope))) - 1);
+    auto z_sq = common::Sqr(a / slope);
+    auto root = std::sqrt(1.0f + z_sq);
+    if (z_sq < 1.0f) {
+      // Rationalize the difference when root is close to one.
+      return a * (a / (root + 1.0f));
+    }
+    return common::Sqr(slope) * (root - 1.0f);
   }
 };
 
