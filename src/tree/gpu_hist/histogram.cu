@@ -16,7 +16,7 @@
 #include "../../common/device_helpers.cuh"
 #include "../../data/ellpack_page.cuh"
 #include "histogram.cuh"
-#include "packed_hist.cuh"
+#include "low_bit_histogram.cuh"
 #include "row_partitioner.cuh"
 #include "xgboost/base.h"
 
@@ -139,15 +139,6 @@ namespace {
 // Packed words can be added atomically because the leaf bound prevents the Hessian
 // field from carrying into the gradient field.
 template <typename Bin>
-XGBOOST_DEV_INLINE Bin PackBin(GradientPairInt64 const& g) {
-  if constexpr (sizeof(Bin) == 4) {
-    return packed_hist::PackGpair16(g);
-  } else {
-    return packed_hist::PackGpair32(g);
-  }
-}
-
-template <typename Bin>
 XGBOOST_DEV_INLINE void AddWord(Bin* ptr, Bin value) {
   using Word = std::conditional_t<sizeof(Bin) == 4, unsigned int, unsigned long long>;
   atomicAdd(reinterpret_cast<Word*>(ptr), static_cast<Word>(value));
@@ -198,7 +189,7 @@ __device__ void HistKernelSegment(Accessor const& matrix, FeatureGroup const& gr
         atomicAdd(fields, static_cast<unsigned int>(g.GetQuantisedHess()));
         atomicAdd(fields + 1, static_cast<unsigned int>(g.GetQuantisedGrad()));
       } else {
-        AddWord(dest, PackBin<Bin>(g));
+        AddWord(dest, packed_hist::Pack<Bin>(g));
       }
     } else if constexpr (Policy::kSharedMem) {
       smem_hist.Add(bin - group.start_bin, g);
@@ -487,7 +478,7 @@ struct HistKernel {
       return;
     }
 
-    std::size_t shmem_bytes = feature_groups.ShmemSize();
+    std::size_t shmem_bytes = feature_groups.ShmemSize(sizeof(Bin));
     bool use_shared = !force_global && shmem_bytes <= this->max_shared_bytes;
     shmem_bytes = use_shared ? shmem_bytes : 0;
 
@@ -596,11 +587,12 @@ void DeviceHistogramBuilder::BuildHistogram(Context const* ctx, EllpackAccessor 
                        {histogram});
 }
 
+template <typename Bin>
 void DeviceHistogramBuilder::BuildHistogram(
     Context const* ctx, EllpackAccessor const& matrix, FeatureGroups const& feature_groups,
     linalg::MatrixView<GradientPairInt64 const> gpair,
     std::vector<common::Span<cuda_impl::RowIndexT const>> const& ridxs,
-    std::vector<common::Span<GradientPairInt64>> const& hists) {
+    std::vector<common::Span<Bin>> const& hists) {
   this->monitor_.Start(__func__);
   std::visit(
       [&](auto&& matrix) {
@@ -610,29 +602,23 @@ void DeviceHistogramBuilder::BuildHistogram(
   this->monitor_.Stop(__func__);
 }
 
-template <typename Bin>
-void DeviceHistogramBuilder::BuildPackedHistogram(
-    Context const* ctx, EllpackAccessor const& matrix, FeatureGroups const& groups,
-    linalg::MatrixView<GradientPairInt64 const> gpair,
-    std::vector<common::Span<cuda_impl::RowIndexT const>> const& rows,
-    std::vector<common::Span<Bin>> const& hists) {
-  CHECK_EQ(gpair.Shape(1), 1);
-  std::visit(
-      [&](auto const& acc) { this->p_impl_->BuildHistogram(ctx, acc, groups, gpair, rows, hists); },
-      matrix);
-}
-
-template void DeviceHistogramBuilder::BuildPackedHistogram<std::int32_t>(
+template void DeviceHistogramBuilder::BuildHistogram<std::int32_t>(
     Context const*, EllpackAccessor const&, FeatureGroups const&,
     linalg::MatrixView<GradientPairInt64 const>,
     std::vector<common::Span<cuda_impl::RowIndexT const>> const&,
     std::vector<common::Span<std::int32_t>> const&);
 
-template void DeviceHistogramBuilder::BuildPackedHistogram<std::int64_t>(
+template void DeviceHistogramBuilder::BuildHistogram<std::int64_t>(
     Context const*, EllpackAccessor const&, FeatureGroups const&,
     linalg::MatrixView<GradientPairInt64 const>,
     std::vector<common::Span<cuda_impl::RowIndexT const>> const&,
     std::vector<common::Span<std::int64_t>> const&);
+
+template void DeviceHistogramBuilder::BuildHistogram<GradientPairInt64>(
+    Context const*, EllpackAccessor const&, FeatureGroups const&,
+    linalg::MatrixView<GradientPairInt64 const>,
+    std::vector<common::Span<cuda_impl::RowIndexT const>> const&,
+    std::vector<common::Span<GradientPairInt64>> const&);
 
 void DeviceHistogramBuilder::AllReduceHist(Context const* ctx, bst_node_t nidx,
                                            std::size_t num_histograms) {
@@ -672,14 +658,14 @@ void DeviceHistogramStorage::AllocateChildren(Context const* ctx,
 
 namespace {
 struct SubtractionHists {
-  GradientPairInt64 const* built;
-  GradientPairInt64* sibling;
+  packed_hist::HistogramView parent, built, sibling;
 };
 }  // anonymous namespace
 
 std::vector<bst_node_t> DeviceHistogramBuilder::SubtractHist(
     Context const* ctx, common::Span<bst_node_t const> parents,
-    common::Span<bst_node_t const> build, common::Span<bst_node_t const> siblings) {
+    common::Span<bst_node_t const> build, common::Span<bst_node_t const> siblings,
+    LowBitHistograms* packed) {
   this->monitor_.Start(__func__);
   CHECK_EQ(parents.size(), build.size());
   CHECK_EQ(parents.size(), siblings.size());
@@ -687,11 +673,15 @@ std::vector<bst_node_t> DeviceHistogramBuilder::SubtractHist(
   std::vector<SubtractionHists> h_nodes;
   h_nodes.reserve(parents.size());
   for (std::size_t i = 0; i < parents.size(); ++i) {
-    auto sibling = hist_.ReuseParent(parents[i], siblings[i]);
-    if (sibling.empty()) {
+    using View = packed_hist::HistogramView;
+    auto parent = packed ? packed->TakeParent(parents[i])
+                         : View::Expanded(hist_.ReuseParent(parents[i], siblings[i]));
+    if (!parent.words) {
       need_build.push_back(siblings[i]);
     } else {
-      h_nodes.push_back({hist_.GetNodeHistogram(build[i]).data(), sibling.data()});
+      auto child =
+          packed ? packed->Get(build[i]) : View::Expanded(hist_.GetNodeHistogram(build[i]));
+      h_nodes.push_back({parent, child, packed ? packed->Get(siblings[i]) : parent});
     }
   }
   if (h_nodes.empty()) {
@@ -709,7 +699,7 @@ std::vector<bst_node_t> DeviceHistogramBuilder::SubtractHist(
   dh::LaunchN(n_bins * h_nodes.size(), stream, [=] __device__(std::size_t idx) {
     auto const& node = d_nodes[idx / n_bins];
     auto i = idx % n_bins;
-    node.sibling[i] -= LoadGpair(node.built + i);
+    node.sibling.Store(i, node.parent.Load(i) - node.built.Load(i));
   });
   this->monitor_.Stop(__func__);
   return need_build;

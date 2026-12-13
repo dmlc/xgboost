@@ -205,6 +205,7 @@ class DeviceHistogramStorage {
   }
 };
 
+class LowBitHistograms;
 struct HistKernel;
 
 class DeviceHistogramBuilder {
@@ -230,18 +231,12 @@ class DeviceHistogramBuilder {
    * @param ridxs One span of row indices for each node, empty nodes are allowed.
    * @param hists One histogram for each node, must match `ridxs`.
    */
+  template <typename Bin = GradientPairInt64>
   void BuildHistogram(Context const* ctx, EllpackAccessor const& matrix,
                       FeatureGroups const& feature_groups,
                       linalg::MatrixView<GradientPairInt64 const> gpair,
                       std::vector<common::Span<std::uint32_t const>> const& ridxs,
-                      std::vector<common::Span<GradientPairInt64>> const& hists);
-
-  template <typename Bin>
-  void BuildPackedHistogram(Context const* ctx, EllpackAccessor const& matrix,
-                            FeatureGroups const& groups,
-                            linalg::MatrixView<GradientPairInt64 const> gpair,
-                            std::vector<common::Span<std::uint32_t const>> const& rows,
-                            std::vector<common::Span<Bin>> const& hists);
+                      std::vector<common::Span<Bin>> const& hists);
 
   [[nodiscard]] auto GetNodeHistogram(bst_node_t nidx) { return hist_.GetNodeHistogram(nidx); }
 
@@ -252,7 +247,8 @@ class DeviceHistogramBuilder {
   [[nodiscard]] std::vector<bst_node_t> SubtractHist(Context const* ctx,
                                                      common::Span<bst_node_t const> parents,
                                                      common::Span<bst_node_t const> build,
-                                                     common::Span<bst_node_t const> siblings);
+                                                     common::Span<bst_node_t const> siblings,
+                                                     LowBitHistograms* packed = nullptr);
 
   void AllocateHistograms(Context const* ctx, std::vector<bst_node_t> const& nodes) {
     this->monitor_.Start(__func__);

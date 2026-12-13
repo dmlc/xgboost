@@ -58,10 +58,13 @@ class GradientQuantiser {
   GradientPairPrecise to_floating_point_;
 
   template <typename GradientPairT>
-  [[nodiscard]] XGBOOST_DEVICE GradientPairInt64
-  ToFixedPointImpl(GradientPairT const& gpair) const {
-    auto grad = static_cast<GradientPairInt64::ValueT>(gpair.GetGrad() * to_fixed_point_.GetGrad());
-    auto hess = static_cast<GradientPairInt64::ValueT>(gpair.GetHess() * to_fixed_point_.GetHess());
+  [[nodiscard]] XGBOOST_DEVICE GradientPairInt64 ToFixedPointImpl(GradientPairT const& gpair,
+                                                                  double grad_offset = 0,
+                                                                  double hess_offset = 0) const {
+    auto grad = static_cast<GradientPairInt64::ValueT>(gpair.GetGrad() * to_fixed_point_.GetGrad() +
+                                                       grad_offset);
+    auto hess = static_cast<GradientPairInt64::ValueT>(gpair.GetHess() * to_fixed_point_.GetHess() +
+                                                       hess_offset);
     // Preserve positive curvature through fixed-point truncation.
     if (gpair.GetHess() > 0.0 && hess == 0) {
       hess = 1;
@@ -74,6 +77,11 @@ class GradientQuantiser {
   // Used for test
   GradientQuantiser(GradientPairPrecise to_fixed, GradientPairPrecise to_float)
       : to_fixed_point_{to_fixed}, to_floating_point_{to_float} {}
+  [[nodiscard]] XGBOOST_DEVICE GradientPairInt64 ToFixedPoint(GradientPair const& gpair,
+                                                              float grad_offset,
+                                                              float hess_offset) const {
+    return ToFixedPointImpl(gpair, gpair.GetGrad() >= 0 ? grad_offset : -grad_offset, hess_offset);
+  }
   [[nodiscard]] XGBOOST_DEVICE GradientPairInt64 ToFixedPoint(GradientPair const& gpair) const {
     return this->ToFixedPointImpl(gpair);
   }
@@ -122,6 +130,7 @@ class GradientQuantiserGroup {
  private:
   std::vector<GradientQuantiser> h_quantizers_;
   dh::DeviceUVector<GradientQuantiser> d_quantizers_;
+  void CopyToDevice(Context const* ctx);
 
  public:
   GradientQuantiserGroup() = default;
@@ -130,9 +139,9 @@ class GradientQuantiserGroup {
   /** @brief Convenience constructor from a vector (single-target). */
   GradientQuantiserGroup(Context const* ctx, linalg::VectorView<GradientPair const> gpair);
 
-  /** @brief Build from explicit host quantisers (e.g. low-bit LGB scales). */
-  static GradientQuantiserGroup FromQuantisers(Context const* ctx,
-                                               std::vector<GradientQuantiser> quantisers);
+  // Single-GPU low-bit quantisation uses the per-channel maximum absolute value.
+  GradientQuantiserGroup(Context const* ctx, linalg::MatrixView<GradientPair const> gpairs,
+                         int bins);
 
   [[nodiscard]] common::Span<GradientQuantiser const> DeviceSpan() const {
     return dh::ToSpan(this->d_quantizers_);
@@ -146,4 +155,7 @@ class GradientQuantiserGroup {
 void CalcQuantizedGpairs(Context const* ctx, linalg::MatrixView<GradientPair const> gpairs,
                          common::Span<GradientQuantiser const> roundings,
                          linalg::Matrix<GradientPairInt64>* p_out);
+void CalcLowBitGpairs(Context const* ctx, linalg::MatrixView<GradientPair const> gpairs,
+                      GradientQuantiser quantiser, bool stochastic, std::uint64_t seed,
+                      linalg::Matrix<GradientPairInt64>* p_out);
 }  // namespace xgboost::tree

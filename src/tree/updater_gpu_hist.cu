@@ -31,7 +31,6 @@
 #include "gpu_hist/expand_entry.cuh"
 #include "gpu_hist/feature_groups.cuh"  // for FeatureGroups
 #include "gpu_hist/histogram.cuh"
-#include "gpu_hist/low_bit_quantiser.cuh"
 #include "gpu_hist/quantiser.cuh"        // for GradientQuantiser
 #include "gpu_hist/row_partitioner.cuh"  // for RowPartitioner
 #include "gpu_hist/sampler.cuh"          // for GradientBasedSampler
@@ -132,20 +131,16 @@ struct GPUHistMakerDevice {
 
     auto const& info = p_fmat->Info();
 
+    auto gpair = linalg::MakeTensorView(ctx_, dh_gpair->ConstDeviceSpan(), dh_gpair->Size(), 1);
     if (param.use_quantized_grad) {
       CHECK(!collective::IsDistributed()) << "Low-bit GPU hist requires a single GPU.";
-      auto scales =
-          DiscretizeGradientsToInt(ctx_, dh_gpair->ConstDeviceSpan(), param.num_grad_quant_bins,
-                                   param.stochastic_rounding, quant_iteration_++, &d_gpair);
-      this->quantiser = std::make_unique<GradientQuantiserGroup>();
-      MakeLowBitQuantiserGroup(ctx_, scales, quantiser.get());
+      quantiser = std::make_unique<GradientQuantiserGroup>(ctx_, gpair, param.num_grad_quant_bins);
       low_bit_hist_.Reset(cuts_->TotalBins(),
                           hist_param_->MaxCachedHistNodes(ctx_->Device(), cuts_->TotalBins()));
+      CalcLowBitGpairs(ctx_, gpair, (*quantiser)[0], param.stochastic_rounding, quant_iteration_++,
+                       &d_gpair);
     } else {
-      this->quantiser = std::make_unique<GradientQuantiserGroup>(
-          ctx_, linalg::MakeVec(this->ctx_->Device(), dh_gpair->ConstDeviceSpan()));
-      auto gpair =
-          linalg::MakeTensorView(this->ctx_, dh_gpair->ConstDeviceSpan(), dh_gpair->Size(), 1);
+      quantiser = std::make_unique<GradientQuantiserGroup>(ctx_, gpair);
       CalcQuantizedGpairs(this->ctx_, gpair, this->quantiser->DeviceSpan(), &this->d_gpair);
     }
 
@@ -206,29 +201,26 @@ struct GPUHistMakerDevice {
 
   // Keep main's batched construction. Each launch groups nodes of the same physical width.
   template <typename Bin>
-  void BuildLowBitBatch(EllpackAccessor const& acc, std::int32_t page,
-                        std::vector<bst_node_t> const& nodes, FeatureGroups const& groups) {
+  void BuildBatch(EllpackAccessor const& acc, std::int32_t page,
+                  std::vector<bst_node_t> const& nodes, FeatureGroups const& groups) {
     std::vector<common::Span<cuda_impl::RowIndexT const>> rows;
     std::vector<common::Span<Bin>> hists;
     for (auto id : nodes) {
-      auto hist = low_bit_hist_.Get(id);
-      auto bits = std::max<int>(16, hist.bits);
-      if (bits != sizeof(Bin) * 4) {
+      auto view = param.use_quantized_grad
+                      ? low_bit_hist_.Get(id)
+                      : packed_hist::HistogramView::Expanded(histogram_.GetNodeHistogram(id));
+      if (view.bits != sizeof(Bin) * 4) {
         continue;
       }
       auto indices = partitioners_.At(page)->GetRows(id);
       if (!indices.empty()) {
         rows.push_back(indices);
-        hists.emplace_back(reinterpret_cast<Bin*>(hist.words), cuts_->TotalBins());
+        hists.emplace_back(reinterpret_cast<Bin*>(view.words), cuts_->TotalBins());
       }
     }
     if (!rows.empty()) {
       auto gpairs = d_gpair.View(ctx_->Device());
-      if constexpr (std::is_same_v<Bin, GradientPairInt64>) {
-        histogram_.BuildHistogram(ctx_, acc, groups, gpairs, rows, hists);
-      } else {
-        histogram_.BuildPackedHistogram(ctx_, acc, groups, gpairs, rows, hists);
-      }
+      histogram_.BuildHistogram(ctx_, acc, groups, gpairs, rows, hists);
     }
   }
 
@@ -236,33 +228,12 @@ struct GPUHistMakerDevice {
   void BuildHist(EllpackPage const& page, std::int32_t k,
                  std::vector<bst_node_t> const& build_nidx) {
     monitor.Start(__func__);
+    auto acc = page.Impl()->GetDeviceEllpack(ctx_, {});
     if (param.use_quantized_grad) {
-      auto acc = page.Impl()->GetDeviceEllpack(ctx_, {});
-      BuildLowBitBatch<std::int32_t>(acc, k, build_nidx, *groups16_);
-      BuildLowBitBatch<std::int64_t>(acc, k, build_nidx, *groups32_);
-      BuildLowBitBatch<GradientPairInt64>(acc, k, build_nidx, *feature_groups_);
-      monitor.Stop(__func__);
-      return;
+      BuildBatch<std::int32_t>(acc, k, build_nidx, *groups16_);
+      BuildBatch<std::int64_t>(acc, k, build_nidx, *groups32_);
     }
-    std::vector<common::Span<GradientPairInt64>> h_hists;
-    std::vector<common::Span<cuda_impl::RowIndexT const>> h_ridxs;
-    for (auto nidx : build_nidx) {
-      auto d_ridx = partitioners_.At(k)->GetRows(nidx);
-      if (d_ridx.empty()) {
-        // An external memory page or a row-split worker can have no rows for a node.
-        continue;
-      }
-      h_ridxs.push_back(d_ridx);
-      h_hists.push_back(histogram_.GetNodeHistogram(nidx));
-    }
-    if (h_ridxs.empty()) {
-      monitor.Stop(__func__);
-      return;
-    }
-
-    auto acc = page.Impl()->GetDeviceEllpack(this->ctx_, {});
-    auto gpair = this->d_gpair.View(this->ctx_->Device());
-    this->histogram_.BuildHistogram(ctx_, acc, *feature_groups_, gpair, h_ridxs, h_hists);
+    BuildBatch<GradientPairInt64>(acc, k, build_nidx, *feature_groups_);
     monitor.Stop(__func__);
   }
 
@@ -279,9 +250,8 @@ struct GPUHistMakerDevice {
     }
     // Perform subtraction for sibling nodes
     auto need_build =
-        param.use_quantized_grad
-            ? low_bit_hist_.Subtract(ctx_, nodes.parents, nodes.build, nodes.siblings)
-            : this->histogram_.SubtractHist(ctx_, nodes.parents, nodes.build, nodes.siblings);
+        this->histogram_.SubtractHist(ctx_, nodes.parents, nodes.build, nodes.siblings,
+                                      param.use_quantized_grad ? &low_bit_hist_ : nullptr);
     if (need_build.empty()) {
       this->monitor.Stop(__func__);
       return;

@@ -20,6 +20,13 @@
 
 namespace xgboost::tree {
 namespace {
+struct AbsMax {
+  XGBOOST_DEVICE GradientPair operator()(GradientPair a, GradientPair b) const {
+    return {fmaxf(fabsf(a.GetGrad()), fabsf(b.GetGrad())),
+            fmaxf(fabsf(a.GetHess()), fabsf(b.GetHess()))};
+  }
+};
+
 struct Pair {
   GradientPairPrecise first;
   GradientPairPrecise second;
@@ -113,11 +120,7 @@ GradientQuantiserGroup::GradientQuantiserGroup(Context const* ctx,
     h_quantizers_[t] = BuildQuantiserFromPair(h_pairs[t], n_samples);
   }
 
-  // Copy to device.
-  d_quantizers_.resize(n_targets);
-  dh::safe_cuda(cudaMemcpyAsync(d_quantizers_.data(), h_quantizers_.data(),
-                                n_targets * sizeof(GradientQuantiser), cudaMemcpyHostToDevice,
-                                ctx->CUDACtx()->Stream()));
+  this->CopyToDevice(ctx);
 }
 
 GradientQuantiserGroup::GradientQuantiserGroup(Context const* ctx,
@@ -125,20 +128,46 @@ GradientQuantiserGroup::GradientQuantiserGroup(Context const* ctx,
     : GradientQuantiserGroup(
           ctx, linalg::MakeTensorView(ctx, gpair.Values(), gpair.Size(), bst_target_t{1})) {}
 
-GradientQuantiserGroup GradientQuantiserGroup::FromQuantisers(
-    Context const* ctx, std::vector<GradientQuantiser> quantisers) {
-  GradientQuantiserGroup group;
-  group.h_quantizers_ = std::move(quantisers);
-  group.d_quantizers_.resize(group.h_quantizers_.size());
-  dh::safe_cuda(cudaMemcpyAsync(group.d_quantizers_.data(), group.h_quantizers_.data(),
-                                group.h_quantizers_.size() * sizeof(GradientQuantiser),
+void GradientQuantiserGroup::CopyToDevice(Context const* ctx) {
+  d_quantizers_.resize(h_quantizers_.size());
+  dh::safe_cuda(cudaMemcpyAsync(d_quantizers_.data(), h_quantizers_.data(),
+                                h_quantizers_.size() * sizeof(GradientQuantiser),
                                 cudaMemcpyHostToDevice, ctx->CUDACtx()->Stream()));
-  return group;
 }
 
-void CalcQuantizedGpairs(Context const* ctx, linalg::MatrixView<GradientPair const> gpairs,
-                         common::Span<GradientQuantiser const> roundings,
-                         linalg::Matrix<GradientPairInt64>* p_out) {
+GradientQuantiserGroup::GradientQuantiserGroup(Context const* ctx,
+                                               linalg::MatrixView<GradientPair const> gpairs,
+                                               int bins) {
+  CHECK_EQ(gpairs.Shape(1), 1);
+  CHECK_GE(bins, 2);
+  CHECK_LE(bins, 127);
+  auto it = linalg::tcbegin(gpairs);
+  auto maxima = dh::Reduce(ctx->CUDACtx()->CTP(), it, it + gpairs.Size(), GradientPair{}, AbsMax{});
+  double g = maxima.GetGrad(), h = maxima.GetHess();
+  if (g != 0 || h != 0) {
+    g = (g > 0 ? g : 1.0) / (bins / 2);
+    h = (h > 0 ? h : 1.0) / bins;
+  } else {
+    g = h = 1.0;
+  }
+  h_quantizers_.emplace_back(GradientPairPrecise{1.0 / g, 1.0 / h}, GradientPairPrecise{g, h});
+  this->CopyToDevice(ctx);
+}
+
+namespace {
+XGBOOST_DEVICE float HashToUnitFloat(std::uint64_t x) {
+  x ^= x >> 30;
+  x *= 0xbf58476d1ce4e5b9ULL;
+  x ^= x >> 27;
+  x *= 0x94d049bb133111ebULL;
+  x ^= x >> 31;
+  constexpr float kScale = 1.0f / static_cast<float>(1ULL << 24);
+  return static_cast<float>(x >> 40) * kScale;
+}
+
+template <typename Encode>
+void TransformGpairs(Context const* ctx, linalg::MatrixView<GradientPair const> gpairs,
+                     linalg::Matrix<GradientPairInt64>* p_out, Encode encode) {
   auto shape = gpairs.Shape();
   if (p_out->Empty()) {
     *p_out = linalg::Matrix<GradientPairInt64>{shape, ctx->Device(), linalg::kF};
@@ -151,8 +180,29 @@ void CalcQuantizedGpairs(Context const* ctx, linalg::MatrixView<GradientPair con
   auto it = dh::MakeIndexTransformIter([=] XGBOOST_DEVICE(std::size_t i) {
     auto [ridx, target_idx] = linalg::UnravelIndex(i, gpairs.Shape());
     auto g = gpairs(ridx, target_idx);
-    return roundings[target_idx].ToFixedPoint(g);
+    return encode(g, ridx, target_idx);
   });
   thrust::copy_n(ctx->CUDACtx()->CTP(), it, gpairs.Size(), linalg::tbegin(out_gpair));
+}
+}  // namespace
+
+void CalcQuantizedGpairs(Context const* ctx, linalg::MatrixView<GradientPair const> gpairs,
+                         common::Span<GradientQuantiser const> roundings,
+                         linalg::Matrix<GradientPairInt64>* p_out) {
+  TransformGpairs(ctx, gpairs, p_out,
+                  [=] XGBOOST_DEVICE(GradientPair g, std::size_t, bst_target_t t) {
+                    return roundings[t].ToFixedPoint(g);
+                  });
+}
+
+void CalcLowBitGpairs(Context const* ctx, linalg::MatrixView<GradientPair const> gpairs,
+                      GradientQuantiser quantiser, bool stochastic, std::uint64_t seed,
+                      linalg::Matrix<GradientPairInt64>* p_out) {
+  TransformGpairs(ctx, gpairs, p_out,
+                  [=] XGBOOST_DEVICE(GradientPair g, std::size_t row, bst_target_t) {
+                    auto index = seed + 2 * static_cast<std::uint64_t>(row);
+                    return quantiser.ToFixedPoint(g, stochastic ? HashToUnitFloat(index) : 0.5f,
+                                                  stochastic ? HashToUnitFloat(index + 1) : 0.5f);
+                  });
 }
 }  // namespace xgboost::tree

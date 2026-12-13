@@ -14,7 +14,7 @@
 namespace xgboost::tree {
 FeatureGroups::FeatureGroups(common::HistogramCuts const& cuts, bool is_dense, size_t shm_size,
                              std::size_t bin_bytes)
-    : max_group_bins{0}, bin_bytes{bin_bytes} {
+    : max_group_bins{0} {
   // Only use a single feature group for sparse matrices.
   bool single_group = !is_dense;
   if (single_group) {
