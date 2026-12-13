@@ -20,10 +20,20 @@
 
 namespace xgboost::tree {
 namespace {
-struct AbsMax {
-  XGBOOST_DEVICE GradientPair operator()(GradientPair a, GradientPair b) const {
-    return {fmaxf(fabsf(a.GetGrad()), fabsf(b.GetGrad())),
-            fmaxf(fabsf(a.GetHess()), fabsf(b.GetHess()))};
+struct QuantisationRange {
+  float abs_grad, min_hess, max_hess;
+};
+
+struct RowRange {
+  XGBOOST_DEVICE QuantisationRange operator()(GradientPair row) const {
+    return {fabsf(row.GetGrad()), row.GetHess(), row.GetHess()};
+  }
+};
+
+struct MergeRange {
+  XGBOOST_DEVICE QuantisationRange operator()(QuantisationRange a, QuantisationRange b) const {
+    return {fmaxf(a.abs_grad, b.abs_grad), fminf(a.min_hess, b.min_hess),
+            fmaxf(a.max_hess, b.max_hess)};
   }
 };
 
@@ -141,9 +151,11 @@ GradientQuantiserGroup::GradientQuantiserGroup(Context const* ctx,
   CHECK_EQ(gpairs.Shape(1), 1);
   CHECK_GE(bins, 2);
   CHECK_LE(bins, 127);
-  auto it = linalg::tcbegin(gpairs);
-  auto maxima = dh::Reduce(ctx->CUDACtx()->CTP(), it, it + gpairs.Size(), GradientPair{}, AbsMax{});
-  double g = maxima.GetGrad(), h = maxima.GetHess();
+  auto it = thrust::make_transform_iterator(linalg::tcbegin(gpairs), RowRange{});
+  auto range =
+      dh::Reduce(ctx->CUDACtx()->CTP(), it, it + gpairs.Size(), QuantisationRange{}, MergeRange{});
+  has_negative_hess_ = range.min_hess < 0;
+  double g = range.abs_grad, h = std::max(-range.min_hess, range.max_hess);
   if (g != 0 || h != 0) {
     g = (g > 0 ? g : 1.0) / (bins / 2);
     h = (h > 0 ? h : 1.0) / bins;

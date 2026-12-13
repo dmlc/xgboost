@@ -34,6 +34,9 @@ namespace xgboost::tree::packed_hist {
   return 32;
 }
 
+// Same layout as a packed int64 word. Selects independent field additions for signed Hessians.
+enum class SignedBin32 : std::int64_t {};
+
 // The upper half holds the signed gradient, the lower half the Hessian.
 template <typename Bin>
 using Half = std::conditional_t<sizeof(Bin) == 4, std::int16_t, std::int32_t>;

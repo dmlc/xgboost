@@ -135,6 +135,8 @@ struct GPUHistMakerDevice {
     if (param.use_quantized_grad) {
       CHECK(!collective::IsDistributed()) << "Low-bit GPU hist requires a single GPU.";
       quantiser = std::make_unique<GradientQuantiserGroup>(ctx_, gpair, param.num_grad_quant_bins);
+      CHECK(param.force_packed_hist_bits != 16 || !quantiser->HasNegativeHessian())
+          << "Negative Hessians require at least 32-bit histogram fields.";
       low_bit_hist_.Reset(cuts_->TotalBins(),
                           hist_param_->MaxCachedHistNodes(ctx_->Device(), cuts_->TotalBins()));
       CalcLowBitGpairs(ctx_, gpair, (*quantiser)[0], param.stochastic_rounding, quant_iteration_++,
@@ -190,6 +192,9 @@ struct GPUHistMakerDevice {
       return 64;
     }
     auto bits = packed_hist::HistBitsForLeaf(rows, param.num_grad_quant_bins);
+    if (quantiser->HasNegativeHessian()) {
+      bits = std::max<std::uint8_t>(32, bits);
+    }
     if (param.force_packed_hist_bits != 0) {
       CHECK(param.force_packed_hist_bits == 16 || param.force_packed_hist_bits == 32)
           << "force_packed_hist_bits must be 0, 16, or 32.";
@@ -230,8 +235,12 @@ struct GPUHistMakerDevice {
     monitor.Start(__func__);
     auto acc = page.Impl()->GetDeviceEllpack(ctx_, {});
     if (param.use_quantized_grad) {
-      BuildBatch<std::int32_t>(acc, k, build_nidx, *groups16_);
-      BuildBatch<std::int64_t>(acc, k, build_nidx, *groups32_);
+      if (quantiser->HasNegativeHessian()) {
+        BuildBatch<packed_hist::SignedBin32>(acc, k, build_nidx, *groups32_);
+      } else {
+        BuildBatch<std::int32_t>(acc, k, build_nidx, *groups16_);
+        BuildBatch<std::int64_t>(acc, k, build_nidx, *groups32_);
+      }
     }
     BuildBatch<GradientPairInt64>(acc, k, build_nidx, *feature_groups_);
     monitor.Stop(__func__);

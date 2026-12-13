@@ -136,12 +136,18 @@ std::size_t HistShmemBytes(std::int32_t device) {
   return std::min({static_cast<std::size_t>(n_bytes_per_block), optin, kMaxShmemBytes});
 }
 namespace {
-// Packed words can be added atomically because the leaf bound prevents the Hessian
-// field from carrying into the gradient field.
+// With nonnegative Hessians the row bound prevents carries into the gradient field.
 template <typename Bin>
 XGBOOST_DEV_INLINE void AddWord(Bin* ptr, Bin value) {
   using Word = std::conditional_t<sizeof(Bin) == 4, unsigned int, unsigned long long>;
   atomicAdd(reinterpret_cast<Word*>(ptr), static_cast<Word>(value));
+}
+
+template <typename Bin>
+XGBOOST_DEV_INLINE void AddFields32(Bin* dest, GradientPairInt64 const& g) {
+  auto fields = reinterpret_cast<unsigned int*>(dest);
+  atomicAdd(fields, static_cast<unsigned int>(g.GetQuantisedHess()));
+  atomicAdd(fields + 1, static_cast<unsigned int>(g.GetQuantisedGrad()));
 }
 
 // Accumulate sub-segment entries [begin, end) for one target.
@@ -183,11 +189,9 @@ __device__ void HistKernelSegment(Accessor const& matrix, FeatureGroup const& gr
     }
     if constexpr (!std::is_same_v<Bin, GradientPairInt64>) {
       auto dest = Policy::kSharedMem ? shared_bins + (bin - group.start_bin) : gmem_hist + bin;
-      if constexpr (Policy::kSharedMem && sizeof(Bin) == 8) {
-        // Pack32 stores the Hessian in the low word. The node bound keeps both fields in range.
-        auto fields = reinterpret_cast<unsigned int*>(dest);
-        atomicAdd(fields, static_cast<unsigned int>(g.GetQuantisedHess()));
-        atomicAdd(fields + 1, static_cast<unsigned int>(g.GetQuantisedGrad()));
+      if constexpr (std::is_same_v<Bin, packed_hist::SignedBin32> ||
+                    (Policy::kSharedMem && sizeof(Bin) == 8)) {
+        AddFields32(dest, g);
       } else {
         AddWord(dest, packed_hist::Pack<Bin>(g));
       }
@@ -324,8 +328,13 @@ __global__ __launch_bounds__(
     for (auto bin_idx : dh::BlockStrideRange(0, group.num_bins)) {
       if constexpr (!std::is_same_v<Bin, GradientPairInt64>) {
         auto word = reinterpret_cast<Bin*>(shmem)[bin_idx];
-        if (word != 0) {
-          AddWord(gmem_hist + group.start_bin + bin_idx, word);
+        if (word != Bin{}) {
+          auto dest = gmem_hist + group.start_bin + bin_idx;
+          if constexpr (std::is_same_v<Bin, packed_hist::SignedBin32>) {
+            AddFields32(dest, packed_hist::Unpack(static_cast<std::int64_t>(word)));
+          } else {
+            AddWord(dest, word);
+          }
         }
       } else {
         auto gpair = smem_hist.Load(bin_idx);
@@ -613,6 +622,12 @@ template void DeviceHistogramBuilder::BuildHistogram<std::int64_t>(
     linalg::MatrixView<GradientPairInt64 const>,
     std::vector<common::Span<cuda_impl::RowIndexT const>> const&,
     std::vector<common::Span<std::int64_t>> const&);
+
+template void DeviceHistogramBuilder::BuildHistogram<packed_hist::SignedBin32>(
+    Context const*, EllpackAccessor const&, FeatureGroups const&,
+    linalg::MatrixView<GradientPairInt64 const>,
+    std::vector<common::Span<cuda_impl::RowIndexT const>> const&,
+    std::vector<common::Span<packed_hist::SignedBin32>> const&);
 
 template void DeviceHistogramBuilder::BuildHistogram<GradientPairInt64>(
     Context const*, EllpackAccessor const&, FeatureGroups const&,

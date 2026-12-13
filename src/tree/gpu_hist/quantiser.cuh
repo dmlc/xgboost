@@ -81,7 +81,7 @@ class GradientQuantiser {
                                                               float grad_offset,
                                                               float hess_offset) const {
     return ToFixedPointImpl<false>(gpair, gpair.GetGrad() >= 0 ? grad_offset : -grad_offset,
-                                   hess_offset);
+                                   gpair.GetHess() >= 0 ? hess_offset : -hess_offset);
   }
   [[nodiscard]] XGBOOST_DEVICE GradientPairInt64 ToFixedPoint(GradientPair const& gpair) const {
     return this->ToFixedPointImpl<true>(gpair);
@@ -131,10 +131,12 @@ class GradientQuantiserGroup {
  private:
   std::vector<GradientQuantiser> h_quantizers_;
   dh::DeviceUVector<GradientQuantiser> d_quantizers_;
+  bool has_negative_hess_{false};
   void CopyToDevice(Context const* ctx);
 
  public:
   GradientQuantiserGroup() = default;
+  [[nodiscard]] bool HasNegativeHessian() const { return has_negative_hess_; }
   /** @brief Construct from a gradient matrix (n_samples x n_targets). */
   GradientQuantiserGroup(Context const* ctx, linalg::MatrixView<GradientPair const> gpair);
   /** @brief Convenience constructor from a vector (single-target). */
