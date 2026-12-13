@@ -57,7 +57,7 @@ class GradientQuantiser {
   /* Convert fixed point representation back to floating point. */
   GradientPairPrecise to_floating_point_;
 
-  template <typename GradientPairT>
+  template <bool kPreservePositiveHess, typename GradientPairT>
   [[nodiscard]] XGBOOST_DEVICE GradientPairInt64 ToFixedPointImpl(GradientPairT const& gpair,
                                                                   double grad_offset = 0,
                                                                   double hess_offset = 0) const {
@@ -65,8 +65,8 @@ class GradientQuantiser {
                                                        grad_offset);
     auto hess = static_cast<GradientPairInt64::ValueT>(gpair.GetHess() * to_fixed_point_.GetHess() +
                                                        hess_offset);
-    // Preserve positive curvature through fixed-point truncation.
-    if (gpair.GetHess() > 0.0 && hess == 0) {
+    // High-precision truncation preserves positive curvature. Low-bit rounding permits zero.
+    if (kPreservePositiveHess && gpair.GetHess() > 0.0 && hess == 0) {
       hess = 1;
     }
     return {grad, hess};
@@ -80,14 +80,15 @@ class GradientQuantiser {
   [[nodiscard]] XGBOOST_DEVICE GradientPairInt64 ToFixedPoint(GradientPair const& gpair,
                                                               float grad_offset,
                                                               float hess_offset) const {
-    return ToFixedPointImpl(gpair, gpair.GetGrad() >= 0 ? grad_offset : -grad_offset, hess_offset);
+    return ToFixedPointImpl<false>(gpair, gpair.GetGrad() >= 0 ? grad_offset : -grad_offset,
+                                   hess_offset);
   }
   [[nodiscard]] XGBOOST_DEVICE GradientPairInt64 ToFixedPoint(GradientPair const& gpair) const {
-    return this->ToFixedPointImpl(gpair);
+    return this->ToFixedPointImpl<true>(gpair);
   }
   [[nodiscard]] XGBOOST_DEVICE GradientPairInt64
   ToFixedPoint(GradientPairPrecise const& gpair) const {
-    return this->ToFixedPointImpl(gpair);
+    return this->ToFixedPointImpl<true>(gpair);
   }
   [[nodiscard]] XGBOOST_DEVICE GradientPairPrecise
   ToFloatingPoint(const GradientPairInt64& gpair) const {

@@ -393,7 +393,7 @@ struct GPUHistMakerDevice {
     p_out_position->Resize(p_fmat->Info().num_row_);
     auto d_out_position = p_out_position->DeviceSpan();
 
-    auto gpair = this->d_gpair.View(this->ctx_->Device());
+    auto encode = cuda_impl::EncodeOp{sampler->GetSamplingInfo()};
 
     if (!p_fmat->SingleColBlock()) {
       for (std::size_t k = 0; k < partitioners_.Size(); ++k) {
@@ -402,7 +402,7 @@ struct GPUHistMakerDevice {
         auto base_ridx = batch_ptr_[k];
         auto n_samples = batch_ptr_.at(k + 1) - base_ridx;
         part->FinalisePosition(ctx_, d_out_position.subspan(base_ridx, n_samples), base_ridx,
-                               cuda_impl::EncodeOp{gpair});
+                               encode);
       }
       return;
     }
@@ -425,7 +425,7 @@ struct GPUHistMakerDevice {
                                                                     dh::ToSpan(segments),
                                                                     dh::ToSpan(categories),
                                                                     {d_matrix},
-                                                                    cuda_impl::EncodeOp{gpair}});
+                                                                    encode});
       });
     }
   }

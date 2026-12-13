@@ -88,11 +88,9 @@ struct GoLeftOp {
 
 /** @brief Encode sampling information in the position. */
 struct EncodeOp {
-  linalg::MatrixView<GradientPairInt64 const> d_gpair;
+  SamplingInfo sampling;
   [[nodiscard]] __device__ bst_node_t operator()(RowIndexT ridx, bst_node_t nidx) const {
-    // Scalar tree sampling has one target.
-    bool is_sampled = d_gpair(ridx, 0).GetQuantisedHess() != 0;
-    return SamplePosition::Encode(nidx, is_sampled);
+    return SamplePosition::Encode(nidx, sampling.IsSampled(ridx));
   }
 };
 
@@ -538,9 +536,7 @@ class MultiTargetHistMaker {
       auto base_rowid = batch_ptr_[k];
       auto n_samples = batch_ptr_.at(k + 1) - base_rowid;
       part->FinalisePosition(ctx_, d_out_position.subspan(base_rowid, n_samples), base_rowid,
-                             [=] XGBOOST_DEVICE(RowIndexT ridx, bst_node_t nidx) -> bst_node_t {
-                               return SamplePosition::Encode(nidx, sampling.IsSampled(ridx));
-                             });
+                             EncodeOp{sampling});
     }
   }
 
