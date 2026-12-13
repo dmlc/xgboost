@@ -167,6 +167,12 @@ inline void VerifyMPHE(DeviceOrd device) {
   loaded->Configure({{"huber_slope", "2.0"}});
   EXPECT_NEAR(GetMetricEval(loaded.get(), {0}, {1}, {}, {}), 0.472136f, 1e-6);
 
+  // Small residuals relative to the slope must not cancel to zero.
+  loaded->Configure({{"huber_slope", "1.0"}});
+  EXPECT_NEAR(GetMetricEval(loaded.get(), {0}, {1e-4f}, {}, {}), 5e-9, 1e-11);
+  loaded->Configure({{"huber_slope", "10000"}});
+  EXPECT_NEAR(GetMetricEval(loaded.get(), {0}, {1}, {}, {}), 0.5, 1e-6);
+
   loaded->Configure({{"huber_slope", "0"}});
   EXPECT_THROW(GetMetricEval(loaded.get(), {0}, {1}, {}, {}), dmlc::Error);
 }
