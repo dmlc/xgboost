@@ -4,31 +4,27 @@
 #pragma once
 
 #include <algorithm>  // for max
+#include <cstddef>    // for size_t
 #include <cstdint>    // for int16_t, int32_t, int64_t, uint16_t, uint32_t, uint64_t
 #include <limits>     // for numeric_limits
 #include <type_traits>
 
 #include "xgboost/base.h"  // for GradientPairInt64, XGBOOST_DEVICE, XGBOOST_DEV_INLINE
-#include "xgboost/span.h"
+#include "xgboost/span.h"  // for Span
 
 namespace xgboost::tree::packed_hist {
 
-/** @brief LightGBM SetNumBitsInHistogramBin rule, with signed-safe 16-bit bound.
- *
- * LGB uses <65536 for 16-bit; our pack-16 stores signed int16, so we use
- * <32768 to avoid hess/grad truncation when demoting or accumulating.
- */
+/** @brief Smallest signed field width that can hold either sum for all rows in the node. */
 [[nodiscard]] inline std::uint8_t HistBitsForLeaf(std::uint64_t num_data_in_leaf,
                                                   int num_grad_quant_bins) {
   auto const bins = static_cast<std::uint64_t>(std::max(num_grad_quant_bins, 1));
   constexpr auto kInt32Max = static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max());
-  // Packed int32 g/h fields overflow when n * Q > INT32_MAX. Check before
-  // multiplying so a huge leaf does not wrap the uint64 product.
+  // Check before multiplying to avoid overflow in the row bound.
   if (num_data_in_leaf > kInt32Max / bins) {
     return 64;
   }
   std::uint64_t max_stat = num_data_in_leaf * bins;
-  if (max_stat < 32768ULL) {
+  if (max_stat <= std::numeric_limits<std::int16_t>::max()) {
     return 16;
   }
   return 32;

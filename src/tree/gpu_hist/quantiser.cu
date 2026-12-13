@@ -132,20 +132,13 @@ GradientQuantiserGroup::GradientQuantiserGroup(Context const* ctx,
     h_quantizers_[t] = BuildQuantiserFromPair(h_pairs[t], n_samples);
   }
 
-  this->CopyToDevice(ctx);
+  dh::CopyTo(h_quantizers_, &d_quantizers_, ctx->CUDACtx()->Stream());
 }
 
 GradientQuantiserGroup::GradientQuantiserGroup(Context const* ctx,
                                                linalg::VectorView<GradientPair const> gpair)
     : GradientQuantiserGroup(
           ctx, linalg::MakeTensorView(ctx, gpair.Values(), gpair.Size(), bst_target_t{1})) {}
-
-void GradientQuantiserGroup::CopyToDevice(Context const* ctx) {
-  d_quantizers_.resize(h_quantizers_.size());
-  dh::safe_cuda(cudaMemcpyAsync(d_quantizers_.data(), h_quantizers_.data(),
-                                h_quantizers_.size() * sizeof(GradientQuantiser),
-                                cudaMemcpyHostToDevice, ctx->CUDACtx()->Stream()));
-}
 
 GradientQuantiserGroup::GradientQuantiserGroup(Context const* ctx,
                                                linalg::MatrixView<GradientPair const> gpairs,
@@ -157,15 +150,17 @@ GradientQuantiserGroup::GradientQuantiserGroup(Context const* ctx,
   auto range =
       dh::Reduce(ctx->CUDACtx()->CTP(), it, it + gpairs.Size(), QuantisationRange{}, MergeRange{});
   has_negative_hess_ = range.min_hess < 0;
-  double g = range.abs_grad, h = std::max(-range.min_hess, range.max_hess);
-  if (g != 0 || h != 0) {
-    g = (g > 0 ? g : 1.0) / (bins / 2);
-    h = (h > 0 ? h : 1.0) / bins;
+  double grad_scale = range.abs_grad;
+  double hess_scale = std::max(-range.min_hess, range.max_hess);
+  if (grad_scale != 0 || hess_scale != 0) {
+    grad_scale = (grad_scale > 0 ? grad_scale : 1.0) / (bins / 2);
+    hess_scale = (hess_scale > 0 ? hess_scale : 1.0) / bins;
   } else {
-    g = h = 1.0;
+    grad_scale = hess_scale = 1.0;
   }
-  h_quantizers_.emplace_back(GradientPairPrecise{1.0 / g, 1.0 / h}, GradientPairPrecise{g, h});
-  this->CopyToDevice(ctx);
+  h_quantizers_.emplace_back(GradientPairPrecise{1.0 / grad_scale, 1.0 / hess_scale},
+                             GradientPairPrecise{grad_scale, hess_scale});
+  dh::CopyTo(h_quantizers_, &d_quantizers_, ctx->CUDACtx()->Stream());
 }
 
 namespace {

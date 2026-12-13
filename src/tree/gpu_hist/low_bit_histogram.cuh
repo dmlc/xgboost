@@ -5,12 +5,16 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <map>
 #include <vector>
 
+#include "../../common/common.h"  // for DivRoundUp
 #include "../../common/cuda_context.cuh"
 #include "../../common/device_helpers.cuh"
+#include "../../common/device_vector.cuh"  // for CachingDeviceUVector
 #include "packed_hist.cuh"
 #include "xgboost/tree_model.h"
 
@@ -44,10 +48,15 @@ class LowBitHistograms {
   static constexpr std::size_t kWidths = 3;
   std::array<Pool, kWidths> pools_;
   std::map<bst_node_t, packed_hist::HistogramView> nodes_;
-  std::size_t bins_{0};
-  std::size_t max_cached_{0};
+  std::size_t n_total_bins_{0};
+  std::size_t max_cached_nodes_{0};
 
-  static std::size_t PoolIndex(std::uint8_t bits) { return bits == 16 ? 0 : (bits == 64 ? 2 : 1); }
+  static std::size_t PoolIndex(std::uint8_t bits) {
+    if (bits == 16) {
+      return 0;
+    }
+    return bits == 64 ? 2 : 1;
+  }
 
   void Recycle(packed_hist::HistogramView hist) {
     pools_[PoolIndex(hist.bits)].free_slots.push_back(hist.words);
@@ -55,23 +64,23 @@ class LowBitHistograms {
 
  public:
   struct Allocation {
-    bst_node_t id;
+    bst_node_t nidx;
     std::uint8_t bits;
     // A cached subtraction parent overwrites its sibling. All other destinations accumulate.
     bst_node_t subtract_parent{RegTree::kInvalidNodeId};
   };
 
-  void Reset(std::size_t bins, std::size_t max_cached) {
-    if (bins_ == bins && max_cached_ == max_cached) {
-      for (auto const& [id, hist] : nodes_) {
+  void Reset(std::size_t n_total_bins, std::size_t max_cached_nodes) {
+    if (n_total_bins_ == n_total_bins && max_cached_nodes_ == max_cached_nodes) {
+      for (auto const& [nidx, hist] : nodes_) {
         this->Recycle(hist);
       }
     } else {
       pools_ = {};
     }
     nodes_.clear();
-    bins_ = bins;
-    max_cached_ = max_cached;
+    n_total_bins_ = n_total_bins;
+    max_cached_nodes_ = max_cached_nodes;
   }
 
   void Allocate(Context const* ctx, std::vector<Allocation> const& batch) {
@@ -83,9 +92,10 @@ class LowBitHistograms {
       ++counts[PoolIndex(node.bits)];
     }
     // Align even an odd number of 16-bit gradient/Hessian pairs to a whole word.
-    std::array<std::size_t, kWidths> strides{(bins_ + 1) / 2, bins_, bins_ * 2};
+    std::array<std::size_t, kWidths> strides{common::DivRoundUp(n_total_bins_, 2), n_total_bins_,
+                                             n_total_bins_ * 2};
     for (std::size_t i = 0; i < kWidths; ++i) {
-      pools_[i].Reserve(counts[i], std::max<std::size_t>(1, strides[i]), max_cached_);
+      pools_[i].Reserve(counts[i], std::max<std::size_t>(1, strides[i]), max_cached_nodes_);
     }
 
     std::vector<packed_hist::HistogramView> clear;
@@ -94,12 +104,12 @@ class LowBitHistograms {
       auto& slots = pools_[PoolIndex(node.bits)].free_slots;
       packed_hist::HistogramView hist{slots.back(), node.bits};
       slots.pop_back();
-      CHECK(nodes_.emplace(node.id, hist).second);
+      CHECK(nodes_.emplace(node.nidx, hist).second);
       if (!nodes_.count(node.subtract_parent)) {
         clear.push_back(hist);
       }
     }
-    if (clear.empty() || bins_ == 0) {
+    if (clear.empty() || n_total_bins_ == 0) {
       return;
     }
     auto stream = ctx->CUDACtx()->Stream();
@@ -112,29 +122,29 @@ class LowBitHistograms {
     dh::TemporaryArray<packed_hist::HistogramView> destinations(clear.size());
     dh::CopyTo(clear, &destinations, stream);
     auto hists = destinations.data().get();
-    auto bins = bins_;
-    dh::LaunchN(bins * clear.size(), stream, [=] __device__(std::size_t idx) {
-      hists[idx / bins].Store(idx % bins, GradientPairInt64{});
+    auto n_total_bins = n_total_bins_;
+    dh::LaunchN(n_total_bins * clear.size(), stream, [=] __device__(std::size_t idx) {
+      hists[idx / n_total_bins].Store(idx % n_total_bins, GradientPairInt64{});
     });
   }
 
-  [[nodiscard]] packed_hist::HistogramView Get(bst_node_t id) const { return nodes_.at(id); }
+  [[nodiscard]] packed_hist::HistogramView Get(bst_node_t nidx) const { return nodes_.at(nidx); }
 
   // All subtraction descriptors are enqueued before the next allocation reuses these slots.
-  packed_hist::HistogramView TakeParent(bst_node_t id) {
-    auto node = nodes_.extract(id);
+  [[nodiscard]] packed_hist::HistogramView TakeParent(bst_node_t nidx) {
+    auto node = nodes_.extract(nidx);
     if (node.empty()) {
       return {};
     }
     auto view = node.mapped();
-    Recycle(view);
+    this->Recycle(view);
     return view;
   }
 
   // Current candidates have already been evaluated. Evicted children can be rebuilt
   // later when the tree driver elects to split them.
   void Trim() {
-    while (nodes_.size() > max_cached_) {
+    while (nodes_.size() > max_cached_nodes_) {
       this->Recycle(nodes_.begin()->second);
       nodes_.erase(nodes_.begin());
     }

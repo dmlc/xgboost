@@ -149,10 +149,11 @@ inline void CalcRootSum(Context const* ctx, linalg::MatrixView<GradientPairInt64
 inline void EvaluateSplits(Context const* ctx, DMatrix const* p_fmat,
                            common::HistogramCuts const& cuts,
                            GradientQuantiserGroup const& quantiser, TrainParam const& param,
-                           common::ColumnSampler* column_sampler,
-                           DeviceHistogramBuilder* histogram, GPUHistEvaluator* evaluator,
-                           RegTree const& tree, std::vector<GPUExpandEntry> const& candidates,
-                           common::Span<GPUExpandEntry> h_out, LowBitHistograms* low_bit = nullptr) {
+                           common::ColumnSampler* column_sampler, DeviceHistogramBuilder* histogram,
+                           GPUHistEvaluator* evaluator, RegTree const& tree,
+                           std::vector<GPUExpandEntry> const& candidates,
+                           common::Span<GPUExpandEntry> h_out,
+                           LowBitHistograms* low_bit = nullptr) {
   auto stream = ctx->CUDACtx()->Stream();
   if (h_out.empty()) {
     CHECK(candidates.empty());

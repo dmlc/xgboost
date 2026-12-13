@@ -7,6 +7,8 @@
 #include <xgboost/host_device_vector.h>
 #include <xgboost/span.h>
 
+#include <cstddef>  // for size_t
+
 namespace xgboost {
 
 // Forward declarations.

@@ -7,6 +7,7 @@
 #include <cuda/std/bit>          // for bit_cast
 #include <cuda/std/type_traits>  // for alignment_of_v, true_type, false_type
 #include <memory>                // for unique_ptr
+#include <type_traits>           // for is_same_v, make_unsigned_t
 #include <vector>                // for vector
 
 #include "../../collective/aggregator.h"
@@ -16,7 +17,8 @@
 #include "../../common/device_helpers.cuh"
 #include "../../data/ellpack_page.cuh"
 #include "histogram.cuh"
-#include "low_bit_histogram.cuh"
+#include "low_bit_histogram.cuh"  // for LowBitHistograms
+#include "packed_hist.cuh"        // for Pack, Unpack, SignedBin32
 #include "row_partitioner.cuh"
 #include "xgboost/base.h"
 
@@ -139,7 +141,7 @@ namespace {
 // With nonnegative Hessians the row bound prevents carries into the gradient field.
 template <typename Bin>
 XGBOOST_DEV_INLINE void AddWord(Bin* ptr, Bin value) {
-  using Word = std::conditional_t<sizeof(Bin) == 4, unsigned int, unsigned long long>;
+  using Word = std::make_unsigned_t<Bin>;
   atomicAdd(reinterpret_cast<Word*>(ptr), static_cast<Word>(value));
 }
 

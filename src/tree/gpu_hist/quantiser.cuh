@@ -80,8 +80,8 @@ class GradientQuantiser {
   [[nodiscard]] XGBOOST_DEVICE GradientPairInt64 ToFixedPoint(GradientPair const& gpair,
                                                               float grad_offset,
                                                               float hess_offset) const {
-    return ToFixedPointImpl<false>(gpair, gpair.GetGrad() >= 0 ? grad_offset : -grad_offset,
-                                   gpair.GetHess() >= 0 ? hess_offset : -hess_offset);
+    return this->ToFixedPointImpl<false>(gpair, gpair.GetGrad() >= 0 ? grad_offset : -grad_offset,
+                                         gpair.GetHess() >= 0 ? hess_offset : -hess_offset);
   }
   [[nodiscard]] XGBOOST_DEVICE GradientPairInt64 ToFixedPoint(GradientPair const& gpair) const {
     return this->ToFixedPointImpl<true>(gpair);
@@ -132,7 +132,6 @@ class GradientQuantiserGroup {
   std::vector<GradientQuantiser> h_quantizers_;
   dh::DeviceUVector<GradientQuantiser> d_quantizers_;
   bool has_negative_hess_{false};
-  void CopyToDevice(Context const* ctx);
 
  public:
   GradientQuantiserGroup() = default;
@@ -142,7 +141,7 @@ class GradientQuantiserGroup {
   /** @brief Convenience constructor from a vector (single-target). */
   GradientQuantiserGroup(Context const* ctx, linalg::VectorView<GradientPair const> gpair);
 
-  // Single-GPU low-bit quantisation uses the per-channel maximum absolute value.
+  /** @brief Construct a scalar low-bit quantiser from the gradient and Hessian ranges. */
   GradientQuantiserGroup(Context const* ctx, linalg::MatrixView<GradientPair const> gpairs,
                          int bins);
 

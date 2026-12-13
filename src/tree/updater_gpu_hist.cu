@@ -31,6 +31,7 @@
 #include "gpu_hist/expand_entry.cuh"
 #include "gpu_hist/feature_groups.cuh"  // for FeatureGroups
 #include "gpu_hist/histogram.cuh"
+#include "gpu_hist/low_bit_histogram.cuh"  // for LowBitHistograms
 #include "gpu_hist/quantiser.cuh"        // for GradientQuantiser
 #include "gpu_hist/row_partitioner.cuh"  // for RowPartitioner
 #include "gpu_hist/sampler.cuh"          // for GradientBasedSampler
@@ -75,7 +76,8 @@ struct GPUHistMakerDevice {
 
   DeviceHistogramBuilder histogram_;
   LowBitHistograms low_bit_hist_;
-  std::unique_ptr<FeatureGroups> groups16_, groups32_;
+  std::unique_ptr<FeatureGroups> feature_groups_16_;
+  std::unique_ptr<FeatureGroups> feature_groups_32_;
   // Thrust maps seeds 0 and 1 to the same initial state.
   std::uint32_t rounding_seed_{1};
   std::vector<bst_idx_t> const batch_ptr_;
@@ -114,9 +116,9 @@ struct GPUHistMakerDevice {
                                                      param.sampling_method)} {
     if (param.use_quantized_grad) {
       auto budget = HistShmemBytes(ctx_->Ordinal());
-      groups16_ =
+      feature_groups_16_ =
           std::make_unique<FeatureGroups>(*cuts_, dense_compressed, budget, sizeof(std::int32_t));
-      groups32_ =
+      feature_groups_32_ =
           std::make_unique<FeatureGroups>(*cuts_, dense_compressed, budget, sizeof(std::int64_t));
     }
     CHECK(column_sampler_);
@@ -187,7 +189,7 @@ struct GPUHistMakerDevice {
     low_bit_hist_.Trim();
   }
 
-  std::uint8_t BitsForRows(bst_idx_t rows) const {
+  [[nodiscard]] std::uint8_t BitsForRows(bst_idx_t rows) const {
     // Gradient-based sampling reweights retained rows and can exceed the original row bound.
     if (param.subsample < 1 && param.sampling_method == TrainParam::kGradientBased) {
       return 64;
@@ -205,20 +207,21 @@ struct GPUHistMakerDevice {
     return bits;
   }
 
-  // Keep main's batched construction. Each launch groups nodes of the same physical width.
+  // Each batch contains only nodes with the same histogram field width.
   template <typename Bin>
   void BuildBatch(EllpackAccessor const& acc, std::int32_t page,
                   std::vector<bst_node_t> const& nodes, FeatureGroups const& groups) {
     std::vector<common::Span<cuda_impl::RowIndexT const>> rows;
     std::vector<common::Span<Bin>> hists;
-    for (auto id : nodes) {
+    for (auto nidx : nodes) {
       auto view = param.use_quantized_grad
-                      ? low_bit_hist_.Get(id)
-                      : packed_hist::HistogramView::Expanded(histogram_.GetNodeHistogram(id));
-      if (view.bits != sizeof(Bin) * 4) {
+                      ? low_bit_hist_.Get(nidx)
+                      : packed_hist::HistogramView::Expanded(histogram_.GetNodeHistogram(nidx));
+      // Each bin stores two equally wide fields: gradient and Hessian.
+      if (view.bits != sizeof(Bin) * 8 / 2) {
         continue;
       }
-      auto indices = partitioners_.At(page)->GetRows(id);
+      auto indices = partitioners_.At(page)->GetRows(nidx);
       if (!indices.empty()) {
         rows.push_back(indices);
         hists.emplace_back(reinterpret_cast<Bin*>(view.words), cuts_->TotalBins());
@@ -237,13 +240,13 @@ struct GPUHistMakerDevice {
     auto acc = page.Impl()->GetDeviceEllpack(ctx_, {});
     if (param.use_quantized_grad) {
       if (quantiser->HasNegativeHessian()) {
-        BuildBatch<packed_hist::SignedBin32>(acc, k, build_nidx, *groups32_);
+        this->BuildBatch<packed_hist::SignedBin32>(acc, k, build_nidx, *feature_groups_32_);
       } else {
-        BuildBatch<std::int32_t>(acc, k, build_nidx, *groups16_);
-        BuildBatch<std::int64_t>(acc, k, build_nidx, *groups32_);
+        this->BuildBatch<std::int32_t>(acc, k, build_nidx, *feature_groups_16_);
+        this->BuildBatch<std::int64_t>(acc, k, build_nidx, *feature_groups_32_);
       }
     }
-    BuildBatch<GradientPairInt64>(acc, k, build_nidx, *feature_groups_);
+    this->BuildBatch<GradientPairInt64>(acc, k, build_nidx, *feature_groups_);
     monitor.Stop(__func__);
   }
 
@@ -342,15 +345,16 @@ struct GPUHistMakerDevice {
         if (param.use_quantized_grad && k == 0) {
           // Multi-page construction starts before later pages have been partitioned.
           // The dataset row count is a safe upper bound across all pages.
-          auto bits_for_node = [&](bst_node_t id) {
-            auto rows = partitioners_.Size() == 1 ? partitioners_.At(k)->GetRows(id).size()
+          auto bits_for_node = [&](bst_node_t nidx) {
+            auto rows = partitioners_.Size() == 1 ? partitioners_.At(k)->GetRows(nidx).size()
                                                   : p_fmat->Info().num_row_;
-            return BitsForRows(rows);
+            return this->BitsForRows(rows);
           };
           std::vector<LowBitHistograms::Allocation> batch;
           batch.reserve(2 * hist_nodes.parents.size());
           for (std::size_t i = 0; i < hist_nodes.parents.size(); ++i) {
-            auto built = hist_nodes.build[i], sibling = hist_nodes.siblings[i];
+            auto built = hist_nodes.build[i];
+            auto sibling = hist_nodes.siblings[i];
             batch.push_back({built, bits_for_node(built)});
             batch.push_back({sibling, bits_for_node(sibling), hist_nodes.parents[i]});
           }
@@ -481,7 +485,7 @@ struct GPUHistMakerDevice {
     cuda_impl::CalcRootSum(ctx_, this->d_gpair.View(ctx_->Device()),
                            this->evaluator_->GetNodeSum(kRootNIdx));
     if (param.use_quantized_grad) {
-      low_bit_hist_.Allocate(ctx_, {{kRootNIdx, BitsForRows(p_fmat->Info().num_row_)}});
+      low_bit_hist_.Allocate(ctx_, {{kRootNIdx, this->BitsForRows(p_fmat->Info().num_row_)}});
     } else {
       histogram_.AllocateHistograms(ctx_, {kRootNIdx});
     }
@@ -512,28 +516,26 @@ struct GPUHistMakerDevice {
     position.SetDevice(this->ctx_->Device());
 
     auto n_nodes = static_cast<std::size_t>(p_tree->NumNodes());
-    dh::device_vector<GradientPairPrecise> d_sums(n_nodes);
-    thrust::fill_n(this->ctx_->CUDACtx()->CTP(), d_sums.begin(), n_nodes, GradientPairPrecise{});
-    auto* d_sums_ptr = d_sums.data().get();
+    auto stream = this->ctx_->CUDACtx()->Stream();
+    dh::DeviceUVector<GradientPairPrecise> d_sums(n_nodes, GradientPairPrecise{}, stream);
+    auto d_leaf_sums = dh::ToSpan(d_sums);
     auto d_gpair = original.ConstDeviceSpan();
     auto d_pos = position.ConstDeviceSpan();
     CHECK_EQ(d_gpair.size(), d_pos.size());
 
-    dh::LaunchN(d_pos.size(), this->ctx_->CUDACtx()->Stream(), [=] __device__(std::size_t i) {
+    dh::LaunchN(d_pos.size(), stream, [=] __device__(std::size_t i) {
       auto encoded = d_pos[i];
       if (!SamplePosition::IsValid(encoded)) {
         return;
       }
       auto nidx = SamplePosition::Decode(encoded);
       auto g = d_gpair[i];
-      dh::AtomicAddGpair(d_sums_ptr + nidx, GradientPairPrecise{g.GetGrad(), g.GetHess()});
+      dh::AtomicAddGpair(&d_leaf_sums[nidx], GradientPairPrecise{g.GetGrad(), g.GetHess()});
     });
 
-    std::vector<GradientPairPrecise> h_sums(n_nodes);
-    dh::safe_cuda(cudaMemcpyAsync(h_sums.data(), d_sums.data().get(),
-                                  n_nodes * sizeof(GradientPairPrecise), cudaMemcpyDeviceToHost,
-                                  this->ctx_->CUDACtx()->Stream()));
-    this->ctx_->CUDACtx()->Stream().Sync();
+    std::vector<GradientPairPrecise> h_sums;
+    dh::CopyTo(d_leaf_sums, &h_sums, stream);
+    stream.Sync();
 
     auto tree = p_tree->HostScView();
     for (bst_node_t nidx = 0; nidx < static_cast<bst_node_t>(n_nodes); ++nidx) {
@@ -577,7 +579,7 @@ struct GPUHistMakerDevice {
     }
     this->FinalisePosition(p_fmat, p_tree, p_out_position);
     if (param.use_quantized_grad && param.quant_train_renew_leaf) {
-      RenewTreeLeaf(p_tree, *gpair_all, *p_out_position);
+      this->RenewTreeLeaf(p_tree, *gpair_all, *p_out_position);
     }
     p_tree->FinalizeLeaves(param.learning_rate);
   }
