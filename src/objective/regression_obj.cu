@@ -119,14 +119,17 @@ class CoxRegression : public ObjFunction {
       if (last_abs_y < abs_y) {
         exp_p_sum -= accumulated_sum;
         accumulated_sum = 0;
+        // Samples with the same time share one risk set, so each of them receives the terms
+        // of all events at this time, including the ones that come later in the sorted order.
+        for (omp_ulong j = i; j < ndata && std::abs(labels(label_order[j])) == abs_y; ++j) {
+          if (labels(label_order[j]) > 0) {
+            r_k += 1.0 / exp_p_sum;
+            s_k += 1.0 / (exp_p_sum * exp_p_sum);
+          }
+        }
       } else {
         CHECK(last_abs_y <= abs_y) << "CoxRegression: labels must be in sorted order, "
                                    << "MetaInfo::LabelArgsort failed!";
-      }
-
-      if (y > 0) {
-        r_k += 1.0 / exp_p_sum;
-        s_k += 1.0 / (exp_p_sum * exp_p_sum);
       }
 
       const double grad = exp_p * r_k - static_cast<bst_float>(y > 0);
