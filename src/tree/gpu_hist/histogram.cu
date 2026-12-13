@@ -192,7 +192,14 @@ __device__ void HistKernelSegment(Accessor const& matrix, FeatureGroup const& gr
     }
     if constexpr (!std::is_same_v<Bin, GradientPairInt64>) {
       auto dest = Policy::kSharedMem ? shared_bins + (bin - group.start_bin) : gmem_hist + bin;
-      AddWord(dest, PackBin<Bin>(g));
+      if constexpr (Policy::kSharedMem && sizeof(Bin) == 8) {
+        // Pack32 stores the Hessian in the low word. The node bound keeps both fields in range.
+        auto fields = reinterpret_cast<unsigned int*>(dest);
+        atomicAdd(fields, static_cast<unsigned int>(g.GetQuantisedHess()));
+        atomicAdd(fields + 1, static_cast<unsigned int>(g.GetQuantisedGrad()));
+      } else {
+        AddWord(dest, PackBin<Bin>(g));
+      }
     } else if constexpr (Policy::kSharedMem) {
       smem_hist.Add(bin - group.start_bin, g);
     } else {

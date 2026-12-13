@@ -367,12 +367,14 @@ struct GPUHistMakerDevice {
                                                   : p_fmat->Info().num_row_;
             return BitsForRows(rows);
           };
+          std::vector<LowBitHistograms::Allocation> batch;
+          batch.reserve(2 * hist_nodes.parents.size());
           for (std::size_t i = 0; i < hist_nodes.parents.size(); ++i) {
             auto built = hist_nodes.build[i], sibling = hist_nodes.siblings[i];
-            low_bit_hist_.Allocate(ctx_, built, bits_for_node(built));
-            low_bit_hist_.AllocateSibling(ctx_, hist_nodes.parents[i], sibling,
-                                          bits_for_node(sibling));
+            batch.push_back({built, bits_for_node(built)});
+            batch.push_back({sibling, bits_for_node(sibling), hist_nodes.parents[i]});
           }
+          low_bit_hist_.Allocate(ctx_, batch);
         }
         // Build histograms.
         this->BuildHist(page, k, hist_nodes.build);
@@ -499,7 +501,7 @@ struct GPUHistMakerDevice {
     cuda_impl::CalcRootSum(ctx_, this->d_gpair.View(ctx_->Device()),
                            this->evaluator_->GetNodeSum(kRootNIdx));
     if (param.use_quantized_grad) {
-      low_bit_hist_.Allocate(ctx_, kRootNIdx, BitsForRows(p_fmat->Info().num_row_));
+      low_bit_hist_.Allocate(ctx_, {{kRootNIdx, BitsForRows(p_fmat->Info().num_row_)}});
     } else {
       histogram_.AllocateHistograms(ctx_, {kRootNIdx});
     }
