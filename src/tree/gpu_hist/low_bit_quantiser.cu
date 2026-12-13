@@ -1,19 +1,16 @@
 /**
  * Copyright 2026, XGBoost Contributors
  */
-#include "low_bit_quantiser.cuh"
-
 #include <thrust/iterator/transform_iterator.h>  // for make_transform_iterator
 
-#include <cmath>    // for fabs
-#include <cstdint>  // for int8_t, uint64_t
-
+#include <cmath>            // for fabs
+#include <cstdint>          // for int8_t, uint64_t
 #include <cuda/functional>  // for plus
 
-#include "../../collective/aggregator.h"
 #include "../../common/cuda_context.cuh"  // for CUDAContext
 #include "../../common/device_helpers.cuh"
 #include "../../common/linalg_op.cuh"  // for tbegin
+#include "low_bit_quantiser.cuh"
 
 namespace xgboost::tree {
 namespace {
@@ -39,7 +36,7 @@ XGBOOST_DEVICE float HashToUnitFloat(std::uint64_t x) {
   x *= 0x94d049bb133111ebULL;
   x ^= x >> 31;
   constexpr float kScale = 1.0f / static_cast<float>(1ULL << 24);
-  return (static_cast<float>((x >> 40) & 0xffffffu) + 0.5f) * kScale;
+  return static_cast<float>(x >> 40) * kScale;
 }
 
 XGBOOST_DEVICE std::int8_t QuantizeSignedInt(float value, double inv_scale, float rnd,
@@ -99,8 +96,6 @@ Scales ComputeScales(Context const* ctx, common::Span<GradientPair const> gpair,
   auto beg = thrust::make_transform_iterator(dh::tcbegin(gpair), ToAbsMax{});
   AbsMaxPair maxima = dh::Reduce(ctx->CUDACtx()->CTP(), beg, beg + gpair.size(), AbsMaxPair{},
                                  cuda::std::plus<AbsMaxPair>{});
-  maxima.grad = collective::GlobalMax(ctx, maxima.grad);
-  maxima.hess = collective::GlobalMax(ctx, maxima.hess);
 
   s.max_grad = maxima.grad;
   s.max_hess = maxima.hess;
@@ -134,10 +129,11 @@ LowBitQuantResult DiscretizeGradientsToInt(Context const* ctx,
                                            std::uint64_t seed,
                                            linalg::Matrix<GradientPairInt64>* p_out) {
   CHECK_GE(num_grad_quant_bins, 2);
+  CHECK_LE(num_grad_quant_bins, 127);
   auto n = gpair_in.size();
   if (p_out->Empty()) {
-    *p_out = linalg::Matrix<GradientPairInt64>{{n, static_cast<std::size_t>(1)}, ctx->Device(),
-                                               linalg::kF};
+    *p_out = linalg::Matrix<GradientPairInt64>{
+        {n, static_cast<std::size_t>(1)}, ctx->Device(), linalg::kF};
   } else {
     p_out->Reshape(n, 1);
   }
@@ -179,32 +175,4 @@ void MakeLowBitQuantiserGroup(Context const* ctx, LowBitQuantResult const& scale
   *out = GradientQuantiserGroup::FromQuantisers(ctx, {MakeLowBitQuantiser(scales)});
 }
 
-void ApplyLowBitGradientQuantization(Context const* ctx, common::Span<GradientPair> gpair,
-                                     int num_grad_quant_bins, bool stochastic_rounding,
-                                     std::uint64_t seed) {
-  CHECK_GE(num_grad_quant_bins, 2);
-  if (gpair.empty()) {
-    return;
-  }
-  auto scales = ComputeScales(ctx, gpair, num_grad_quant_bins);
-  if (scales.empty) {
-    return;
-  }
-  auto d_gpair = gpair.data();
-  auto n = gpair.size();
-  bool stochastic = stochastic_rounding;
-  double inv_g = scales.inv_grad_scale;
-  double inv_h = scales.inv_hess_scale;
-  double grad_scale = scales.grad_scale;
-  double hess_scale = scales.hess_scale;
-  dh::LaunchN(n, ctx->CUDACtx()->Stream(), [=] XGBOOST_DEVICE(std::size_t i) {
-    auto g = d_gpair[i];
-    float rnd_g = HashToUnitFloat(seed + static_cast<std::uint64_t>(i) * 2u);
-    float rnd_h = HashToUnitFloat(seed + static_cast<std::uint64_t>(i) * 2u + 1u);
-    auto qg = QuantizeSignedInt(g.GetGrad(), inv_g, rnd_g, stochastic);
-    auto qh = QuantizeHessInt(g.GetHess(), inv_h, rnd_h, stochastic);
-    d_gpair[i] = GradientPair{static_cast<float>(static_cast<double>(qg) * grad_scale),
-                              static_cast<float>(static_cast<double>(qh) * hess_scale)};
-  });
-}
 }  // namespace xgboost::tree

@@ -194,7 +194,14 @@ struct GPUHistMakerDevice {
     if (param.subsample < 1 && param.sampling_method == TrainParam::kGradientBased) {
       return 64;
     }
-    return packed_hist::HistBitsForLeaf(rows, param.num_grad_quant_bins);
+    auto bits = packed_hist::HistBitsForLeaf(rows, param.num_grad_quant_bins);
+    if (param.force_packed_hist_bits != 0) {
+      CHECK(param.force_packed_hist_bits == 16 || param.force_packed_hist_bits == 32)
+          << "force_packed_hist_bits must be 0, 16, or 32.";
+      CHECK_GE(param.force_packed_hist_bits, bits) << "Forced histogram width would risk overflow.";
+      return param.force_packed_hist_bits;
+    }
+    return bits;
   }
 
   // Keep main's batched construction. Each launch groups nodes of the same physical width.

@@ -88,6 +88,7 @@ struct TrainParam : public XGBoostParameter<TrainParam> {
   int num_grad_quant_bins{4};
   bool stochastic_rounding{true};
   bool quant_train_renew_leaf{false};
+  int force_packed_hist_bits;
 
   // declare the parameters
   DMLC_DECLARE_PARAMETER(TrainParam) {
@@ -198,15 +199,17 @@ struct TrainParam : public XGBoostParameter<TrainParam> {
             "Whether to discretize gradients and hessians into num_grad_quant_bins "
             "levels before histogram construction (GPU hist).");
     DMLC_DECLARE_FIELD(num_grad_quant_bins)
-        .set_lower_bound(2)
+        .set_range(2, 127)
         .set_default(4)
         .describe(
             "Number of bins used when use_quantized_grad is enabled. More bins "
             "are closer to full-precision training.");
+    DMLC_DECLARE_FIELD(force_packed_hist_bits)
+        .set_default(0)
+        .describe("Single-GPU histogram field width: 0 for adaptive, or force 16 or 32 when safe.");
     DMLC_DECLARE_FIELD(stochastic_rounding)
         .set_default(true)
-        .describe(
-            "Whether to use stochastic rounding when use_quantized_grad is enabled.");
+        .describe("Whether to use stochastic rounding when use_quantized_grad is enabled.");
     DMLC_DECLARE_FIELD(quant_train_renew_leaf)
         .set_default(false)
         .describe(

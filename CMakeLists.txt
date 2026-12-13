@@ -251,15 +251,14 @@ if(USE_CUDA)
   else()
     set(xgboost_cuda_toolkit_version ${CMAKE_CUDA_COMPILER_VERSION})
   endif()
-  # Devcontainer ships CUDA 12.8; upstream requires 12.9. Relax for local MVP builds.
-  if("${xgboost_cuda_toolkit_version}" VERSION_LESS "12.8")
-    message(FATAL_ERROR "CUDA version must be at least 12.8!")
+  if("${xgboost_cuda_toolkit_version}" VERSION_LESS "12.9")
+    message(FATAL_ERROR "CUDA version must be at least 12.9!")
   endif()
   if(DEFINED GPU_COMPUTE_VER)
     compute_cmake_cuda_archs("${GPU_COMPUTE_VER}")
   endif()
 
-  find_package(CUDAToolkit 12.8 REQUIRED)
+  find_package(CUDAToolkit 12.9 REQUIRED)
 endif()
 
 if(FORCE_COLORED_OUTPUT AND (CMAKE_GENERATOR STREQUAL "Ninja") AND
