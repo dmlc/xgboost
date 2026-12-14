@@ -333,8 +333,11 @@ These parameters are only used for training with categorical data. See
 
   .. versionadded:: 1.7.0
 
-  - Maximum number of categories considered for each split. Used only by partition-based
-    splits for preventing over-fitting.
+  - Limits the scan for candidate splits when partitioning a categorical feature.
+    Categories are first sorted by their estimated leaf weights. Each scan direction
+    considers at most one fewer split position than the smaller of this limit and the
+    number of categories, leaving at least one category on each side. This parameter does not
+    limit the number of categories in the input feature or affect one-hot splits.
 
 Additional dropout parameters for tree boosters
 ================================================
