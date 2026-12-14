@@ -339,6 +339,22 @@ def test_sklearn_model(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(**tm.no_sklearn())
+def test_single_class_classifier_model_io(tmp_path: Path) -> None:
+    X = np.random.default_rng(0).standard_normal(size=(16, 4))
+    y = np.zeros(X.shape[0])
+    clf = xgb.XGBClassifier(n_estimators=5).fit(X, y)
+    model_path = tmp_path / "single_class.model.json"
+    clf.save_model(model_path)
+
+    loaded = xgb.XGBClassifier()
+    loaded.load_model(model_path)
+
+    assert loaded.n_classes_ == 1
+    np.testing.assert_array_equal(loaded.classes_, np.array([0]))
+    np.testing.assert_array_equal(loaded.predict_proba(X), np.ones((X.shape[0], 1)))
+
+
+@pytest.mark.skipif(**tm.no_sklearn())
 def test_with_sklearn_obj_metric(tmp_path: Path) -> None:
     from sklearn.metrics import mean_squared_error
 

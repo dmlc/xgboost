@@ -81,10 +81,15 @@ def test_predict_proba_single_class() -> None:
     clf = xgb.XGBClassifier(n_estimators=5).fit(X, y)
 
     proba = clf.predict_proba(X)
-    raw_proba = clf.get_booster().inplace_predict(X)
     assert clf.classes_.tolist() == [0]
     assert proba.shape == (X.shape[0], len(clf.classes_))
-    np.testing.assert_allclose(proba[:, 0], 1.0 - raw_proba, rtol=1e-6)
+    np.testing.assert_array_equal(proba, np.ones((X.shape[0], 1)))
+
+    base_margin = np.full(X.shape[0], 10.0)
+    predt = clf.predict(X, base_margin=base_margin)
+    np.testing.assert_array_equal(predt, np.zeros(X.shape[0], dtype=np.int32))
+    proba = clf.predict_proba(X, base_margin=base_margin)
+    np.testing.assert_array_equal(predt, np.argmax(proba, axis=1))
 
 
 @pytest.mark.parametrize("objective", ["multi:softmax", "multi:softprob"])
