@@ -924,6 +924,8 @@ check.early.stopping.rounds <- function(early_stopping_rounds, eval_set) {
 #' Supported values are:
 #' - `"reg:squarederror"`: regression with squared loss.
 #' - `"reg:squaredlogerror"`: deprecated in 3.5.0. Use `"reg:squaredlog1perror"` instead.
+#'   The identity link used by `"reg:squaredlogerror"` can produce predictions at or below -1,
+#'   outside the domain of `log1p`.
 #' - `"reg:squaredlog1perror"`: regression with squared log loss and a `log1p` link.
 #'   Labels and `base_score` must be greater than -1. The default metric is `"rmsle"`.
 #' - `"reg:pseudohubererror"`: regression with Pseudo Huber loss, a twice differentiable alternative to absolute loss.

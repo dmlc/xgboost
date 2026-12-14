@@ -136,6 +136,8 @@ Supported values are:
 \itemize{
 \item \code{"reg:squarederror"}: regression with squared loss.
 \item \code{"reg:squaredlogerror"}: deprecated in 3.5.0. Use \code{"reg:squaredlog1perror"} instead.
+The identity link used by \code{"reg:squaredlogerror"} can produce predictions at or below -1,
+outside the domain of \code{log1p}.
 \item \code{"reg:squaredlog1perror"}: regression with squared log loss and a \code{log1p} link.
 Labels and \code{base_score} must be greater than -1. The default metric is \code{"rmsle"}.
 \item \code{"reg:pseudohubererror"}: regression with Pseudo Huber loss, a twice differentiable alternative to absolute loss.
