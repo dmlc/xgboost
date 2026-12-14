@@ -384,49 +384,27 @@ Tests, Type Checking, and Linting
 Continuous Integration
 ======================
 
-- Freeze CPP test compiler version. (#12467)
-- [CI] Restore warning as error. (#12483)
-- Fix nightly cccl build. (#12492)
-- [CI] Freeze Python `build` to avoid SSL load error on Windows. (#12517)
-- [CI] Run the macOS Python tests on Apple Silicon as well (#12591)
-- [CI] Install sphinx-llm in the documentation test environment (#12595)
-- [CI] Cache CuPy initialization in GPU CI (#12668)
-- [CI] Cache installed libomp for macOS wheel builds (#12669)
-- [CI] Reuse CUDA compiler caches across PR and main builds (#12685)
-- Build JVM documentation without the native CUDA library (#12693)
-- [CI] Run only basic Python tests on Intel macOS (#12682)
-- Share one SYCL build between C++ and Python tests (#12695)
-- Save Debian R compiler caches only on master (#12692)
-- Skip JVM deployment jobs on pull requests (#12696)
-- [CI] Skip Homebrew updates in macOS builds (#12700)
-- [CI] Cache the Windows Conda test environment (#12683)
-- Reuse the checked Debian R package for linting (#12694)
-- [CI] Save sanitizer compiler caches only on master (#12701)
-- [CI] Seed Windows SM75 compiler caches on master (#12699)
-- Run Windows CPU and GPU test suites in parallel (#12704)
-- [CI] Seed JVM SM75 CUDA compiler caches on master (#12705)
-- Move Windows Conda caching to S3 with zstd compression (#12708)
-- [CI] Unblock macOS tests and improve sdist compiler caching (#12706)
-- [CI] Fix R compiler cache reuse and move Debian caching to S3 (#12710)
-- [CI] Warm SM75 CUDA cache for PR builds (#12757)
-- [CI] Replace deprecated macos-14 runner with macos-15 (#12774)
-- [CI] Update the Python `build` package. (#12811)
-- Remove nightly test for RMM (#12916)
+Maintenance and Test Coverage
+-----------------------------
 
-GitHub Actions Dependency Updates
-=================================
+- Update GitHub Actions dependencies, including the Homebrew, Python setup, and FreeBSD
+  VM actions. (:pr:`12408`, :pr:`12438`, :pr:`12475`, :pr:`12499`, :pr:`12522`,
+  :pr:`12544`, :pr:`12569`, :pr:`12592`, :pr:`12631`, :pr:`12657`, :pr:`12719`,
+  :pr:`12751`, :pr:`12860`, :pr:`12890`)
+- Run the macOS Python suite on Apple Silicon, keep basic tests on Intel Macs, and
+  migrate jobs from the macOS 14 runner to macOS 15. (:pr:`12591`, :pr:`12682`, :pr:`12774`)
+- Pin the C++ test compiler version and restore warnings as errors. (:pr:`12467`, :pr:`12483`)
+- Handle the Python's ``build`` package. (:pr:`12517`, :pr:`12811`)
+- Install ``sphinx-llm`` for the documentation tests. (:pr:`12595`)
+- Fix the nightly CCCL build and retire the nightly RMM test. (:pr:`12492`, :pr:`12916`)
 
-- Bump the github-actions group with 2 updates (#12408)
-- Bump the github-actions group with 2 updates (#12438)
-- Bump Homebrew/actions/setup-homebrew in the github-actions group (#12475)
-- Bump the github-actions group with 3 updates (#12499)
-- Bump the github-actions group with 3 updates (#12522)
-- Bump Homebrew/actions/setup-homebrew in the github-actions group (#12544)
-- Bump the github-actions group with 2 updates (#12569)
-- Bump the github-actions group with 2 updates (#12592)
-- Bump the github-actions group with 2 updates (#12631)
-- Bump vmactions/freebsd-vm (#12657)
-- Bump the github-actions group with 4 updates (#12719)
-- Bump actions/setup-python (#12751)
-- Bump vmactions/freebsd-vm (#12860)
-- Bump the github-actions group with 2 updates (#12890)
+CI Optimizations
+----------------
+
+- Reuse CUDA compiler caches across main and pull request builds, including SM75 builds for Windows and the JVM packages. Cache CuPy initialization for GPU tests. (:pr:`12685`, :pr:`12699`, :pr:`12705`, :pr:`12757`, :pr:`12668`)
+- Cache the Windows Conda test environment in S3 with zstd compression and run the Windows CPU and GPU test suites in parallel. (:pr:`12683`, :pr:`12708`, :pr:`12704`)
+- Move Debian R compiler caches to S3, save R and sanitizer compiler caches only on master, and reuse the checked R package for linting. (:pr:`12692`, :pr:`12710`, :pr:`12701`, :pr:`12694`)
+- Fix macOS test jobs and improve compiler cache reuse for source distribution builds. (:pr:`12669`, :pr:`12700`, :pr:`12706`)
+- Share one SYCL build between the C++ and Python tests. (:pr:`12695`)
+- Build JVM documentation without the native CUDA library. (:pr:`12693`)
+- Skip JVM deployment jobs on pull requests. (:pr:`12696`)
