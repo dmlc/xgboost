@@ -40,7 +40,7 @@ def individual_tree() -> None:
     for i in range(n_rounds):
         # - Use output_margin to get raw leaf values
         # - Use iteration_range to get prediction for only one tree
-        # - Use previous prediction as base marign for the model
+        # - Use previous prediction as base margin for the model
         Xy_test = xgb.DMatrix(X_test, base_margin=scores)
 
         if i == n_rounds - 1:

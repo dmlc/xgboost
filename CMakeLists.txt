@@ -49,8 +49,15 @@ include(CMakeDependentOption)
 
 ## User options
 option(BUILD_C_DOC "Build documentation for C APIs using Doxygen." OFF)
-option(USE_OPENMP "Build with OpenMP support." ON)
-option(USE_THREADPOOL "Use the thread pool for parallel execution." OFF)
+if(APPLE)
+  set(default_use_openmp OFF)
+  set(default_use_threadpool ON)
+else()
+  set(default_use_openmp ON)
+  set(default_use_threadpool OFF)
+endif()
+option(USE_OPENMP "Build with OpenMP support." ${default_use_openmp})
+option(USE_THREADPOOL "Use the thread pool for parallel execution." ${default_use_threadpool})
 option(BUILD_STATIC_LIB "Build static library" OFF)
 option(BUILD_DEPRECATED_CLI "Build the deprecated command line interface" OFF)
 option(FORCE_SHARED_CRT "Build with dynamic CRT on Windows (/MD)" OFF)
@@ -97,14 +104,14 @@ endif()
 
 # CUDA device LTO was introduced in CMake v3.25 and requires host LTO to also be enabled but can still
 # be explicitly disabled allowing for LTO on host only, host and device, or neither, but device-only LTO
-# is not a supproted configuration
+# is not a supported configuration
 cmake_dependent_option(USE_CUDA_LTO
   "Enable link-time optimization for CUDA device code"
   "${CMAKE_INTERPROCEDURAL_OPTIMIZATION}"
   "CMAKE_VERSION VERSION_GREATER_EQUAL 3.25;USE_CUDA;CMAKE_INTERPROCEDURAL_OPTIMIZATION"
   OFF)
 ## Sanitizers
-option(USE_SANITIZER "Use santizer flags" OFF)
+option(USE_SANITIZER "Use sanitizer flags" OFF)
 option(SANITIZER_PATH "Path to sanitizes.")
 set(ENABLED_SANITIZERS "address" "leak" CACHE STRING
   "Semicolon separated list of sanitizer names. E.g 'address;leak'. Supported sanitizers are
@@ -217,6 +224,10 @@ if(USE_SANITIZER)
   enable_sanitizers("${ENABLED_SANITIZERS}")
 endif()
 
+if(APPLE AND USE_OPENMP)
+  message(FATAL_ERROR "OpenMP support has been removed on macOS. "
+    "Configure with -DUSE_OPENMP=OFF -DUSE_THREADPOOL=ON to use the built-in thread pool.")
+endif()
 if(USE_THREADPOOL AND USE_OPENMP)
   message(FATAL_ERROR "USE_OPENMP and USE_THREADPOOL cannot both be enabled.")
 endif()
@@ -261,13 +272,8 @@ if(NOT (CMAKE_SYSTEM_NAME STREQUAL "Emscripten"))
 endif()
 
 # -- OpenMP
-include(cmake/FindOpenMPMacOS.cmake)
 if(USE_OPENMP)
-  if(APPLE)
-    find_openmp_macos()
-  else()
-    find_package(OpenMP REQUIRED C CXX)
-  endif()
+  find_package(OpenMP REQUIRED C CXX)
 endif()
 
 # Add for IBM i
@@ -433,10 +439,6 @@ if(JVM_BINDINGS)
   xgboost_target_properties(xgboost4j)
   xgboost_target_link_libraries(xgboost4j)
   xgboost_target_defs(xgboost4j)
-endif()
-
-if(USE_OPENMP AND APPLE AND NOT BUILD_STATIC_LIB)
-  patch_openmp_path_macos(xgboost)
 endif()
 
 if(KEEP_BUILD_ARTIFACTS_IN_BINARY_DIR)

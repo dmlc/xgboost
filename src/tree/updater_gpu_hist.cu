@@ -3,22 +3,19 @@
  */
 #include <thrust/transform.h>  // for transform
 
-#include <algorithm>            // for max
-#include <cmath>                // for isnan
-#include <cstdint>              // for int32_t, uint32_t
-#include <cuda/std/functional>  // for plus
-#include <memory>               // for unique_ptr, make_unique
-#include <string>               // for string
-#include <type_traits>          // for is_trivially_copyable_v
-#include <utility>              // for move
-#include <vector>               // for vector
+#include <algorithm>    // for max
+#include <cmath>        // for isnan
+#include <cstdint>      // for int32_t, uint32_t
+#include <memory>       // for make_shared, make_unique, shared_ptr, unique_ptr
+#include <string>       // for string
+#include <type_traits>  // for remove_reference_t
+#include <utility>      // for move
+#include <vector>       // for vector
 
-#include "../collective/aggregator.h"
 #include "../collective/communicator-inl.h"  // for IsDistributed
 #include "../common/categorical.h"           // for KCatBitField
 #include "../common/cuda_context.cuh"        // for CUDAContext
 #include "../common/cuda_rt_utils.h"         // for SetDevice
-#include "../common/cuda_stream.h"           // for DefaultStream
 #include "../common/device_helpers.cuh"
 #include "../common/device_vector.cuh"  // for device_vector
 #include "../common/hist_util.h"        // for HistogramCuts
@@ -39,12 +36,9 @@
 #include "gpu_hist/sampler.cuh"          // for GradientBasedSampler
 #include "hist/hist_param.h"             // for HistMakerTrainParam
 #include "param.h"                       // for TrainParam
-#include "split_gain.h"                  // for CalcWeight
 #include "tree_view.h"                   // for ScalarTreeView
-#include "updater_gpu_common.cuh"        // for HistBatch
 #include "updater_gpu_hist.cuh"          // for MultiTargetHistMaker
 #include "xgboost/base.h"                // for bst_idx_t
-#include "xgboost/collective/result.h"   // for Success, SafeColl
 #include "xgboost/context.h"             // for Context
 #include "xgboost/data.h"                // for DMatrix
 #include "xgboost/gradient.h"            // for GradientContainer
@@ -61,6 +55,7 @@ namespace xgboost::tree {
 DMLC_REGISTRY_FILE_TAG(updater_gpu_hist);
 
 using cuda_impl::ApproxBatch;
+using cuda_impl::GoLeftOp;
 using cuda_impl::HistBatch;
 using xgboost::cuda_impl::StaticBatch;
 
@@ -68,18 +63,10 @@ namespace {
 inline constexpr std::size_t kNeedCopyThreshold = 4;
 }  // anonymous namespace
 
-// Extra data for each node that is passed to the update position function
-struct NodeSplitData {
-  RegTree::Node split_node;
-  FeatureType split_type;
-  common::KCatBitField node_cats;
-};
-static_assert(std::is_trivially_copyable_v<NodeSplitData>);
-
 // GPU tree updater implementation.
 struct GPUHistMakerDevice {
  private:
-  GPUHistEvaluator evaluator_;
+  std::shared_ptr<GPUHistEvaluator> evaluator_;
   Context const* ctx_;
   std::shared_ptr<common::ColumnSampler> column_sampler_;
   // Set of row partitioners, one for each batch (external memory). When the training is
@@ -92,60 +79,25 @@ struct GPUHistMakerDevice {
   std::shared_ptr<common::HistogramCuts const> const cuts_;
   std::unique_ptr<FeatureGroups> feature_groups_;
 
-  struct PartitionNodes {
-    std::vector<bst_node_t> nidx;
-    std::vector<bst_node_t> left_nidx;
-    std::vector<bst_node_t> right_nidx;
-    std::vector<NodeSplitData> split_data;
-
-    explicit PartitionNodes(std::size_t n_candidates)
-        : nidx(n_candidates),
-          left_nidx(n_candidates),
-          right_nidx(n_candidates),
-          split_data(n_candidates) {}
-  };
-
-  PartitionNodes CreatePartitionNodes(RegTree const* p_tree,
-                                      std::vector<GPUExpandEntry> const& candidates) {
-    PartitionNodes nodes(candidates.size());
-    auto tree = p_tree->HostScView();
-    for (std::size_t i = 0, n = candidates.size(); i < n; i++) {
-      auto const& e = candidates[i];
-      RegTree::Node split_node = tree.nodes[e.nidx];
-      auto split_type = tree.SplitType(e.nidx);
-      nodes.nidx.at(i) = e.nidx;
-      nodes.left_nidx[i] = tree.LeftChild(e.nidx);
-      nodes.right_nidx[i] = tree.RightChild(e.nidx);
-      nodes.split_data[i] =
-          NodeSplitData{split_node, split_type, this->evaluator_.GetDeviceNodeCats(e.nidx)};
-
-      CHECK_EQ(split_type == FeatureType::kCategorical, e.split.is_cat);
-    }
-    return nodes;
-  }
-
  public:
   linalg::Matrix<GradientPairInt64> d_gpair;  // storage for gpair;
-  dh::device_vector<int> monotone_constraints;
 
   TrainParam const param;
 
   std::unique_ptr<GradientQuantiserGroup> quantiser;
 
   dh::PinnedMemory pinned;
-  dh::PinnedMemory pinned2;
-
-  FeatureInteractionConstraintDevice interaction_constraints;
 
   std::unique_ptr<cuda_impl::Sampler> sampler;
 
   common::Monitor monitor;
 
-  GPUHistMakerDevice(Context const* ctx, TrainParam _param, HistMakerTrainParam const* hist_param,
+  GPUHistMakerDevice(std::shared_ptr<GPUHistEvaluator> evaluator, Context const* ctx,
+                     TrainParam _param, HistMakerTrainParam const* hist_param,
                      std::shared_ptr<common::ColumnSampler> column_sampler, MetaInfo const& info,
                      std::vector<bst_idx_t> batch_ptr,
                      std::shared_ptr<common::HistogramCuts const> cuts, bool dense_compressed)
-      : evaluator_{_param, static_cast<bst_feature_t>(info.num_col_), ctx->Device()},
+      : evaluator_{std::move(evaluator)},
         ctx_{ctx},
         column_sampler_{std::move(column_sampler)},
         batch_ptr_{std::move(batch_ptr)},
@@ -154,14 +106,8 @@ struct GPUHistMakerDevice {
         feature_groups_{std::make_unique<FeatureGroups>(*cuts_, dense_compressed,
                                                         HistShmemBytes(this->ctx_->Ordinal()))},
         param{std::move(_param)},
-        interaction_constraints(param, static_cast<bst_feature_t>(info.num_col_)),
         sampler{std::make_unique<cuda_impl::Sampler>(info.num_row_, param.subsample,
                                                      param.sampling_method)} {
-    if (!param.monotone_constraints.empty()) {
-      // Copy assigning an empty vector causes an exception in MSVC debug builds
-      monotone_constraints = param.monotone_constraints;
-    }
-
     CHECK(column_sampler_);
     monitor.Init(std::string("GPUHistMakerDevice") + ctx_->Device().Name());
   }
@@ -169,7 +115,7 @@ struct GPUHistMakerDevice {
   ~GPUHistMakerDevice() = default;
 
   // Reset values for each update iteration
-  [[nodiscard]] DMatrix* Reset(HostDeviceVector<GradientPair> const* dh_gpair, DMatrix* p_fmat) {
+  void Reset(HostDeviceVector<GradientPair> const* dh_gpair, DMatrix* p_fmat) {
     this->monitor.Start(__func__);
     curt::SetDevice(ctx_->Ordinal());
 
@@ -198,89 +144,25 @@ struct GPUHistMakerDevice {
      */
     this->column_sampler_->Init(ctx_, info.num_col_, info.feature_weights, param.colsample_bynode,
                                 param.colsample_bylevel, param.colsample_bytree);
-    this->interaction_constraints.Reset(ctx_);
-    this->evaluator_.Reset(this->ctx_, *cuts_, info.feature_types.ConstDeviceSpan(), info.num_col_,
-                           this->param);
+    this->evaluator_->Reset(this->ctx_, cuts_->cut_ptrs_.ConstDeviceSpan(), cuts_->TotalBins(),
+                            info.feature_types.ConstDeviceSpan(), cuts_->HasCategorical(),
+                            this->param, 1);
 
     /**
      * Other initializations
      */
-    this->histogram_.Reset(ctx_, this->hist_param_->MaxCachedHistNodes(ctx_->Device()),
-                           cuts_->TotalBins(), false);
+    this->histogram_.Reset(
+        ctx_, this->hist_param_->MaxCachedHistNodes(ctx_->Device(), cuts_->TotalBins()),
+        cuts_->TotalBins(), false);
     this->monitor.Stop(__func__);
-    return p_fmat;
   }
 
-  GPUExpandEntry EvaluateRootSplit(DMatrix const* p_fmat, GradientPairInt64 root_sum) {
-    bst_node_t nidx = RegTree::kRoot;
-    EvalParam gpu_param(param);
-    auto sampled_features = column_sampler_->GetFeatureSet(ctx_, 0);
-    sampled_features->SetDevice(ctx_->Device());
-    common::Span<bst_feature_t const> feature_set =
-        interaction_constraints.Query(sampled_features->ConstDeviceSpan(), nidx);
-    EvaluateSplitInputs inputs{nidx, 0, root_sum, feature_set, histogram_.GetNodeHistogram(nidx)};
-    EvaluateSplitSharedInputs shared_inputs{gpu_param,
-                                            (*quantiser)[0],
-                                            p_fmat->Info().feature_types.ConstDeviceSpan(),
-                                            cuts_->cut_ptrs_.ConstDeviceSpan(),
-                                            cuts_->cut_values_.ConstDeviceSpan(),
-                                            p_fmat->IsDense() && !collective::IsDistributed()};
-    auto split = this->evaluator_.EvaluateSingleSplit(ctx_, inputs, shared_inputs);
-    return split;
-  }
-
-  void EvaluateSplits(DMatrix const* p_fmat, const std::vector<GPUExpandEntry>& candidates,
-                      const RegTree& tree, common::Span<GPUExpandEntry> pinned_candidates_out) {
-    if (candidates.empty()) {
-      return;
-    }
-    this->monitor.Start(__func__);
-    dh::TemporaryArray<EvaluateSplitInputs> d_node_inputs(2 * candidates.size());
-    dh::TemporaryArray<DeviceSplitCandidate> splits_out(2 * candidates.size());
-    std::vector<bst_node_t> nidx(2 * candidates.size());
-    auto h_node_inputs = pinned2.GetSpan<EvaluateSplitInputs>(2 * candidates.size());
-    EvaluateSplitSharedInputs shared_inputs{
-        EvalParam{param}, (*quantiser)[0], p_fmat->Info().feature_types.ConstDeviceSpan(),
-        cuts_->cut_ptrs_.ConstDeviceSpan(), cuts_->cut_values_.ConstDeviceSpan(),
-        // is_dense represents the local data
-        p_fmat->IsDense() && !collective::IsDistributed()};
-    dh::TemporaryArray<GPUExpandEntry> entries(2 * candidates.size());
-    // Store the feature set ptrs so they don't go out of scope before the kernel is called
-    std::vector<std::shared_ptr<HostDeviceVector<bst_feature_t>>> feature_sets;
-    auto sc_tree = tree.HostScView();
-    for (std::size_t i = 0; i < candidates.size(); i++) {
-      auto candidate = candidates.at(i);
-      bst_node_t left_nidx = sc_tree.LeftChild(candidate.nidx);
-      bst_node_t right_nidx = sc_tree.RightChild(candidate.nidx);
-      nidx[i * 2] = left_nidx;
-      nidx[i * 2 + 1] = right_nidx;
-      auto left_sampled_features = column_sampler_->GetFeatureSet(ctx_, tree.GetDepth(left_nidx));
-      feature_sets.emplace_back(left_sampled_features);
-      common::Span<bst_feature_t const> left_feature_set =
-          interaction_constraints.Query(left_sampled_features->ConstDeviceSpan(), left_nidx);
-      auto right_sampled_features = column_sampler_->GetFeatureSet(ctx_, tree.GetDepth(right_nidx));
-      feature_sets.emplace_back(right_sampled_features);
-      common::Span<bst_feature_t const> right_feature_set =
-          interaction_constraints.Query(right_sampled_features->ConstDeviceSpan(), right_nidx);
-      h_node_inputs[i * 2] = {left_nidx, candidate.depth + 1, candidate.split.left_sum,
-                              left_feature_set, histogram_.GetNodeHistogram(left_nidx)};
-      h_node_inputs[i * 2 + 1] = {right_nidx, candidate.depth + 1, candidate.split.right_sum,
-                                  right_feature_set, histogram_.GetNodeHistogram(right_nidx)};
-    }
-    bst_feature_t max_active_features = 0;
-    for (auto input : h_node_inputs) {
-      max_active_features =
-          std::max(max_active_features, static_cast<bst_feature_t>(input.feature_set.size()));
-    }
-    dh::safe_cuda(cudaMemcpyAsync(d_node_inputs.data().get(), h_node_inputs.data(),
-                                  h_node_inputs.size() * sizeof(EvaluateSplitInputs),
-                                  cudaMemcpyDefault));
-
-    this->evaluator_.EvaluateSplits(ctx_, nidx, max_active_features, dh::ToSpan(d_node_inputs),
-                                    shared_inputs, dh::ToSpan(entries));
-    dh::safe_cuda(cudaMemcpyAsync(pinned_candidates_out.data(), entries.data().get(),
-                                  sizeof(GPUExpandEntry) * entries.size(), cudaMemcpyDeviceToHost));
-    this->monitor.Stop(__func__);
+  void EvaluateSplits(DMatrix const* p_fmat, RegTree const& tree,
+                      std::vector<GPUExpandEntry> const& candidates,
+                      common::Span<GPUExpandEntry> h_out) {
+    cuda_impl::EvaluateSplits(this->ctx_, p_fmat, *this->cuts_, *this->quantiser, this->param,
+                              this->column_sampler_.get(), &this->histogram_,
+                              this->evaluator_.get(), tree, candidates, h_out);
   }
 
   // Build histograms for all the nodes in one kernel launch.
@@ -309,19 +191,18 @@ struct GPUHistMakerDevice {
     monitor.Stop(__func__);
   }
 
-  void ReduceHist(DMatrix* p_fmat, std::vector<GPUExpandEntry> const& candidates,
-                  std::vector<bst_node_t> const& build_nidx,
-                  std::vector<bst_node_t> const& subtraction_nidx) {
-    if (candidates.empty()) {
+  void ReduceHist(DMatrix* p_fmat, cuda_impl::HistogramNodes const& nodes) {
+    if (nodes.parents.empty()) {
       return;
     }
     this->monitor.Start(__func__);
 
     // Reduce all in one go
     // This gives much better latency in a distributed setting when processing a large batch
-    this->histogram_.AllReduceHist(ctx_, build_nidx.at(0), build_nidx.size());
-    // Perform subtraction for sibiling nodes
-    auto need_build = this->histogram_.SubtractHist(ctx_, candidates, build_nidx, subtraction_nidx);
+    this->histogram_.AllReduceHist(ctx_, nodes.build.front(), nodes.build.size());
+    // Perform subtraction for sibling nodes
+    auto need_build =
+        this->histogram_.SubtractHist(ctx_, nodes.parents, nodes.build, nodes.siblings);
     if (need_build.empty()) {
       this->monitor.Stop(__func__);
       return;
@@ -339,32 +220,9 @@ struct GPUHistMakerDevice {
     this->monitor.Stop(__func__);
   }
 
-  template <typename Accessor>
-  struct GoLeftOp {
-    Accessor d_matrix;
-
-    __device__ bool operator()(cuda_impl::RowIndexT ridx, NodeSplitData const& data) const {
-      RegTree::Node const& node = data.split_node;
-      // Given a global row index, returns the node id it belongs to
-      float cut_value = d_matrix.GetFvalue(ridx, node.SplitIndex());
-      // Missing value
-      bool go_left = true;
-      if (isnan(cut_value)) {
-        go_left = node.DefaultLeft();
-      } else {
-        if (data.split_type == FeatureType::kCategorical) {
-          go_left = common::Decision(data.node_cats.Bits(), cut_value);
-        } else {
-          go_left = cut_value <= node.SplitCond();
-        }
-      }
-      return go_left;
-    }
-  };
-
   // Heuristic to avoid copying the data batch.
   [[nodiscard]] bool NeedCopy(DMatrix* p_fmat,
-                              std::vector<GPUExpandEntry> const& candidates) const {
+                              common::Span<GPUExpandEntry const> candidates) const {
     if (p_fmat->SingleColBlock()) {
       return true;  // use default if it's in-core
     }
@@ -381,8 +239,8 @@ struct GPUHistMakerDevice {
 
   // Update position and build histogram. We merge these two functions for external
   // memory, where we want to bundle as many computation as possible for each data read.
-  void PartitionAndBuildHist(DMatrix* p_fmat, std::vector<GPUExpandEntry> const& expand_set,
-                             std::vector<GPUExpandEntry> const& candidates, RegTree const* p_tree) {
+  void PartitionAndBuildHist(DMatrix* p_fmat, common::Span<GPUExpandEntry const> expand_set,
+                             common::Span<GPUExpandEntry const> candidates, RegTree const* p_tree) {
     if (expand_set.empty()) {
       return;
     }
@@ -395,22 +253,14 @@ struct GPUHistMakerDevice {
     bool const is_single_block = p_fmat->SingleColBlock();
 
     // Prepare for update partition
-    auto nodes = this->CreatePartitionNodes(p_tree, is_single_block ? candidates : expand_set);
+    auto partitions = is_single_block ? candidates : expand_set;
 
     // Prepare for build hist
-    std::vector<bst_node_t> build_nidx(candidates.size());
-    std::vector<bst_node_t> subtraction_nidx(candidates.size());
-    cuda_impl::AssignNodes(*p_tree, candidates, build_nidx, subtraction_nidx,
-                           [&](GPUExpandEntry const& e) {
-                             auto const& q = (*this->quantiser)[0];
-                             auto left_sum = q.ToFloatingPoint(e.split.left_sum);
-                             auto right_sum = q.ToFloatingPoint(e.split.right_sum);
-                             bool fewer_right = right_sum.GetHess() < left_sum.GetHess();
-                             return fewer_right;
-                           });
-    auto prefetch_copy = !build_nidx.empty() && this->NeedCopy(p_fmat, candidates);
+    auto hist_nodes = cuda_impl::AssignNodes(*p_tree, candidates);
+    auto prefetch_copy = !hist_nodes.build.empty() && this->NeedCopy(p_fmat, candidates);
 
-    this->histogram_.AllocateHistograms(ctx_, build_nidx, subtraction_nidx);
+    this->histogram_.AllocateChildren(ctx_, hist_nodes.parents, hist_nodes.build,
+                                      hist_nodes.siblings);
 
     monitor.Start("Partition-BuildHist");
 
@@ -419,41 +269,44 @@ struct GPUHistMakerDevice {
       page.Impl()->Visit(ctx_, {}, [&](auto&& d_acc) {
         using Acc = std::remove_reference_t<decltype(d_acc)>;
         using GoLeft = GoLeftOp<Acc>;
-        auto go_left = GoLeft{d_acc};
+        auto go_left = GoLeft{d_acc, evaluator_->GetCategories()};
 
         // Partition rows.
         monitor.Start("UpdatePositionBatch");
-        partitioners_.UpdatePositionBatch(ctx_, k, nodes.nidx, nodes.left_nidx, nodes.right_nidx,
-                                          nodes.split_data,
-                                          cuda_impl::GoLeftWrapperOp<GoLeft>{go_left});
+        partitioners_.At(k)->UpdatePositionBatch(ctx_, *p_tree, partitions, go_left);
         monitor.Stop("UpdatePositionBatch");
 
         // Build histograms.
-        this->BuildHist(page, k, build_nidx);
+        this->BuildHist(page, k, hist_nodes.build);
       });
       ++k;
     }
 
     monitor.Stop("Partition-BuildHist");
 
-    this->ReduceHist(p_fmat, candidates, build_nidx, subtraction_nidx);
+    this->ReduceHist(p_fmat, hist_nodes);
 
     monitor.Stop(__func__);
   }
 
   template <typename Accessor>
   struct FinalizeOp {
-    common::Span<NodeSplitData> s_split_data;
-    GoLeftOp<Accessor> go_left_op;
+    common::Span<RegTree::Node const> nodes;
+    common::Span<RegTree::CategoricalSplitMatrix::Segment const> segments;
+    common::Span<CatWordT const> categories;
+    GoLeftOp<Accessor> go_left;
     cuda_impl::EncodeOp encode_op;
 
     __device__ auto operator()(bst_idx_t row_id, bst_node_t nidx) const {
-      auto split_data = s_split_data[nidx];
-      auto node = split_data.split_node;
-      while (!node.IsLeaf()) {
-        auto go_left = go_left_op(row_id, split_data);
-        nidx = go_left ? node.LeftChild() : node.RightChild();
-        node = s_split_data[nidx].split_node;
+      while (!nodes[nidx].IsLeaf()) {
+        auto const& node = nodes[nidx];
+        common::Span<CatWordT const> cats;
+        if (!segments.empty()) {
+          auto segment = segments[nidx];
+          cats = categories.subspan(segment.beg, segment.size);
+        }
+        auto left = go_left(row_id, node.SplitIndex(), node.SplitCond(), node.DefaultLeft(), cats);
+        nidx = left ? node.LeftChild() : node.RightChild();
       }
       return encode_op(row_id, nidx);
     }
@@ -484,95 +337,69 @@ struct GPUHistMakerDevice {
       return;
     }
 
-    dh::CachingDeviceUVector<std::uint32_t> categories;
-    dh::CopyTo(p_tree->GetSplitCategories(DeviceOrd::CPU()), &categories,
-               this->ctx_->CUDACtx()->Stream());
-    auto const& cat_segments = p_tree->GetSplitCategoriesPtr();
-    auto d_categories = dh::ToSpan(categories);
+    auto stream = ctx_->CUDACtx()->Stream();
+    dh::CachingDeviceUVector<RegTree::Node> nodes;
+    dh::CopyTo(p_tree->GetNodes(DeviceOrd::CPU()), &nodes, stream);
+    dh::CachingDeviceUVector<RegTree::CategoricalSplitMatrix::Segment> segments;
+    dh::CachingDeviceUVector<CatWordT> categories;
+    if (p_tree->HasCategoricalSplit()) {
+      dh::CopyTo(p_tree->GetSplitCategoriesPtr(), &segments, stream);
+      dh::CopyTo(p_tree->GetSplitCategories(DeviceOrd::CPU()), &categories, stream);
+    }
     auto ft = p_fmat->Info().feature_types.ConstDeviceSpan();
-    auto const& tree = p_tree->HostScView();
-
     for (auto const& page : p_fmat->GetBatches<EllpackPage>(ctx_, StaticBatch(true))) {
-      std::vector<NodeSplitData> split_data(p_tree->NumNodes());
-      for (std::size_t i = 0, n = split_data.size(); i < n; ++i) {
-        RegTree::Node split_node = tree.nodes[i];
-        auto split_type = tree.SplitType(i);
-        auto node_cats = common::GetNodeCats(d_categories, cat_segments[i]);
-        split_data[i] = NodeSplitData{std::move(split_node), split_type, node_cats};
-      }
-
-      dh::CachingDeviceUVector<NodeSplitData> d_split_data;
-      dh::CopyTo(split_data, &d_split_data, this->ctx_->CUDACtx()->Stream());
-      auto s_split_data = dh::ToSpan(d_split_data);
-
       page.Impl()->Visit(ctx_, ft, [&](auto&& d_matrix) {
-        auto go_left_op = GoLeftOp<std::remove_reference_t<decltype(d_matrix)>>{d_matrix};
         partitioners_.Front()->FinalisePosition(
             ctx_, d_out_position, page.BaseRowId(),
-            FinalizeOp<std::remove_reference_t<decltype(d_matrix)>>{s_split_data, go_left_op,
+            FinalizeOp<std::remove_reference_t<decltype(d_matrix)>>{dh::ToSpan(nodes),
+                                                                    dh::ToSpan(segments),
+                                                                    dh::ToSpan(categories),
+                                                                    {d_matrix},
                                                                     cuda_impl::EncodeOp{gpair}});
       });
     }
   }
 
-  void ApplySplit(const GPUExpandEntry& candidate, RegTree* p_tree) {
-    RegTree& tree = *p_tree;
+  void ApplySplit(std::vector<GPUExpandEntry> const& candidates, RegTree* p_tree) {
+    auto weights = this->evaluator_->GetHostNodeWeights();
+    for (auto const& candidate : candidates) {
+      // Sanity check - have we created a leaf with no training instances?
+      if (!collective::IsDistributed() && partitioners_.Size() == 1) {
+        CHECK(partitioners_.Front()->GetRows(candidate.nidx).size() > 0)
+            << "No training instances in this leaf!";
+      }
 
-    // Sanity check - have we created a leaf with no training instances?
-    if (!collective::IsDistributed() && partitioners_.Size() == 1) {
-      CHECK(partitioners_.Front()->GetRows(candidate.nidx).size() > 0)
-          << "No training instances in this leaf!";
+      auto const& split = candidate.split;
+      common::Span<CatWordT const> cat_bits;
+      if (split.IsCategorical()) {
+        // should be set to nan in evaluation split.
+        CHECK(common::CheckNAN(candidate.fvalue));
+        cat_bits = this->evaluator_->GetHostCategories()[candidate.nidx];
+        auto n_words =
+            common::CatBitField::ComputeStorageSize(cuts_->FeatureBins(candidate.findex));
+        CHECK_LE(n_words, cat_bits.size());
+        cat_bits = cat_bits.subspan(0, n_words);
+      } else {
+        CHECK(!common::CheckNAN(candidate.fvalue));
+      }
+      auto nidx = candidate.nidx;
+      p_tree->Expand(
+          {SplitInfo{nidx, static_cast<bst_feature_t>(candidate.findex), candidate.fvalue,
+                     split.dir == kLeftDir, cat_bits},
+           {weights.Base(nidx)[0], static_cast<float>(candidate.left_hess + candidate.right_hess)},
+           {weights.Left(nidx)[0], static_cast<float>(candidate.left_hess)},
+           {weights.Right(nidx)[0], static_cast<float>(candidate.right_hess)},
+           split.loss_chg});
     }
-
-    auto base_weight = candidate.base_weight;
-    auto left_weight = candidate.left_weight;
-    auto right_weight = candidate.right_weight;
-    auto const& q = (*quantiser)[0];
-    auto parent_hess =
-        q.ToFloatingPoint(candidate.split.left_sum + candidate.split.right_sum).GetHess();
-    auto left_hess = q.ToFloatingPoint(candidate.split.left_sum).GetHess();
-    auto right_hess = q.ToFloatingPoint(candidate.split.right_sum).GetHess();
-
-    auto is_cat = candidate.split.is_cat;
-    common::Span<CatWordT const> cat_bits;
-    if (is_cat) {
-      // should be set to nan in evaluation split.
-      CHECK(common::CheckNAN(candidate.split.fvalue));
-      cat_bits = this->evaluator_.GetHostNodeCats(candidate.nidx);
-      auto n_bins_feature = cuts_->FeatureBins(candidate.split.findex);
-      auto n_words = common::CatBitField::ComputeStorageSize(n_bins_feature);
-      CHECK_LE(n_words, cat_bits.size());
-      cat_bits = cat_bits.subspan(0, n_words);
-
-    } else {
-      CHECK(!common::CheckNAN(candidate.split.fvalue));
-    }
-    tree.Expand({SplitInfo{candidate.nidx, static_cast<bst_feature_t>(candidate.split.findex),
-                           candidate.split.fvalue, candidate.split.dir == kLeftDir, cat_bits},
-                 {base_weight, parent_hess},
-                 {left_weight, left_hess},
-                 {right_weight, right_hess},
-                 candidate.split.loss_chg});
-    evaluator_.ApplyTreeSplit(candidate, p_tree);
-
-    const auto& parent = tree[candidate.nidx];
-    interaction_constraints.Split(ctx_, candidate.nidx, parent.SplitIndex(), parent.LeftChild(),
-                                  parent.RightChild());
+    this->evaluator_->ApplyTreeSplit(ctx_, p_tree, candidates);
   }
 
   GPUExpandEntry InitRoot(DMatrix* p_fmat, RegTree* p_tree) {
     this->monitor.Start(__func__);
-
     constexpr bst_node_t kRootNIdx = RegTree::kRoot;
-    auto gpair_it = linalg::tcbegin(this->d_gpair.View(this->ctx_->Device()));
-    GradientPairInt64 root_sum_quantised =
-        dh::Reduce(ctx_->CUDACtx()->CTP(), gpair_it, gpair_it + this->d_gpair.Size(),
-                   GradientPairInt64{}, cuda::std::plus<GradientPairInt64>{});
-    using ReduceT = typename decltype(root_sum_quantised)::ValueT;
-    auto rc = collective::GlobalSum(
-        ctx_, linalg::MakeVec(reinterpret_cast<ReduceT*>(&root_sum_quantised), 2));
-    collective::SafeColl(rc);
-
+    this->evaluator_->AllocNodeSum(kRootNIdx);
+    cuda_impl::CalcRootSum(ctx_, this->d_gpair.View(ctx_->Device()),
+                           this->evaluator_->GetNodeSum(kRootNIdx));
     histogram_.AllocateHistograms(ctx_, {kRootNIdx});
     std::int32_t k = 0;
     CHECK_EQ(p_fmat->NumBatches(), this->partitioners_.Size());
@@ -582,51 +409,35 @@ struct GPUHistMakerDevice {
     }
     this->histogram_.AllReduceHist(ctx_, kRootNIdx, 1);
 
-    // Remember root stats
-    auto root_sum = (*this->quantiser)[0].ToFloatingPoint(root_sum_quantised);
-    auto weight = CalcWeight(param, root_sum);
-    p_tree->SetRoot(weight, root_sum.GetHess());
-
     // Generate first split
-    auto root_entry = this->EvaluateRootSplit(p_fmat, root_sum_quantised);
+    auto entry = this->pinned.GetSpan<GPUExpandEntry>(1);
+    this->EvaluateSplits(p_fmat, *p_tree, {}, entry);
+    auto weight = this->evaluator_->GetHostNodeWeights().Base(kRootNIdx)[0];
+    p_tree->SetRoot(weight, static_cast<float>(entry[0].left_hess + entry[0].right_hess));
 
     this->monitor.Stop(__func__);
-    return root_entry;
+    return entry[0];
   }
 
   void UpdateTree(HostDeviceVector<GradientPair>* gpair_all, DMatrix* p_fmat, RegTree* p_tree,
                   HostDeviceVector<bst_node_t>* p_out_position) {
-    Driver<GPUExpandEntry> driver{param, cuda_impl::kMaxNodeBatchSize};
+    Driver<GPUExpandEntry> driver{param, 1, 1, cuda_impl::kMaxNodeBatchSize};
 
-    p_fmat = this->Reset(gpair_all, p_fmat);
+    this->Reset(gpair_all, p_fmat);
     driver.Push({this->InitRoot(p_fmat, p_tree)});
 
-    // The set of leaves that can be expanded asynchronously
-    auto expand_set = driver.Pop();
-    while (!expand_set.empty()) {
-      for (auto& candidate : expand_set) {
-        this->ApplySplit(candidate, p_tree);
+    while (true) {
+      auto [accepted, evaluate] = driver.Pop();
+      if (accepted.empty()) {
+        break;
       }
-      // Get the candidates we are allowed to expand further
-      // e.g. We do not bother further processing nodes whose children are beyond max depth
-      std::vector<GPUExpandEntry> valid_candidates;
-      std::copy_if(expand_set.begin(), expand_set.end(), std::back_inserter(valid_candidates),
-                   [&](auto const& e) {
-                     auto const& q = (*quantiser)[0];
-                     return driver.IsChildValid(e, q.ToFloatingPoint(e.split.left_sum).GetHess(),
-                                                q.ToFloatingPoint(e.split.right_sum).GetHess());
-                   });
+      this->ApplySplit(accepted, p_tree);
+      auto new_candidates = pinned.GetSpan(evaluate.size() * 2, GPUExpandEntry{});
+      this->PartitionAndBuildHist(p_fmat, accepted, evaluate, p_tree);
 
-      // Allocaate children nodes.
-      auto new_candidates = pinned.GetSpan(valid_candidates.size() * 2, GPUExpandEntry{});
-
-      this->PartitionAndBuildHist(p_fmat, expand_set, valid_candidates, p_tree);
-
-      this->EvaluateSplits(p_fmat, valid_candidates, *p_tree, new_candidates);
-      curt::DefaultStream().Sync();
+      this->EvaluateSplits(p_fmat, *p_tree, evaluate, new_candidates);
 
       driver.Push(new_candidates.begin(), new_candidates.end());
-      expand_set = driver.Pop();
     }
     // Row partitioner can have lesser nodes than the tree since we skip some leaf
     // nodes. These nodes are handled in the `FinalisePosition` call. However, a leaf can
@@ -660,10 +471,8 @@ std::pair<std::shared_ptr<common::HistogramCuts const>, bool> InitBatchCuts(
 
 class GPUHistMaker : public TreeUpdater {
  public:
-  explicit GPUHistMaker(Context const* ctx, ObjInfo const* task)
-      : TreeUpdater(ctx),
-        task_{task},
-        column_sampler_{std::make_shared<common::ColumnSampler>()} {};
+  explicit GPUHistMaker(Context const* ctx)
+      : TreeUpdater(ctx), column_sampler_{std::make_shared<common::ColumnSampler>()} {}
   std::set<std::string> Configure(const Args& args) override {
     // Used in test to count how many configurations are performed
     LOG(DEBUG) << "[GPU Hist]: Configure";
@@ -689,6 +498,7 @@ class GPUHistMaker : public TreeUpdater {
   void Update(TrainParam const* param, GradientContainer* in_gpair, DMatrix* p_fmat,
               common::Span<HostDeviceVector<bst_node_t>> out_position,
               std::vector<RegTree*> const& trees) override {
+    monitor_.Start(__func__);
     in_gpair->gpair.SetDevice(this->ctx_->Device());
 
     // build tree
@@ -697,9 +507,9 @@ class GPUHistMaker : public TreeUpdater {
       if (in_gpair->HasValueGrad()) {
         CHECK(p_tree->IsMultiTarget());
       }
-      this->InitData(param, p_fmat, p_tree);
+      this->InitData(param, p_fmat);
       if (p_tree->IsMultiTarget()) {
-        p_mtimpl_->UpdateTree(in_gpair, p_fmat, task_, p_tree, &out_position[t_idx]);
+        p_mtimpl_->UpdateTree(in_gpair, p_fmat, p_tree, &out_position[t_idx]);
       } else {
         CHECK_EQ(in_gpair->gpair.Shape(1), 1);
         p_scimpl_->UpdateTree(in_gpair->gpair.Data(), p_fmat, p_tree, &out_position[t_idx]);
@@ -721,35 +531,24 @@ class GPUHistMaker : public TreeUpdater {
     auto [cuts, dense_compressed] = InitBatchCuts(ctx_, p_fmat, batch);
     auto batch_ptr = p_fmat->BatchPtr();
 
-    this->p_scimpl_ =
-        std::make_unique<GPUHistMakerDevice>(ctx_, *param, &hist_maker_param_, column_sampler_,
-                                             p_fmat->Info(), batch_ptr, cuts, dense_compressed);
+    this->p_scimpl_ = std::make_unique<GPUHistMakerDevice>(
+        std::make_shared<GPUHistEvaluator>(), ctx_, *param, &hist_maker_param_, column_sampler_,
+        p_fmat->Info(), batch_ptr, cuts, dense_compressed);
     this->p_mtimpl_ = std::make_unique<cuda_impl::MultiTargetHistMaker>(
         this->ctx_, *param, &hist_maker_param_, this->column_sampler_, batch_ptr, cuts,
         dense_compressed);
 
-    p_last_fmat_ = p_fmat;
     initialised_ = true;
     monitor_.Stop(__func__);
   }
 
-  void InitData(TrainParam const* param, DMatrix* dmat, RegTree const* p_tree) {
+  void InitData(TrainParam const* param, DMatrix* dmat) {
     monitor_.Start(__func__);
     if (!initialised_) {
       this->InitDataOnce(param, dmat);
     }
-    p_last_tree_ = p_tree;
     CHECK(hist_maker_param_.GetInitialised());
     monitor_.Stop(__func__);
-  }
-
-  void UpdateTree(TrainParam const* param, linalg::Matrix<GradientPair>* gpair, DMatrix* p_fmat,
-                  RegTree* p_tree, HostDeviceVector<bst_node_t>* p_out_position) {
-    this->InitData(param, p_fmat, p_tree);
-    gpair->SetDevice(ctx_->Device());
-    auto gpair_hdv = gpair->Data();
-    CHECK(!p_tree->IsMultiTarget());
-    p_scimpl_->UpdateTree(gpair_hdv, p_fmat, p_tree, p_out_position);
   }
 
   [[nodiscard]] char const* Name() const override { return "grow_gpu_hist"; }
@@ -764,17 +563,13 @@ class GPUHistMaker : public TreeUpdater {
 
   HistMakerTrainParam hist_maker_param_;
 
-  DMatrix* p_last_fmat_{nullptr};
-  RegTree const* p_last_tree_{nullptr};
-  ObjInfo const* task_{nullptr};
-
   common::Monitor monitor_;
   std::shared_ptr<common::ColumnSampler> column_sampler_;
 };
 
 XGBOOST_REGISTER_TREE_UPDATER(GPUHistMaker, "grow_gpu_hist")
     .describe("Grow tree with GPU.")
-    .set_body([](Context const* ctx, ObjInfo const* task) { return new GPUHistMaker(ctx, task); });
+    .set_body([](Context const* ctx, ObjInfo const*) { return new GPUHistMaker(ctx); });
 
 class GPUGlobalApproxMaker : public TreeUpdater {
  public:
@@ -808,7 +603,7 @@ class GPUGlobalApproxMaker : public TreeUpdater {
               const std::vector<RegTree*>& trees) override {
     monitor_.Start(__func__);
 
-    this->InitDataOnce(p_fmat);
+    this->InitDataOnce();
     auto gpair = in_gpair->Grad();
     // build tree
     hess_.resize(gpair->Size());
@@ -828,9 +623,9 @@ class GPUGlobalApproxMaker : public TreeUpdater {
     auto batch_ptr = p_fmat->BatchPtr();
     batch.regen = false;  // Regen only at the beginning of the iteration.
 
-    this->maker_ =
-        std::make_unique<GPUHistMakerDevice>(ctx_, *param, &hist_maker_param_, column_sampler_,
-                                             p_fmat->Info(), batch_ptr, cuts, dense_compressed);
+    this->maker_ = std::make_unique<GPUHistMakerDevice>(
+        evaluator_, ctx_, *param, &hist_maker_param_, column_sampler_, p_fmat->Info(), batch_ptr,
+        cuts, dense_compressed);
 
     std::size_t t_idx{0};
     for (xgboost::RegTree* tree : trees) {
@@ -842,29 +637,28 @@ class GPUGlobalApproxMaker : public TreeUpdater {
     monitor_.Stop(__func__);
   }
 
-  void InitDataOnce(DMatrix* p_fmat) {
+  void InitDataOnce() {
     if (this->initialised_) {
       return;
     }
 
     monitor_.Start(__func__);
     CHECK(ctx_->IsCUDA()) << error::InvalidCUDAOrdinal();
+    evaluator_ = std::make_shared<GPUHistEvaluator>();
 
-    p_last_fmat_ = p_fmat;
     initialised_ = true;
     monitor_.Stop(__func__);
   }
 
-  void InitData(DMatrix* p_fmat, RegTree const* p_tree) {
-    this->InitDataOnce(p_fmat);
-    p_last_tree_ = p_tree;
+  void InitData() {
+    this->InitDataOnce();
     CHECK(hist_maker_param_.GetInitialised());
   }
 
   void UpdateTree(HostDeviceVector<GradientPair>* gpair, DMatrix* p_fmat, RegTree* p_tree,
                   HostDeviceVector<bst_node_t>* p_out_position) {
     monitor_.Start("InitData");
-    this->InitData(p_fmat, p_tree);
+    this->InitData();
     monitor_.Stop("InitData");
 
     gpair->SetDevice(ctx_->Device());
@@ -879,10 +673,10 @@ class GPUGlobalApproxMaker : public TreeUpdater {
   HistMakerTrainParam hist_maker_param_;
   dh::device_vector<float> hess_;
   std::shared_ptr<common::ColumnSampler> column_sampler_;
+  // Approx refreshes the cuts each round. The evaluator can reuse its constraint tables.
+  std::shared_ptr<GPUHistEvaluator> evaluator_;
   std::unique_ptr<GPUHistMakerDevice> maker_;
 
-  DMatrix* p_last_fmat_{nullptr};
-  RegTree const* p_last_tree_{nullptr};
   ObjInfo const* task_{nullptr};
 
   common::Monitor monitor_;

@@ -93,6 +93,7 @@ from ..core import (
     _check_distributed_params,
     _deprecate_positional_args,
     _expect,
+    _softmax,
 )
 from ..sklearn import (
     XGBClassifier,
@@ -1729,10 +1730,14 @@ class DaskXGBClassifier(XGBClassifierMixIn, DaskScikitLearnBase):
         classes = numpy.unique(numpy.asarray(classes))
         self.n_classes_ = len(classes)
 
+        # Keep the objective chosen by the user, as `XGBClassifier` does. Unlike
+        # `XGBClassifier`, there is no default objective here.
+        objective = params.get("objective", None)
         if self.n_classes_ > 2:
-            params["objective"] = "multi:softprob"
+            if objective != "multi:softmax":
+                params["objective"] = "multi:softprob"
             params["num_class"] = self.n_classes_
-        else:
+        elif objective is None or objective.startswith("multi:"):
             params["objective"] = "binary:logistic"
 
         if callable(self.objective):
@@ -1787,10 +1792,16 @@ class DaskXGBClassifier(XGBClassifierMixIn, DaskScikitLearnBase):
         iteration_range: Optional[IterationRange],
     ) -> _DaskCollection:
         if self.objective == "multi:softmax":
-            raise ValueError(
-                "multi:softmax doesn't support `predict_proba`.  "
-                "Switch to `multi:softproba` instead"
+            # Same as `XGBClassifier`, apply the softmax to the margin.
+            margin = await super()._predict_async(
+                data=X,
+                output_margin=True,
+                validate_features=validate_features,
+                base_margin=base_margin,
+                iteration_range=iteration_range,
             )
+
+            return da.map_blocks(_softmax, margin, axis=1, dtype=margin.dtype)
         predts = await super()._predict_async(
             data=X,
             output_margin=False,
@@ -1798,6 +1809,10 @@ class DaskXGBClassifier(XGBClassifierMixIn, DaskScikitLearnBase):
             base_margin=base_margin,
             iteration_range=iteration_range,
         )
+        if self.objective == "binary:logitraw":
+            # Same as `XGBClassifier`, turn the raw margin into a probability before
+            # expanding it into two columns.
+            predts = 1.0 / (1.0 + numpy.exp(-predts))
         vstack = update_wrapper(
             partial(da.vstack, allow_unknown_chunksizes=True), da.vstack
         )
@@ -1842,7 +1857,11 @@ class DaskXGBClassifier(XGBClassifierMixIn, DaskScikitLearnBase):
             return pred_probs
 
         if len(pred_probs.shape) == 1:
-            preds = (pred_probs > 0.5).astype(int)
+            if self.objective == "multi:softmax":
+                # The prediction is already the class index.
+                preds = pred_probs.astype(int)
+            else:
+                preds = (pred_probs > 0.5).astype(int)
         else:
             assert len(pred_probs.shape) == 2
             assert isinstance(pred_probs, da.Array)

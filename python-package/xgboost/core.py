@@ -201,6 +201,27 @@ def _validate_feature_info(
     return feature_info
 
 
+def _validate_feature_names(feature_names: List[str]) -> None:
+    if len(feature_names) != len(set(feature_names)):
+        values, counts = np.unique(
+            feature_names,
+            return_index=False,
+            return_inverse=False,
+            return_counts=True,
+        )
+        duplicates = [name for name, cnt in zip(values, counts) if cnt > 1]
+        raise ValueError(
+            f"feature_names must be unique. Duplicates found: {duplicates}"
+        )
+
+    # prohibit the use symbols that may affect parsing. e.g. []<
+    if not all(
+        isinstance(f, str) and not any(x in f for x in ["[", "]", "<"])
+        for f in feature_names
+    ):
+        raise ValueError("feature_names must be string, and may not contain [, ] or <")
+
+
 def build_info() -> dict:
     """Build information of XGBoost.  The returned value format is not stable. Also,
     please note that build time dependency is not the same as runtime dependency. For
@@ -265,6 +286,12 @@ def c_array(
     if isinstance(values, np.ndarray) and values.dtype.itemsize == ctypes.sizeof(ctype):
         return values.ctypes.data_as(ctypes.POINTER(ctype))
     return (ctype * len(values))(*values)
+
+
+def _softmax(x: ArrayLike, axis: Optional[int] = None) -> NumpyOrCupy:
+    """Compute softmax along an axis, or over the whole input if axis is None."""
+    exp = np.exp(x - np.max(x, axis=axis, keepdims=True))
+    return exp / exp.sum(axis=axis, keepdims=True)
 
 
 def _prediction_output(
@@ -652,6 +679,14 @@ def _is_iter(data: DataType) -> TypeGuard[DataIter]:
     return isinstance(data, DataIter)
 
 
+def _check_data_iter_meta(*meta: object) -> None:
+    if any(info is not None for info in meta):
+        raise ValueError(
+            "If data iterator is used as input, data like label should be "
+            "specified as batch argument."
+        )
+
+
 class SingleBatchInternalIter(DataIter):  # pylint: disable=R0902
     """An iterator for single batch data to help creating device DMatrix.
     Transforming input directly to histogram with normal single batch data API
@@ -833,6 +868,18 @@ class DMatrix:  # pylint: disable=too-many-instance-attributes,too-many-public-m
         from .data import dispatch_data_backend
 
         if _is_iter(data):
+            _check_data_iter_meta(
+                label,
+                weight,
+                base_margin,
+                feature_names,
+                feature_types,
+                group,
+                qid,
+                label_lower_bound,
+                label_upper_bound,
+                feature_weights,
+            )
             self._init_from_iter(data, enable_categorical)
             assert self.handle is not None
             return
@@ -1305,26 +1352,7 @@ class DMatrix:  # pylint: disable=too-many-instance-attributes,too-many-public-m
             self.num_col(),
             "feature names",
         )
-        if len(feature_names) != len(set(feature_names)):
-            values, counts = np.unique(
-                feature_names,
-                return_index=False,
-                return_inverse=False,
-                return_counts=True,
-            )
-            duplicates = [name for name, cnt in zip(values, counts) if cnt > 1]
-            raise ValueError(
-                f"feature_names must be unique. Duplicates found: {duplicates}"
-            )
-
-        # prohibit the use symbols that may affect parsing. e.g. []<
-        if not all(
-            isinstance(f, str) and not any(x in f for x in ["[", "]", "<"])
-            for f in feature_names
-        ):
-            raise ValueError(
-                "feature_names must be string, and may not contain [, ] or <"
-            )
+        _validate_feature_names(feature_names)
 
         feature_names_bytes = [bytes(f, encoding="utf-8") for f in feature_names]
         c_feature_names = (ctypes.c_char_p * len(feature_names_bytes))(
@@ -1551,27 +1579,6 @@ class QuantileDMatrix(DMatrix, _RefMixIn):
                 "Only one of the eval_qid or eval_group for each evaluation "
                 "dataset should be provided."
             )
-        if isinstance(data, DataIter):
-            if any(
-                info is not None
-                for info in (
-                    label,
-                    weight,
-                    base_margin,
-                    feature_names,
-                    feature_types,
-                    group,
-                    qid,
-                    label_lower_bound,
-                    label_upper_bound,
-                    feature_weights,
-                )
-            ):
-                raise ValueError(
-                    "If data iterator is used as input, data like label should be "
-                    "specified as batch argument."
-                )
-
         self._init(
             data,
             ref=ref,
@@ -1604,6 +1611,7 @@ class QuantileDMatrix(DMatrix, _RefMixIn):
             # it can't be transformed twice.
             data = _transform_dlpack(data)
         if _is_iter(data):
+            _check_data_iter_meta(*meta.values())
             it = data
         else:
             it = SingleBatchInternalIter(data=data, **meta)
@@ -2169,7 +2177,11 @@ class Booster:
 
     def _set_feature_info(self, features: Optional[FeatureInfo], field: str) -> None:
         if features is not None:
-            assert isinstance(features, list)
+            # The number of features is not checked, the names might be assigned
+            # before the booster sees any data.
+            features = _validate_feature_info(features, 0, field)
+            if field == "feature_name":
+                _validate_feature_names(features)
             feature_info_bytes = [bytes(f, encoding="utf-8") for f in features]
             c_feature_info = (ctypes.c_char_p * len(feature_info_bytes))(
                 *feature_info_bytes
@@ -2481,8 +2493,12 @@ class Booster:
 
         approx_contribs :
             Approximate the contributions of each feature.  Used when ``pred_contribs``
-            or ``pred_interactions`` is set to True.  Changing the default of this
-            parameter (False) is not recommended.
+            is set to True.  Changing the default of this parameter (False) is not
+            recommended.
+
+            .. deprecated:: 3.5.0
+
+                Using ``approx_contribs`` with ``pred_interactions`` raises an error.
 
         pred_interactions :
             When this is True the output will be a matrix of size (nsample,

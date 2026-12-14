@@ -11,6 +11,11 @@
 #include "xgboost/data.h"         // for DMatrix, BatchParam
 
 namespace xgboost {
+namespace common {
+/** @brief The type of the bytes of the buffer of an ELLPACK page. */
+using CompressedByteT = unsigned char;
+}  // namespace common
+
 class EllpackPageImpl;
 /**
  * @brief A page stored in ELLPACK format.

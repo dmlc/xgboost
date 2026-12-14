@@ -2,6 +2,8 @@
 
 from __future__ import division
 
+from typing import Any, Dict
+
 import numpy as np
 
 import xgboost as xgb
@@ -26,7 +28,7 @@ test_Y = test[:, 34]
 xg_train = xgb.DMatrix(train_X, label=train_Y)
 xg_test = xgb.DMatrix(test_X, label=test_Y)
 # setup parameters for xgboost
-param = {}
+param: Dict[str, Any] = {}
 # use softmax multi-class classification
 param["objective"] = "multi:softmax"
 # scale weight of positive examples

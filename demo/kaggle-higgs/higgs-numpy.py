@@ -1,5 +1,7 @@
 #!/usr/bin/python
 # this is the example script to use xgboost to train
+from typing import Any, Dict
+
 import numpy as np
 
 import xgboost as xgb
@@ -36,7 +38,7 @@ print(
 xgmat = xgb.DMatrix(data, label=label, missing=-999.0, weight=weight)
 
 # setup parameters for xgboost
-param = {}
+param: Dict[str, Any] = {}
 # use logistic regression loss, use raw prediction before logistic transformation
 # since we only need the rank
 param["objective"] = "binary:logitraw"

@@ -111,8 +111,11 @@ void GBTreeModel::LoadModel(Json const& in) {
     trees[tree_id]->LoadModel(trees_json[t]);
   });
 
+  auto const n_groups = learner_model_state->num_output_group;
   for (bst_tree_t i = 0; i < param.num_trees; ++i) {
-    h_tree_info[i] = get<Integer const>(tree_info_json[i]);
+    auto const group_idx = get<Integer const>(tree_info_json[i]);
+    CHECK(group_idx >= 0 && group_idx < n_groups);
+    h_tree_info[i] = static_cast<bst_target_t>(group_idx);
   }
 
   auto indptr_it = jmodel.find("iteration_indptr");

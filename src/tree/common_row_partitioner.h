@@ -6,13 +6,11 @@
 #ifndef XGBOOST_TREE_COMMON_ROW_PARTITIONER_H_
 #define XGBOOST_TREE_COMMON_ROW_PARTITIONER_H_
 
-#include <algorithm>  // for all_of, fill
+#include <algorithm>  // for all_of
 #include <cstdint>    // for uint32_t, int32_t
 #include <limits>     // for numeric_limits
 #include <vector>     // for vector
 
-#include "../collective/allreduce.h"      // for Allreduce
-#include "../common/bitfield.h"           // for RBitField8
 #include "../common/linalg_op.h"          // for cbegin
 #include "../common/numeric.h"            // for Iota
 #include "../common/partition_builder.h"  // for PartitionBuilder
@@ -20,7 +18,6 @@
 #include "../common/threading_utils.h"    // for ParallelFor2d
 #include "tree_view.h"                    // for ScalarTreeView
 #include "xgboost/base.h"                 // for bst_idx_t
-#include "xgboost/collective/result.h"    // for Success, SafeColl
 #include "xgboost/context.h"              // for Context
 #include "xgboost/linalg.h"               // for TensorView
 #include "xgboost/span.h"                 // for Span

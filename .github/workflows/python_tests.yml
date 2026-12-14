@@ -37,10 +37,6 @@ jobs:
       - uses: dmlc/xgboost-devops/actions/sccache@main
         with:
           cache-key-prefix: ${{ github.job }}-${{ matrix.os }}
-      - name: Install extra package for MacOS
-        run: |
-          mamba install -c conda-forge llvm-openmp
-        if: matrix.os == 'macos-15-intel'
       - name: Build and install XGBoost
         run: bash ops/pipeline/test-python-sdist.sh
       - run: sccache --show-stats
