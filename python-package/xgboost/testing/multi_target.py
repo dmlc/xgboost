@@ -786,6 +786,7 @@ def run_reg_squaredlogerror(device: Device) -> None:
     X = rng.standard_normal((n_samples, 16))
     y = np.abs(rng.standard_normal((n_samples, n_targets))) + 0.1  # Labels > -1
     _run_regression_objective_test(device, "reg:squaredlogerror", "rmsle", X, y)
+    _run_regression_objective_test(device, "reg:squaredlog1perror", "rmsle", X, y)
 
 
 def run_reg_pseudohubererror(device: Device) -> None:
