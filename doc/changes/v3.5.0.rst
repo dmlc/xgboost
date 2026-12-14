@@ -1,0 +1,432 @@
+#####
+3.5.0
+#####
+
+***********************************
+Vector Leaf and Multi-output Models
+***********************************
+
+- [mt] Replace the custom grad reduction with random projection. (#12736)
+- Implement CUDA split evaluation for scalar and vector leaves (#12933)
+- Align the CUDA evaluator storage to the vector leaf implementation. (#12925)
+- [opt] Optimize CPU vector histogram training (#12748)
+- [GPU] Parallelize split finalization across targets (#12945)
+
+**********************************
+Training Objectives and Intercepts
+**********************************
+
+- Add normal distribution regression objective (#12550)
+- Use a Halley update for Poisson regression (#12431)
+- Use bounded-step curvature for Tweedie objectives (#12538)
+- Stabilize pseudo-Huber regression with MM curvature (#12576)
+- [obj] Use the absolute-residual pseudo-Hessian |p - y| for multiclass softmax (#12537)
+- Use exact intercepts for shift-invariant objectives (#12553)
+- Use exact intercepts for hinge and squared log error (#12554)
+- Exact intercepts for absolute error and quantile objectives (#12557)
+- Split quantile objective kernels and update intercept (#12437)
+
+**************
+Other Features
+**************
+
+- Make threadpool an alternative to OpenMP. (#12715)
+- Replace OpenMP with threadpool for macos (#12954)
+- [CI] Add sm_70 to binary wheels (#12711)
+- Allow Booster slices whose stop does not line up with the step (#12802)
+- [cat] Use uint8 for backing storage of strings. (#12870)
+
+*************
+Optimizations
+*************
+
+Tree Training
+=============
+
+- Unify and optimize the histogram kernels. (#12630)
+- Use batched histogram build API for single target updater. (#12635)
+- Avoid repeated CPU histogram buffer reallocations (#12677)
+- Skip terminal sibling pairs in CPU and GPU histogram training (#12741)
+- Reuse the leaf position buffers between trees. (#12779)
+- [CPU] Skip empty bins when enumerating splits (#12743)
+- [CPU] Partition rows without a data-dependent branch (#12742)
+- [CPU] Use the bin index already read when partitioning rows on a categorical split (#12895)
+- Implement swizzle for the GPU histogram kernel. (#12753)
+- [GPU] Remove the candidate fill before split evaluation. (#12768)
+- [GPU] Batch the histogram subtraction trick into one kernel per level. (#12767)
+- [GPU] Skip the second split gain when a feature has no missing values. (#12770)
+- [GPU] Speed up the row partitioner's scan. (#12769)
+- [GPU] Zero histograms when they are allocated. (#12778)
+- [GPU] Partition rows in a single pass into a second buffer. (#12782)
+- [GPU] Skip the empty bins when flushing a shared histogram. (#12799)
+- [GPU] Finalise row positions in two passes. (#12797)
+- Sort only partition-based categorical histogram segments on GPU (#12723)
+- Avoid duplicated mono constrain copy in GPU. (#12920)
+- [GPU] Step the histogram entries in full and partial tiles. (#12818)
+- [GPU] Size the histogram cache by histogram width (#12957)
+- [GPU] Compute interaction constraints during split evaluation (#12960)
+- Reuse parent histogram buffer for CUDA updaters. (#12962)
+- Partition GPU histogram rows directly from expand entries (#12966)
+
+Prediction and SHAP
+===================
+
+- predictor: skip array layout setup for small batches (#12614)
+- predictor: index array tree layouts through raw pointers (#12610)
+- predictor: inline NaN checks on MSVC (#12622)
+- Reserve the tree view vector in GBTreeModelView (#12807)
+- Run elementwise prediction transforms in blocks of rows (#12819)
+- Use fewer threads for small multiclass prediction transforms (#12821)
+- Walk each row once when predicting from a QuantileDMatrix with missing values (#12847)
+- QuadratureTreeSHAP GPU: Remove the O(D²) partner scan in interaction values (#12653)
+- QuadratureTreeSHAP GPU: Parallelize the final step of SHAP interaction values (#12654)
+- Use plain Gauss-Legendre nodes in QuadratureTreeSHAP (#12659)
+- QuadratureTreeSHAP: precompute cover ratios (#12660)
+- Pad the last 4-row block of GPU SHAP instead of launching a separate kernel (#12655)
+- Let each GPU SHAP thread read its row's values directly (#12652)
+- QuadratureTreeSHAP: shared polynomial construction (#12661)
+- Apply quadrature weights per return edge in CPU QuadratureTreeSHAP (#12650)
+- Only zero and accumulate split-feature columns in CPU SHAP contributions (#12823)
+- Skip unused features in GPU SHAP interaction finalization (#12825)
+
+Memory, Threading, and Ranking
+==============================
+
+- [GPU] Per-feature symbol widths in the dense ELLPACK. (#12937)
+- [EM] Balance internal batches. (#12586)
+- [EM] Use a page pool for creating ellpacks. (#12670)
+- Optimize eight-bit compressed iterator reads (#12747)
+- Detect CPU cache sizes on Apple Silicon (#12452)
+- Push a batch with no more threads than rows (#12816)
+- Small optimizations for the thread pool (#12928)
+- Avoid resizing the OpenMP thread pool. (#12978)
+- Avoid redundant sort in the MAP objective. (#12633)
+
+*********
+Bug Fixes
+*********
+
+- Fix model slicing with category container. (#12462)
+- Fix getter for empty category container. (#12533)
+- [enc] Keep missing values missing when re-coding categories. (#12766)
+- Fix feature type check message. (#12534)
+- Fix and unify base weight handling. (#12602)
+- Fix Driver potentially skipping valid split candidates (#12604)
+- Fix exact interaction constraints with fewer rows than features (#12716)
+- Fix stale interaction constraints in exact training (#12883)
+- Align the GPU monotone constraint implementation to the CPU. (#12809)
+- Fix small split gain. (#12876)
+- Restore multi_strategy in the model state when unserializing a booster (#12745)
+- Fix race condition in quantile sketching. (#12810)
+- Fix GPU in-place prediction row offsets above 2^32 cells (#12615)
+- Respect the context device for continued-training prediction (#12634)
+- Raise an error for approximate feature interactions (#12873)
+- fix: write `-inf` split conditions as `-Infinity` in json dumps (#12618)
+- Fix integer overflow when dumping large integer splits (#12759)
+- Copy parsed JSON values into objects and arrays instead of moving them (#12796)
+- Keep the global configuration unchanged when an update is rejected (#12817)
+- Validate model tree group index. (#12903)
+- Synchronize distributed target initialization (#12564)
+- [ obj ] Fix multiclass gradient row maximum initialization (#12744)
+- Bound the Tweedie intercept away from zero (#12848)
+- Bound the Poisson and Cox intercepts away from zero (#12864)
+- Fix tweedie-nloglik at rho=1 (#12849)
+- [metric] Evaluate ndcg, map and pre without a cutoff over the whole list (#12794)
+- Weight queries without relevant documents in ndcg and map (#12833)
+- Fix maximize metrics. (#12664)
+- Fix build with RMM 26.10 and 26.12 (#12658)
+- Workaround CUDA memory pool on Windows (#12681)
+- Keep one memory pool per GPU (#12721)
+- Fix CUDA vector initialization after host shrink (#12840)
+
+*********************************
+Breaking Changes and Deprecations
+*********************************
+
+- [breaking] Remove federated learning plugin. (#12413)
+- Deprecate the RMM plugin. (#12415)
+- [JVM] Drop support for glibc 2.17. (#12442)
+- [dask] Remove deprecated scheduler addr option. (#12480)
+- Deprecate the `logitraw` objective. (#12477)
+- Remove the deprecated feature weights from the `fit` method. (#12479)
+- [EM] Drop support for the cache compression. (#12580)
+- [breaking] Use OHE as the default method for categorical features. (#12587)
+- [breaking] Rework the CUDA interaction constraint. (#12896)
+- Restrict scale_pos_weight to logistic objectives (#12549)
+
+**************
+Python Package
+**************
+
+Data, Prediction, and Plotting
+==============================
+
+- Normalize non-native NumPy byte order (#12434)
+- [python-package] Fix custom feature names for Arrow inputs (#12484)
+- Fix plot_importance value-label offset for small importances (#12497)
+- Remove obsolete py_str type suppression (#12513)
+- Fix dtype set-membership check with old np. (#12511)
+- [python-package] Raise a clear error for unsupported Arrow column types (#12627)
+- [python-package] Reject numpy masked arrays. (#12636)
+- Reuse array interface wrapper type to avoid cyclic garbage (#12648)
+- [python] Fix tuple in the feature names/types length error message (#12752)
+- [python] Read feature info once per iteration when validating features (#12760)
+- [python] Pass pandas series meta info to the native side without a float copy (#12775)
+- [python] Pass pandas integer columns to the native side without a float copy (#12762)
+- Fix feature-name validation for Arrow and Polars inplace prediction (#12785)
+- [python] Iterate pandas columns with items() instead of a name lookup per column (#12815)
+- Guard max_num_features against 0 and negative values in plot_importance (#12606)
+- [python] Accept SciPy sparse arrays in inplace_predict (#12843)
+- Optimize import time. (#12877)
+- [python] Reject constructor metadata when DMatrix uses a data iterator (#12902)
+- [python] Validate the feature names assigned to a Booster (#12846)
+- Validate Arrow dictionary category names and offsets (#12786)
+- [python] Enable categorical data by default in interpret.shap_values for Booster (#12780)
+
+Training and Scikit-learn Estimators
+====================================
+
+- Make `sklearn._SklObjWProto` runtime checkable (#12454)
+- Fix `XGBClassifier.predict_proba` for `binary:logitraw`. (#12472)
+- Fix XGBClassifier refit after class-count changes (#12541)
+- fix: tolerate non-finite metric strings from the native library (#12583)
+- Honor shuffle in stratified cross-validation (#12691)
+- [python] Use the best iteration in XGBRanker.score. (#12746)
+- [python] Support multiple custom metrics in sklearn estimators (#12720)
+- [python] Allow ":" in evaluation and custom metric names (#12750)
+- [python] Reject whitespace in evaluation and custom metric names (#12754)
+- Keep query weights in ranking cross-validation folds (#12756)
+- [python] Keep full precision for custom metric values (#12758)
+- [python] Skip the global config round trip when an sklearn model has no verbosity (#12761)
+- [python] Pass eval_metric lists to the booster in set_params (#12773)
+- [python] Apply LearningRateScheduler rates to the tree of the same round (#12791)
+- [python] Keep the first iteration when an sklearn iteration_range ends at 0 (#12790)
+- [python] Don't crash xgboost.cv when a callback other than early stopping stops training (#12795)
+- [python] Pass named feature constraints to the booster in set_params (#12789)
+- [python] Drop the previous fit's evals_result_ when a refit has no eval_set (#12801)
+- [python] Reject a negative early_stopping_rounds (#12804)
+- [python] Dedupe training callbacks by identity so an unhashable callback works (#12814)
+- [python] Handle automatic thread counts in custom ranking metrics. (#12900)
+- Unify the Python softmax definitions. (#12970)
+
+Packaging
+=========
+
+- Remove the unneeded `XGBOOST_USE_SYSTEM_LIBXGBOOST` option. (#12439)
+- [python] drop unnecessary 'setuptools' uses (#12894)
+- Add Python 3.15 to pyproject. (#12947)
+
+Dask
+====
+
+- [Dask] Fix flaky tests. (#12718)
+- [dask] Accept array-like feature weights in DaskDMatrix and the estimators (#12845)
+- [dask] Keep the objective set on DaskXGBClassifier (#12952)
+
+*********
+R Package
+*********
+
+- [R] Replace autotools with CMake. (#12416)
+- gitignore CMake files in R package (#12489)
+- [R] Warn about ignored arguments in `predict.xgboost` (#12616)
+- [R] Use original row indices for stratified cross-validation (#12906)
+- [R] Fix verbose early stopping best iteration output (#12646)
+- [R] Raise an error in xgb.cv when there are fewer rows than folds (#12865)
+- [R] Fix CMake unused flag warning. (#12936)
+
+************
+JVM Packages
+************
+
+- [JVM] Support CUDA async pool in Spark. (#12417)
+- [jvm-packages] Fix batch predict for SparseVector features (#12347)
+- [jvm-packages] Add opt-in sparse DMatrix construction for Spark vectors (#12503)
+- [jvm-packages] Fix model save/load on Spark 4.x and num_class on classifier load (#12676)
+
+***********************
+Documentation and Demos
+***********************
+
+- [doc] Remove ray tutorial. (#12464)
+- [Forward] 3.4.1 news. (#12469) (#12470)
+- [doc] Brief note about the history of multi-output models. (#12482)
+- [doc] Update wording for the `max_cached_hist_node`. (#12493)
+- [doc] Replace the obsoleted forum. (#12500)
+- [doc] Add Kaggle Playground S5E6 1st place XGBoost solution (#12474)
+- docs: fix typo controling -> controlling (#12512)
+- Fix two typos: evaluataion, qutie (#12516)
+- docs: add S5E11 winning XGBoost solution (#12514)
+- [doc] Fix typos in demo/README.md and two learning-to-rank demos (#12524)
+- [doc] Fix parameter names (#12556)
+- docs: generate LLM-friendly documentation (#12590)
+- [doc] Fix link to the security page. (#12665)
+- Fix typo in parameter documentation (#12707)
+- [doc] Fix the scikit-learn behaviour described for single-class AUC (#12725)
+- [doc] Add Insurance Dataset and March Mania 2026 winning solutions  (#12728)
+- Update CONTRIBUTORS.md
+- [Doc] Document parameter `fail_on_invalid_gpu_id` (#12739)
+- [doc] Fix dead links to the ranking demo and the Dask-CUDA quickstart (#12781)
+- [doc] Refactor AFT survival analysis tutorial to use tabs for code examples (#12393)
+- Fix typos in comments and docstrings (#12605)
+- Fix typos in comments and docs (#12941)
+- [doc] Show how to save and restore booster configuration in R and Python (#12968)
+
+******************
+CI and Maintenance
+******************
+
+Kernel Dispatch
+===============
+
+- Add typed device kernel dispatch and split the hinge objective (#12411)
+- Split pseudo-Huber objective CPU and CUDA kernels (#12422)
+- Split Poisson and Tweedie objective kernels (#12425)
+- Split gamma and squared log objective kernels (#12427)
+- Split squared error and logistic objective kernels (#12430)
+- Split multiclass and absolute-error objective kernels (#12435)
+- Split AFT and expectile objective kernels (#12447)
+- Begin converting metrics to the kernel abstraction (#12558)
+- Convert MAE and MAPE to the kernel abstraction (#12563)
+- Convert log loss and pseudo-Huber metrics to kernel abstraction (#12573)
+- Convert leaf prediction to the kernel abstraction (#12579)
+- Convert error and Poisson metrics to kernel abstraction (#12577)
+- Convert interaction prediction to the kernel abstraction (#12585)
+- Convert gamma, Tweedie, and normal metrics to kernel abstraction (#12584)
+- Convert contribution prediction to the kernel abstraction (#12588)
+- Convert quantile, expectile, and multiclass metrics to the kernel abstraction (#12589)
+- Convert leaf-id prediction to the kernel abstraction (#12593)
+- Convert survival, Cox, and AMS metrics to the kernel abstraction (#12594)
+- Move prediction initialization to free functions and kernel dispatch (#12600)
+- Convert cached ranking metrics to kernel abstraction (#12607)
+- Convert inplace prediction to kernel dispatch (#12620)
+- Convert AUC and AUCPR metrics to kernel abstraction (#12624)
+- Convert batch prediction to kernel dispatch (#12628)
+- Register SYCL hinge objective kernels through kernel dispatch (#12662)
+- Register SYCL multiclass objective kernels through kernel dispatch (#12749)
+- Register SYCL quantile objective kernels through kernel dispatch (#12891)
+
+Core Refactoring
+================
+
+- Move prediction cache into GBTree (#12403)
+- Remove obsolete predictor lifecycle and ntree_limit compatibility plumbing (#12414)
+- Track parameters consumed during configuration (#12432)
+- Configure learner parameters in explicit batches (#12436)
+- Separate learner model inputs from model state (#12443)
+- Return prediction shapes from boosters and objective transforms (#12732)
+- Unify CPU evaluators. (#12784)
+- [tree] Gather the leaf objective formulas in one header. (#12788)
+- Cleanup unused code in the CPU partitioner. (#12904)
+- Return accepted splits and parents for child evaluation from Driver::Pop (#12965)
+- Unify CUDA evaluator gain calculation and histogram sort. (#12908)
+- Unify the CUDA root sum calculation. (#12921)
+- Unify cuda evaluate kernels (#12893)
+- Small cleanups for GPU updaters. (#12969)
+- Define a parallel reduction for CPU. (#12678)
+- Implement worker handle for parallel loop. (#12687)
+- Replace omp functions in histogram updater. (#12688)
+- Avoid calling OMP functions directly. (#12679)
+- Cap OpenMP loop threads at the loop size (#12792)
+- Cap OpenMP threads at the block count in ParallelFor2d (#12803)
+- Revert "Cap OpenMP threads at the block count in ParallelFor2d (#12803)" (#12867)
+- Revert "Cap OpenMP loop threads at the loop size (#12792)" (#12852)
+
+Build and Release Engineering
+=============================
+
+- Bump version to 3.5.0 dev. (#12407)
+- Cleanup release scripts (#12410)
+- Update dmlc-core submodule to fix -msse2 warning on arm64 (#12568)
+- Include <exception> in span.h for std::terminate (#12638)
+- Reuse audited CUDA wheel for WheelNext conversion (#12686)
+- [MacOS] In CMake, ensure that libomp is actually installed (#12717)
+- Fix -static-libstdc++ linker option for mingw (#12734)
+- Fix compiler warnings from clang. (#12959)
+- Replace Thrust tuple types with 'cuda::std::' equivalents (#12521)
+- Update rapidsai to 26.08. (#12560)
+- Address all CCCL deprecations (#12666)
+
+Tests, Type Checking, and Linting
+=================================
+
+- Restore dmatrix.__init__ even if validate_data_initialization raises (#12398)
+- [CI] Add pandas-stubs to type checking. (#12412)
+- Spawn subprocesses with `sys.executable` (#12450)
+- Remove unused isort config from pyproject. (#12488)
+- Disable dashboard in Dask concurrent training test. (#12491)
+- Stop using dmlc-core's GTest, running its C++ tests (#12494)
+- [dask] Disable dashboard in tests. (#12498)
+- [CI] fix pre-commit errors: whitespace, executable files, pylint (#12528)
+- [ci] get 'ruff' settings from pyproject.toml, fix all 'ruff-check' errors (#12535)
+- fix errors from 'ruff-format' (#12539)
+- Fix test include paths. (#12562)
+- Fix no_modin() always skipping modin tests regardless of import success (#12597)
+- Don't read reserved vector storage in the partitioner overrun test (#12637)
+- Cleanup GPU histogram tests. (#12647)
+- [python-package] Fix the polars categorical test for polars 2.0 (#12663)
+- [CI] Reduce categorical recoding test runtime (#12684)
+- [CI] Speed up Python iterator and NCCL loading tests (#12698)
+- [python] skip external memory demo tests if 'loky' is not installed (#12755)
+- [CI] Add type hints to test_quantile_dmatrix.py and enable mypy check. (#12632)
+- Honor integer cat_dtype in `make_categorical()` (#12776)
+- Add type hints to test_pickling.py and enable mypy check. (#12783)
+- [Python] Add type hints to config and tree regularization tests (#12613)
+- [python] Add type hints to test_openmp.py and with_omp_limit.py (#12808)
+- [python] Add type hints. (#12838)
+- [python] Add type hints to early stopping and training continuation tests (#12901)
+- [python] Add type hints to plotting, tracker, SHAP and eval metric tests (#12905)
+- [python] Add type hints to the tree updater tests (#12913)
+- [python] Add type hints to the AFT survival and multiclass demos (#12918)
+- [python] Add type hints to the kaggle-higgs and rmm_plugin demos (#12931)
+- [python] Add type hints to the Spark utils test and type-check the cross-platform model test (#12935)
+
+Continuous Integration
+======================
+
+- Freeze CPP test compiler version. (#12467)
+- [CI] Restore warning as error. (#12483)
+- Fix nightly cccl build. (#12492)
+- [CI] Freeze Python `build` to avoid SSL load error on Windows. (#12517)
+- [CI] Run the macOS Python tests on Apple Silicon as well (#12591)
+- [CI] Install sphinx-llm in the documentation test environment (#12595)
+- [CI] Cache CuPy initialization in GPU CI (#12668)
+- [CI] Cache installed libomp for macOS wheel builds (#12669)
+- [CI] Reuse CUDA compiler caches across PR and main builds (#12685)
+- Build JVM documentation without the native CUDA library (#12693)
+- [CI] Run only basic Python tests on Intel macOS (#12682)
+- Share one SYCL build between C++ and Python tests (#12695)
+- Save Debian R compiler caches only on master (#12692)
+- Skip JVM deployment jobs on pull requests (#12696)
+- [CI] Skip Homebrew updates in macOS builds (#12700)
+- [CI] Cache the Windows Conda test environment (#12683)
+- Reuse the checked Debian R package for linting (#12694)
+- [CI] Save sanitizer compiler caches only on master (#12701)
+- [CI] Seed Windows SM75 compiler caches on master (#12699)
+- Run Windows CPU and GPU test suites in parallel (#12704)
+- [CI] Seed JVM SM75 CUDA compiler caches on master (#12705)
+- Move Windows Conda caching to S3 with zstd compression (#12708)
+- [CI] Unblock macOS tests and improve sdist compiler caching (#12706)
+- [CI] Fix R compiler cache reuse and move Debian caching to S3 (#12710)
+- [CI] Warm SM75 CUDA cache for PR builds (#12757)
+- [CI] Replace deprecated macos-14 runner with macos-15 (#12774)
+- [CI] Update the Python `build` package. (#12811)
+- Remove nightly test for RMM (#12916)
+
+GitHub Actions Dependency Updates
+=================================
+
+- Bump the github-actions group with 2 updates (#12408)
+- Bump the github-actions group with 2 updates (#12438)
+- Bump Homebrew/actions/setup-homebrew in the github-actions group (#12475)
+- Bump the github-actions group with 3 updates (#12499)
+- Bump the github-actions group with 3 updates (#12522)
+- Bump Homebrew/actions/setup-homebrew in the github-actions group (#12544)
+- Bump the github-actions group with 2 updates (#12569)
+- Bump the github-actions group with 2 updates (#12592)
+- Bump the github-actions group with 2 updates (#12631)
+- Bump vmactions/freebsd-vm (#12657)
+- Bump the github-actions group with 4 updates (#12719)
+- Bump actions/setup-python (#12751)
+- Bump vmactions/freebsd-vm (#12860)
+- Bump the github-actions group with 2 updates (#12890)
