@@ -430,7 +430,7 @@ Specify the learning task and the corresponding learning objective. The objectiv
 
     .. deprecated:: 3.5.0
 
-      Use ``reg:squaredlog1perror`` instead. The identity link used by this objective can produce predictions outside the domain of the logarithm.
+      Use ``reg:squaredlog1perror`` instead. The identity link used by the ``reg:squaredlogerror`` objective can produce predictions outside the domain of the logarithm.
 
   - ``reg:squaredlog1perror``: Regression with squared log loss
 
