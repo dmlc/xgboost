@@ -3,6 +3,9 @@
  *
  * @brief GPU statistics accumulation for the `refresh` updater.
  */
+#include <dmlc/registry.h>  // for DMLC_REGISTRY_FILE_TAG
+
+#include <limits>  // for numeric_limits
 #include <vector>  // for vector
 
 #include "../common/cuda_context.cuh"          // for CUDAContext
@@ -17,7 +20,31 @@
 #include "xgboost/data.h"  // for DMatrix, SparsePage
 
 namespace xgboost::tree {
+DMLC_REGISTRY_FILE_TAG(updater_refresh_kernel_cuda);
 namespace {
+// The CPU fills a dense feature vector in row order, so the last entry of a duplicated
+// feature wins. Rows are sorted by feature index, so that entry sits just below the upper
+// bound. `SparsePageView::GetElement` returns whichever duplicate its search lands on.
+// This costs log(row length) per lookup and has no dense fast path.
+__device__ float LastValue(predictor::SparsePageView const& page, std::size_t ridx,
+                           bst_feature_t fidx) {
+  auto const* first = page.d_data.data() + page.d_row_ptr[ridx];
+  auto const* lo = first;
+  auto const* hi = page.d_data.data() + page.d_row_ptr[ridx + 1];
+  while (lo < hi) {
+    auto const* mid = lo + (hi - lo) / 2;
+    if (mid->index <= fidx) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  if (lo != first && (lo - 1)->index == fidx) {
+    return (lo - 1)->fvalue;
+  }
+  return std::numeric_limits<float>::quiet_NaN();
+}
+
 // Inner node = sum of its children. Ids don't order them: pruned ids get reused.
 void FoldNode(RegTree* tree, bst_node_t nidx, GradStats* sums) {
   if ((*tree)[nidx].IsLeaf()) {
@@ -77,10 +104,10 @@ std::vector<GradStats> RefreshStatsCUDA(Context const* ctx,
         auto const& tree = s_views[t];
         bst_node_t nidx = RegTree::kRoot;
         while (!tree.IsLeaf(nidx)) {
-          auto fvalue = page.GetElement(i, tree.SplitIndex(nidx));
+          auto fvalue = LastValue(page, i, tree.SplitIndex(nidx));
           nidx = predictor::GetNextNode<true, true>(tree, nidx, fvalue, tree.cats);
         }
-        // ponytail: double atomics are order dependent; a segmented reduce would be exact.
+        // Double atomics are order dependent. A segmented reduce would be exact.
         auto* dst = &s_sums[s_offsets[t] + nidx];
         atomicAdd(&dst->sum_grad, static_cast<double>(g.GetGrad()));
         atomicAdd(&dst->sum_hess, static_cast<double>(g.GetHess()));

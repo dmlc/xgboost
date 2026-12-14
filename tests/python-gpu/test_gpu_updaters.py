@@ -461,3 +461,23 @@ class TestGPUUpdaters:
             booster = xgb.train({**params, "device": device}, dnew, 1, xgb_model=model)
             pred[device] = booster.predict(dnew)
         np.testing.assert_allclose(pred["cuda"], pred["cpu"], rtol=1e-4, atol=1e-5)
+
+    def test_refresh_split_feature_duplicated(self) -> None:
+        # The split feature sits twice in every row, with opposite signs. The CPU uses the
+        # last entry, so a kernel that picks the first one sends each row the other way.
+        rng = np.random.default_rng(1994)
+        X = rng.normal(size=(256, 2))
+        y = X[:, 0] + rng.normal(size=256) * 0.1
+        model = xgb.train({"tree_method": "hist", "max_depth": 1}, xgb.DMatrix(X, y), 1)
+        n = 64
+        indptr = np.arange(0, 2 * n + 1, 2)
+        indices = np.zeros(2 * n, dtype=np.int32)
+        data = np.tile([-3.0, 3.0, 3.0, -3.0], n // 2)
+        csr = sp.csr_matrix((data, indices, indptr), shape=(n, 2))
+        dnew = xgb.DMatrix(csr, rng.normal(size=n))
+        params = {"process_type": "update", "updater": "refresh"}
+        pred = {}
+        for device in ("cpu", "cuda"):
+            booster = xgb.train({**params, "device": device}, dnew, 1, xgb_model=model)
+            pred[device] = booster.predict(dnew)
+        np.testing.assert_allclose(pred["cuda"], pred["cpu"], rtol=1e-4, atol=1e-5)
