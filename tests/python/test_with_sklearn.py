@@ -92,6 +92,23 @@ def test_predict_proba_single_class() -> None:
     np.testing.assert_array_equal(predt, np.argmax(proba, axis=1))
 
 
+def test_predict_proba_single_class_multi_softmax() -> None:
+    X = rng.standard_normal(size=(16, 4))
+    y = np.zeros(X.shape[0])
+    clf = xgb.XGBClassifier(objective="multi:softmax", num_class=2, n_estimators=0).fit(
+        X, y
+    )
+    base_margin = np.tile([0.0, 10.0], (X.shape[0], 1))
+
+    proba = clf.predict_proba(X, base_margin=base_margin)
+
+    assert proba.shape == (X.shape[0], 1)
+    np.testing.assert_array_equal(proba, np.ones((X.shape[0], 1)))
+    np.testing.assert_array_equal(
+        clf.predict(X, base_margin=base_margin), np.zeros(X.shape[0], dtype=np.int32)
+    )
+
+
 @pytest.mark.parametrize("objective", ["multi:softmax", "multi:softprob"])
 def test_multiclass_classification(objective):
     from sklearn.datasets import load_iris

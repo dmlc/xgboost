@@ -184,6 +184,9 @@ def train(
             raise ValueError(_RefError)
 
     bst = Booster(params, [dtrain] + [d[0] for d in evals], model_file=xgb_model)
+    if xgb_model is not None and num_boost_round > 0:
+        # Native training may change the classes represented by a sklearn model.
+        bst.set_attr(scikit_learn=None)
     start_iteration = 0
 
     if verbose_eval:

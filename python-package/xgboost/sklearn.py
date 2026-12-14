@@ -1777,8 +1777,10 @@ def _cls_predict_proba(n_classes: int, prediction: PredtT, vstack: Callable) -> 
     assert len(prediction.shape) <= 2
     if n_classes == 1:
         # The sole class has probability one for every prediction.
-        class_probs = prediction.reshape(-1) * 0.0 + 1.0
-        return vstack((class_probs,)).transpose()
+        if len(prediction.shape) == 1:
+            class_probs = prediction * 0.0 + 1.0
+            return vstack((class_probs,)).transpose()
+        return prediction[:, :1] * 0.0 + 1.0
     if len(prediction.shape) == 2 and prediction.shape[1] == n_classes:
         # multi-class
         return prediction
@@ -2017,6 +2019,8 @@ class XGBClassifier(XGBClassifierMixIn, XGBModel):
                 iteration_range=iteration_range,
                 output_margin=True,
             )
+            if self.n_classes_ == 1:
+                return np.ones_like(raw_predt[:, :1])
             return _softmax(raw_predt, axis=1)
         class_probs = super().predict(
             X=X,
