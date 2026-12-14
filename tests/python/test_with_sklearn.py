@@ -74,6 +74,19 @@ def test_predict_proba_logitraw():
     np.testing.assert_allclose(proba[:, 1], expit(raw), rtol=1e-5)
 
 
+def test_predict_proba_single_class() -> None:
+    X = rng.standard_normal(size=(16, 4))
+    y = np.zeros(X.shape[0])
+
+    clf = xgb.XGBClassifier(n_estimators=5).fit(X, y)
+
+    proba = clf.predict_proba(X)
+    raw_proba = clf.get_booster().inplace_predict(X)
+    assert clf.classes_.tolist() == [0]
+    assert proba.shape == (X.shape[0], len(clf.classes_))
+    np.testing.assert_allclose(proba[:, 0], 1.0 - raw_proba, rtol=1e-6)
+
+
 @pytest.mark.parametrize("objective", ["multi:softmax", "multi:softprob"])
 def test_multiclass_classification(objective):
     from sklearn.datasets import load_iris

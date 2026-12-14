@@ -1779,6 +1779,8 @@ def _cls_predict_proba(n_classes: int, prediction: PredtT, vstack: Callable) -> 
     # binary logistic function
     classone_probs = prediction
     classzero_probs = 1.0 - classone_probs
+    if n_classes == 1:
+        return vstack((classzero_probs,)).transpose()
     return vstack((classzero_probs, classone_probs)).transpose()
 
 
