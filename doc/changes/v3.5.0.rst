@@ -158,13 +158,14 @@ Breaking Changes and Deprecations
 Python Package
 **************
 
+- Extend mypy coverage to more Python tests and demos, use pandas type stubs, and remove an obsolete type suppression. (:pr:`12412`, :pr:`12513`, :pr:`12613`, :pr:`12632`, :pr:`12783`, :pr:`12808`, :pr:`12838`, :pr:`12901`, :pr:`12905`, :pr:`12913`, :pr:`12918`, :pr:`12931`, :pr:`12935`)
+
 Data, Prediction, and Plotting
 ==============================
 
 - Normalize non-native NumPy byte order (#12434)
 - [python-package] Fix custom feature names for Arrow inputs (#12484)
 - Fix plot_importance value-label offset for small importances (#12497)
-- Remove obsolete py_str type suppression (#12513)
 - Fix dtype set-membership check with old np. (#12511)
 - [python-package] Raise a clear error for unsupported Arrow column types (#12627)
 - [python-package] Reject numpy masked arrays. (#12636)
@@ -347,11 +348,10 @@ Build and Release Engineering
 - Update rapidsai to 26.08. (#12560)
 - Address all CCCL deprecations (#12666)
 
-Tests, Type Checking, and Linting
-=================================
+Tests and Linting
+=================
 
 - Restore dmatrix.__init__ even if validate_data_initialization raises (#12398)
-- [CI] Add pandas-stubs to type checking. (#12412)
 - Spawn subprocesses with `sys.executable` (#12450)
 - Remove unused isort config from pyproject. (#12488)
 - Disable dashboard in Dask concurrent training test. (#12491)
@@ -368,18 +368,7 @@ Tests, Type Checking, and Linting
 - [CI] Reduce categorical recoding test runtime (#12684)
 - [CI] Speed up Python iterator and NCCL loading tests (#12698)
 - [python] skip external memory demo tests if 'loky' is not installed (#12755)
-- [CI] Add type hints to test_quantile_dmatrix.py and enable mypy check. (#12632)
 - Honor integer cat_dtype in `make_categorical()` (#12776)
-- Add type hints to test_pickling.py and enable mypy check. (#12783)
-- [Python] Add type hints to config and tree regularization tests (#12613)
-- [python] Add type hints to test_openmp.py and with_omp_limit.py (#12808)
-- [python] Add type hints. (#12838)
-- [python] Add type hints to early stopping and training continuation tests (#12901)
-- [python] Add type hints to plotting, tracker, SHAP and eval metric tests (#12905)
-- [python] Add type hints to the tree updater tests (#12913)
-- [python] Add type hints to the AFT survival and multiclass demos (#12918)
-- [python] Add type hints to the kaggle-higgs and rmm_plugin demos (#12931)
-- [python] Add type hints to the Spark utils test and type-check the cross-platform model test (#12935)
 
 Continuous Integration
 ======================
