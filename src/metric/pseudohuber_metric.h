@@ -6,7 +6,7 @@
 #ifndef XGBOOST_METRIC_PSEUDOHUBER_METRIC_H_
 #define XGBOOST_METRIC_PSEUDOHUBER_METRIC_H_
 
-#include <cmath>  // for sqrt
+#include <cmath>  // for isfinite, sqrt
 
 #include "../common/math.h"      // for Sqr
 #include "elementwise_metric.h"  // for elementwise kernels
@@ -17,14 +17,15 @@ struct EvalRowPseudoHuber {
   float slope;
 
   XGBOOST_DEVICE bst_float operator()(bst_float label, bst_float pred) const {
-    auto a = label - pred;
-    auto z_sq = common::Sqr(a / slope);
-    auto root = std::sqrt(1.0f + z_sq);
-    if (z_sq < 1.0f) {
-      // Rationalize the difference when root is close to one.
-      return a * (a / (root + 1.0f));
+    double const a = static_cast<double>(label) - pred;
+    double const delta = slope;
+    double const root = std::sqrt(1.0 + common::Sqr(a / delta));
+    if (!std::isfinite(root) || !std::isfinite(delta)) {
+      // Preserve the behavior of the original expression for nonfinite inputs.
+      return static_cast<bst_float>(common::Sqr(delta) * (root - 1.0));
     }
-    return common::Sqr(slope) * (root - 1.0f);
+    // Rationalize the difference and keep the intermediate squares in float64.
+    return static_cast<bst_float>(common::Sqr(a) / (root + 1.0));
   }
 };
 

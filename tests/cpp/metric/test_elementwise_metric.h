@@ -172,6 +172,10 @@ inline void VerifyMPHE(DeviceOrd device) {
   loaded->Configure({{"huber_slope", "10000"}});
   EXPECT_NEAR(GetMetricEval(loaded.get(), {0.0f}, {1.0f}, {}, {}), 0.5, 1.0e-6);
 
+  loaded->Configure({{"huber_slope", "1"}});
+  // The normalized residual squared overflows float32, but the loss is finite.
+  EXPECT_FLOAT_EQ(GetMetricEval(loaded.get(), {0.0f}, {1.0e20f}, {}, {}), 1.0e20f);
+
   loaded->Configure({{"huber_slope", "0"}});
   EXPECT_THROW(GetMetricEval(loaded.get(), {0}, {1}, {}, {}), dmlc::Error);
 }
