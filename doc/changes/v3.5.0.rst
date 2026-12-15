@@ -166,6 +166,7 @@ Breaking Changes and Deprecations
 Python Package
 **************
 
+- Fix the placement of value labels for small feature importances in ``plot_importance()`` and reject non-positive values of ``max_num_features``. (:pr:`12497`, :pr:`12606`)
 - Extend mypy coverage to more Python tests and demos, use pandas type stubs, and remove an obsolete type suppression. (:pr:`12412`, :pr:`12513`, :pr:`12613`, :pr:`12632`, :pr:`12783`, :pr:`12808`, :pr:`12838`, :pr:`12901`, :pr:`12905`, :pr:`12913`, :pr:`12918`, :pr:`12931`, :pr:`12935`)
 - Update Python 3.15 package metadata and simplify packaging following the migration to ``scikit-build-core`` in 3.4. (#12439, #12894, #12947)
 - Strengthen input validation and improve error messages for NumPy, Arrow, and Polars inputs, feature names and types, and metadata passed to ``DMatrix`` when using a data iterator. (:pr:`12636`, :pr:`12627`, :pr:`12786`, :pr:`12846`, :pr:`12785`, :pr:`12752`, :pr:`12902`)
@@ -190,12 +191,6 @@ Data Compatibility and Support
 - Enable categorical features by default in ``interpret.shap_values()`` for ``Booster``
   models. (:pr:`12780`)
 
-
-Plotting
---------
-
-- Fix the placement of value labels for small feature importances in ``plot_importance()``
-  and reject non-positive values of ``max_num_features``. (:pr:`12497`, :pr:`12606`)
 
 Training and Scikit-learn Estimators
 ====================================
