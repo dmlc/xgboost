@@ -12,20 +12,35 @@ Vector Leaf and Multi-output Models
 - [opt] Optimize CPU vector histogram training (#12748)
 - [GPU] Parallelize split finalization across targets (#12945)
 
-**********************************
-Training Objectives and Intercepts
-**********************************
+******************************
+Changes to Objective Functions
+******************************
+
+Loss Functions, Gradients, and Curvature
+========================================
 
 - Add normal distribution regression objective (#12550)
+- Replace the identity link with a log link for the squared log error. (#12986)
 - Use a Halley update for Poisson regression (#12431)
 - Use bounded-step curvature for Tweedie objectives (#12538)
 - Stabilize pseudo-Huber regression with MM curvature (#12576)
 - [obj] Use the absolute-residual pseudo-Hessian |p - y| for multiclass softmax (#12537)
+
+Intercept Estimation and Weighting
+==================================
+
+- Restrict scale_pos_weight to logistic objectives (#12549)
 - Use exact intercepts for shift-invariant objectives (#12553)
 - Use exact intercepts for hinge and squared log error (#12554)
-- Exact intercepts for absolute error and quantile objectives (#12557)
 - Split quantile objective kernels and update intercept (#12437)
-- Replace the identity link with a log link for the squared log error. (#12986)
+- Exact intercepts for absolute error and quantile objectives (#12557)
+
+Numerical Stability
+===================
+
+- [ obj ] Fix multiclass gradient row maximum initialization (#12744)
+- Bound the Tweedie intercept away from zero (#12848)
+- Bound the Poisson and Cox intercepts away from zero (#12864)
 
 **************
 Other Features
@@ -128,9 +143,6 @@ Bug Fixes
 - Keep the global configuration unchanged when an update is rejected (#12817)
 - Validate model tree group index. (#12903)
 - Synchronize distributed target initialization (#12564)
-- [ obj ] Fix multiclass gradient row maximum initialization (#12744)
-- Bound the Tweedie intercept away from zero (#12848)
-- Bound the Poisson and Cox intercepts away from zero (#12864)
 - Fix tweedie-nloglik at rho=1 (#12849)
 - [metric] Evaluate ndcg, map and pre without a cutoff over the whole list (#12794)
 - Weight queries without relevant documents in ndcg and map (#12833)
