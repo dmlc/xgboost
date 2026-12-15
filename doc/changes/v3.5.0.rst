@@ -166,6 +166,7 @@ Python Package
 **************
 
 - Extend mypy coverage to more Python tests and demos, use pandas type stubs, and remove an obsolete type suppression. (:pr:`12412`, :pr:`12513`, :pr:`12613`, :pr:`12632`, :pr:`12783`, :pr:`12808`, :pr:`12838`, :pr:`12901`, :pr:`12905`, :pr:`12913`, :pr:`12918`, :pr:`12931`, :pr:`12935`)
+- Update Python 3.15 package metadata and simplify packaging following the migration to ``scikit-build-core`` in 3.4. (#12439, #12894, #12947)
 
 Data, Prediction, and Plotting
 ==============================
@@ -217,18 +218,14 @@ Training and Scikit-learn Estimators
 - [python] Handle automatic thread counts in custom ranking metrics. (#12900)
 - Unify the Python softmax definitions. (#12970)
 
-Packaging
-=========
 
-- Update Python 3.15 package metadata and simplify packaging following the migration to ``scikit-build-core`` in 3.4. (#12439, #12894, #12947)
 
 Dask
 ====
 
-- [dask] Remove deprecated scheduler addr option. (#12480)
-- [Dask] Fix flaky tests. (#12718)
-- [dask] Accept array-like feature weights in DaskDMatrix and the estimators (#12845)
-- [dask] Keep the objective set on DaskXGBClassifier (#12952)
+- Remove deprecated scheduler addr option. (#12480)
+- Accept array-like feature weights in DaskDMatrix and the estimators (#12845)
+- Small fixes including keeping the objective parameter of the :py:meth:`xgboost.dask.DaskXGBClassifier` and some flaky tests. (#12952, #12718)
 
 *********
 R Package
