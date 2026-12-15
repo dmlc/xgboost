@@ -305,7 +305,7 @@ Build and Release Engineering
 - Fix compiler warnings from clang. (#12959)
 - Replace Thrust tuple types with 'cuda::std::' equivalents (#12521)
 - Update rapidsai to 26.08. (#12560)
-- Address all CCCL deprecations (#12666)
+- Address all CCCL deprecation warnings (#12666)
 
 Tests and Linting
 =================
@@ -314,12 +314,9 @@ Tests and Linting
 - Run Modin tests when Modin is available and skip external memory demo tests when ``loky`` is unavailable. (:pr:`12597`, :pr:`12755`)
 - Update categorical tests for Polars 2.0 and honor integer category types in generated test data. (:pr:`12663`, :pr:`12776`)
 - Speed up Python tests for categorical recoding, data iterators, and NCCL loading. (:pr:`12684`, :pr:`12698`)
-- Stop using dmlc-core's GTest, running its C++ tests (#12494)
-- [CI] fix pre-commit errors: whitespace, executable files, pylint (#12528)
-- Linter integration improvements and fixes. (#12535, #12488, #12539)
-- Fix test include paths. (#12562)
-- Don't read reserved vector storage in the partitioner overrun test (#12637)
-- Cleanup GPU histogram tests. (#12647)
+- Configure GoogleTest independently of ``dmlc-core``, remove ``USE_DMLC_GTEST``, and fix C++ test include paths. (:pr:`12494`, :pr:`12562`)
+- Fix an out-of-bounds read in the row partitioner test and expand GPU histogram tests to cover large and wide datasets. (:pr:`12637`, :pr:`12647`)
+- Linter integration improvements and fixes, in addition to formatting changes. (:pr:`12535`, :pr:`12488`, :pr:`12528`, :pr:`12539`)
 
 Continuous Integration
 ======================
