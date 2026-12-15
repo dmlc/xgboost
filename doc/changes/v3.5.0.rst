@@ -49,22 +49,18 @@ This section provides a cursory overview for feature changes in the 3.5 release.
 *************
 Optimizations
 *************
+
+In this release, we have significant optimizations for both the scalar tree and vector leaf updaters, while unifying some of the implementations. The optimization covers both CPU and GPU and spans across different grow policies and feature types. (#12908, #12921, #12893, #12933, #12925, #12945, #12630, #12635)
+
 - Copy parsed JSON values into objects and arrays instead of moving them (#12796)
 
 Tree Training
 =============
 
-- Unify CUDA evaluator gain calculation and histogram sort. (#12908)
-- Unify the CUDA root sum calculation. (#12921)
-- Unify cuda evaluate kernels (#12893)
 - Unify CPU split evaluation for scalar and vector leaves. (:pr:`12784`)
 - Unify how CPU and GPU tree updaters propagate monotonic constraints. The GPU updater now batches these updates and avoids a redundant copy of the constraints. (:pr:`12784`, :pr:`12809`, :pr:`12920`)
-- Implement CUDA split evaluation for scalar and vector leaves (#12933)
-- Align the CUDA evaluator storage to the vector leaf implementation. (#12925)
+
 - [opt] Optimize CPU vector histogram training (#12748)
-- [GPU] Parallelize split finalization across targets (#12945)
-- Unify and optimize the histogram kernels. (#12630)
-- Use batched histogram build API for single target updater. (#12635)
 - Avoid repeated CPU histogram buffer reallocations (#12677)
 - Skip terminal sibling pairs in CPU and GPU histogram training (#12741)
 - Reuse the leaf position buffers between trees. (#12779)
@@ -86,7 +82,6 @@ Tree Training
 - [GPU] Compute interaction constraints during split evaluation (#12960)
 
 - Partition GPU histogram rows directly from expand entries (#12966)
-- Optimized a sort in the MAP objective away. (#12633)
 - Improved CPU cache sizes detection on Apple Silicon (#12452)
 
 
@@ -114,6 +109,7 @@ Memory, Threading, and Ranking
 - The GPU updater now enjoys using lesser GPU memory with higher performance thanks to optimizations for the histogram cache. (#12962, #12957)
 - We optimized the GPU external memory training by better batch balancing and by introducing an internal memory pool. (#12586, #12670)
 - Prevent the OpenMP team size from being changed by the inputs. (#12792, #12803, #12867, #12852, #12816, #12978)
+- Optimized a sort in the MAP objective away. (#12633)
 
 *********
 Bug Fixes
