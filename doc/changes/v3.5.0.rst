@@ -159,13 +159,14 @@ Bug Fixes
 Breaking Changes and Deprecations
 *********************************
 
-- Remove federated learning plugin. The plugin has been removed from the Python binary wheel in 3.4 and now the implementation is fully removed. (#12413)
+- Remove federated learning plugin, which was excluded from Python binary wheels in 3.4.(#12413)
 - Deprecate the RMM plugin. Users are encouraged to use the global CUDA asynchronous memory pool with the ``use_cuda_async_pool`` parameter. (#12415)
-- Deprecate the `logitraw` objective. Use ``binary:logistic`` with margin output instead. (#12477)
-- Remove the deprecated feature weights from the `fit` method. (#12479)
+- Deprecate the ``logitraw`` objective. Use ``binary:logistic`` with margin output instead. (#12477)
+- Remove the deprecated feature weights from the :meth:`~xgboost.XGBModel.fit` method. (#12479)
 - Drop support for the external memory CUDA cache compression. (#12580)
-- We switched the one hot encoding (OHE) as the default method for training with categorical features. (#12587)
+- Use one-hot encoding by default for categorical splits. Set ``max_cat_to_onehot=4`` to restore the previous behavior. (#12587)
 - Starting with 3.5, training enforces feature interaction constraints along the entire path from the root. A path can use multiple distinct features only if at least one interaction group contains them all. See :doc:`/tutorials/feature_interaction_constraint` for detailed description. (#12896)
+- Deprecation of ``reg:squaredlogerror`` in favor of ``reg:squaredlog1perror`` as mentioned in the objective changes.
 
 **************
 Python Package
