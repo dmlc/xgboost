@@ -166,29 +166,20 @@ Breaking Changes and Deprecations
 Python Package
 **************
 
-- Fix the placement of value labels for small feature importances in ``plot_importance()`` and reject non-positive values of ``max_num_features``. (:pr:`12497`, :pr:`12606`)
-- Strengthen input validation and improve error messages for NumPy, Arrow, and Polars inputs, feature names and types, and metadata passed to ``DMatrix`` when using a data iterator. (:pr:`12636`, :pr:`12627`, :pr:`12786`, :pr:`12846`, :pr:`12785`, :pr:`12752`, :pr:`12902`)
-- Apply scheduled learning rates to the current boosting round, reject negative ``early_stopping_rounds``, and support unhashable callbacks. ``xgboost.cv()`` now honors ``shuffle`` for stratified folds, preserves ranking query weights, and returns all completed rounds when a callback stops training without recording a best iteration. (:pr:`12791`, :pr:`12804`, :pr:`12814`, :pr:`12691`, :pr:`12756`, :pr:`12795`)
-- Handle NumPy arrays with non-native byte order and fix pandas dtype checks with older versions of NumPy. (:pr:`12434`, :pr:`12511`)
-- Honor custom feature names for Arrow inputs. (:pr:`12484`)
-- Support SciPy ``csr_array`` inputs in ``Booster.inplace_predict()``. (:pr:`12843`)
-- Enable categorical features by default in ``interpret.shap_values()`` for ``Booster`` models. (:pr:`12780`)
-- Scikit-learn estimators now accept a mix of built-in metrics and custom callables in ``eval_metric``. Built-in metrics run first, followed by callables in the supplied order. Early stopping uses the last metric. (:pr:`12720`)
-- Allow colons and reject whitespace in evaluation dataset names and custom metric names. (:pr:`12750`, :pr:`12754`)
-- Preserve the full precision of custom metric values and handle NaN values reported by the native library on Windows. (:pr:`12758`, :pr:`12583`)
-- Support automatic thread counts for custom ranking metrics. (:pr:`12900`)
-- ``XGBClassifier`` now rejects refits with a different number of classes and preserves the fitted model. Refitting an estimator without an ``eval_set`` clears the previous evaluation history. (:pr:`12541`, :pr:`12801`)
-- Fix ``XGBClassifier.predict_proba()`` for ``binary:logitraw`` by converting raw margins to probabilities. (:pr:`12472`)
-- Use the best iteration from early stopping in ``XGBRanker.score()``. (:pr:`12746`)
-- Preserve the requested starting iteration when ``iteration_range`` ends at zero. (:pr:`12790`)
-- Forward lists of evaluation metrics and constraints specified by feature name to the fitted booster in ``set_params()``. (:pr:`12773`, :pr:`12789`)
-- Skip saving and restoring the global configuration when ``verbosity`` is unset. (:pr:`12761`)
-- Enable runtime checks for custom objectives that accept sample weights. (:pr:`12454`)
-- Share the softmax implementation across Python interfaces. (:pr:`12970`)
+- Scikit-learn estimators now accept both built-in metrics and custom callables in ``eval_metric``. Built-in metrics run first, followed by callables in the order given. Early stopping uses the last metric. (:pr:`12720`)
+- Allow colons and reject whitespace in evaluation dataset and custom metric names. Preserve custom metric precision and handle NaN values on Windows. (:pr:`12750`, :pr:`12754`, :pr:`12758`, :pr:`12583`)
+- Apply scheduled learning rates to the current round, reject negative ``early_stopping_rounds``, and support unhashable callbacks. ``xgboost.cv()`` now honors ``shuffle`` for stratified folds, preserves ranking query weights, and handles callbacks that stop training without setting a best iteration. (:pr:`12791`, :pr:`12804`, :pr:`12814`, :pr:`12691`, :pr:`12756`, :pr:`12795`)
+- Fix ``XGBClassifier.predict_proba()`` for ``binary:logitraw`` and reject refits that change the number of classes. (:pr:`12472`, :pr:`12541`)
+- Use the best iteration in ``XGBRanker.score()`` and support automatic thread counts for custom ranking metrics. (:pr:`12746`, :pr:`12900`)
+- Fix how scikit-learn estimators handle metric lists and named feature constraints in ``set_params()``. Clear stale evaluation history on refit and preserve the start of ``iteration_range`` when its end is zero. (:pr:`12773`, :pr:`12789`, :pr:`12801`, :pr:`12790`)
+- Improve validation and error messages for NumPy, Arrow, and Polars inputs, feature names and types, and ``DMatrix`` metadata supplied with data iterators. (:pr:`12636`, :pr:`12627`, :pr:`12786`, :pr:`12846`, :pr:`12785`, :pr:`12752`, :pr:`12902`)
+- Handle non-native NumPy byte order, fix pandas dtype checks with older NumPy versions, and honor custom feature names for Arrow inputs. (:pr:`12434`, :pr:`12511`, :pr:`12484`)
+- Support SciPy ``csr_array`` in ``Booster.inplace_predict()`` and enable categorical features by default in ``interpret.shap_values()`` for ``Booster`` models. (:pr:`12843`, :pr:`12780`)
+- Fix label placement for small feature importances in ``plot_importance()`` and reject non-positive ``max_num_features``. (:pr:`12497`, :pr:`12606`)
 
 We have various small optimizations for the Python package.
 
-- Optimize import time. (#12877)
+- Reduce import time and avoid saving and restoring the global configuration when ``verbosity`` is unset. (:pr:`12877`, :pr:`12761`)
 - Avoid unnecessary floating-point copies of pandas integer columns and numeric ``Series`` used as metadata. Iterate over columns directly to avoid repeated name lookups. (:pr:`12762`, :pr:`12775`, :pr:`12815`)
 - Read feature metadata only once per boosting iteration during validation. (:pr:`12760`)
 - Reuse the NumPy and CuPy array interface wrapper class to reduce garbage collection overhead. (:pr:`12648`)
@@ -201,6 +192,7 @@ Some Dask-specific changes are listed below
 
 Lastly, typing improvements and maintenance changes
 
+- Share the softmax implementation across Python interfaces and enable runtime checks for custom objectives that accept sample weights. (:pr:`12970`, :pr:`12454`)
 - Extend mypy coverage to more Python tests and demos, use pandas type stubs, and remove an obsolete type suppression. (:pr:`12412`, :pr:`12513`, :pr:`12613`, :pr:`12632`, :pr:`12783`, :pr:`12808`, :pr:`12838`, :pr:`12901`, :pr:`12905`, :pr:`12913`, :pr:`12918`, :pr:`12931`, :pr:`12935`)
 - Update Python 3.15 package metadata and simplify packaging following the migration to ``scikit-build-core`` in 3.4. (#12439, #12894, #12947)
 
