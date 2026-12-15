@@ -12,7 +12,7 @@ New Objectives
 ==============
 
 - A new ``reg:normal`` that jointly estimates the conditional mean and log variance of a normally distributed response for probabilistic forecasting and uncertainty quantification. Set ``multi_strategy=multi_output_tree`` to use vector leaves. (:pr:`12550`)
-- A new ``reg:squaredlog1perror`` objective to replace the existing ``reg:squaredlogerror``. The new ``reg:squaredlog1perror`` uses log1p link to make squared log loss convex in the prediction margin (#12986). The previous ``reg:squaredlogerror`` objective is deprecated.
+- A new ``reg:squaredlog1perror`` objective to replace the existing ``reg:squaredlogerror``. The new ``reg:squaredlog1perror`` uses log1p link to make squared log loss convex in the prediction margin (:pr:`12986`). The previous ``reg:squaredlogerror`` objective is deprecated.
 
 Improved Numerical Stability
 ============================
@@ -20,7 +20,7 @@ Improved Numerical Stability
 Large Newton updates can exceed the region where the second-order approximation of the loss is accurate. XGBoost 3.5 introduces objective-specific curvature approximations to stabilize training.
 
 - Use bounded-step curvature for Poisson, Gamma, and Tweedie regression.  Remove the Poisson-specific default for ``max_delta_step`` (:pr:`12431`, :pr:`12538`)
-- Stabilize pseudo-Huber regression using majorization-minimization (MM) curvature (#12576)
+- Stabilize pseudo-Huber regression using majorization-minimization (MM) curvature (:pr:`12576`)
 - Use the absolute-residual pseudo-Hessian :math:`|p - y|` for multiclass softmax and prevent potential numerical underflow. (:pr:`12537`, :pr:`12744`)
 
 Intercept Estimation
@@ -28,11 +28,11 @@ Intercept Estimation
 
 XGBoost 3.5 features some objective-specific optimizations to improve the intercept estimation.
 
-- Initialize the intercept directly at zero for shift-invariant objectives, including learning-to-rank and Cox regression. (#12553)
-- Use exact intercepts for hinge and squared log error (#12554)
-- Compute exact medians and quantiles for absolute error and quantile regression, including in distributed training. (#12437, #12557)
-- Restrict ``scale_pos_weight`` to logistic objectives and compute the exact reweighted intercept. (#12549)
-- Prevent non-positive intercepts from producing infinite or NaN prediction margins in Tweedie, Poisson, and Cox regression. (#12848, #12864)
+- Initialize the intercept directly at zero for shift-invariant objectives, including learning-to-rank and Cox regression. (:pr:`12553`)
+- Use exact intercepts for hinge and squared log error (:pr:`12554`)
+- Compute exact medians and quantiles for absolute error and quantile regression, including in distributed training. (:pr:`12437`, :pr:`12557`)
+- Restrict ``scale_pos_weight`` to logistic objectives and compute the exact reweighted intercept. (:pr:`12549`)
+- Prevent non-positive intercepts from producing infinite or NaN prediction margins in Tweedie, Poisson, and Cox regression. (:pr:`12848`, :pr:`12864`)
 
 
 ********
@@ -41,10 +41,10 @@ Features
 
 This section provides a cursory overview for feature changes in the 3.5 release.
 
-- This release removed the experimental custom API for defining split gradient, and replace the API with a built-in random projection method. Users can specify the ratio using the new ``multi_projection_ratio`` parameter. (#12736)
-- Starting with 3.5.0, the OpenMP support on macOS has been replaced by a custom threadpool to provide parallel CPU algorithms. (#12715, #12717, #12928, #12954, #12679, #12688, #12687) We used to require users to install ``libomp`` from third-party repositories (like homebrew), which caused various compatibility issues.
-- Starting with 3.5, training enforces feature interaction constraints along the entire path from the root. A path can use multiple distinct features only if at least one interaction group contains them all. See :doc:`/tutorials/feature_interaction_constraint` for detailed description (#12896). In addition, we fixed a few edge case, including changes parameters between iterations, and training with wide datasets (#12716, #12883).
-- Improve Booster slicing to a stop index doesn't line up with the slice step. (#12802)
+- This release removed the experimental custom API for defining split gradient, and replace the API with a built-in random projection method. Users can specify the ratio using the new ``multi_projection_ratio`` parameter. (:pr:`12736`)
+- Starting with 3.5.0, the OpenMP support on macOS has been replaced by a custom threadpool to provide parallel CPU algorithms. (:pr:`12715`, :pr:`12717`, :pr:`12928`, :pr:`12954`, :pr:`12679`, :pr:`12688`, :pr:`12687`) We used to require users to install ``libomp`` from third-party repositories (like homebrew), which caused various compatibility issues.
+- Starting with 3.5, training enforces feature interaction constraints along the entire path from the root. A path can use multiple distinct features only if at least one interaction group contains them all. See :doc:`/tutorials/feature_interaction_constraint` for detailed description (:pr:`12896`). In addition, we fixed a few edge case, including changes parameters between iterations, and training with wide datasets (:pr:`12716`, :pr:`12883`).
+- Improve Booster slicing to a stop index doesn't line up with the slice step. (:pr:`12802`)
 
 *************
 Optimizations
@@ -68,11 +68,11 @@ Bug Fixes
 *********
 
 - We made some improvements and fixes to the category recoder. The latest XGBoost preserves category metadata when slicing models and have improved handling of empty containers. (:pr:`12462`, :pr:`12533`) Also, the recoder now avoids undefined behavior when recoding missing categorical values. (:pr:`12766`) Lastly, the serialized container uses unsigned UTF-8 byte ordering for category names. (:pr:`12870`)
-- Fix build with RMM 26.10 and 26.12, including some workarounds for the updated memory pool. (#12658, #12681, #12721, #12840)
-- XGBoost can now handle really small floating point split gain. (#12876)
-- Improved empty DMatrix handling in prediction. (#12732)
-- The ``base_weight`` in serialized models now represent weights before applying the learning rate (#12602)
-- Fix Driver potentially skipping valid split candidates (#12604)
+- Fix build with RMM 26.10 and 26.12, including some workarounds for the updated memory pool. (:pr:`12658`, :pr:`12681`, :pr:`12721`, :pr:`12840`)
+- XGBoost can now handle really small floating point split gain. (:pr:`12876`)
+- Improved empty DMatrix handling in prediction. (:pr:`12732`)
+- The ``base_weight`` in serialized models now represent weights before applying the learning rate (:pr:`12602`)
+- Fix Driver potentially skipping valid split candidates (:pr:`12604`)
 - Fix a race condition in GPU quantile sketching. (:pr:`12810`)
 - Prevent row offsets from overflowing during GPU in-place prediction on inputs with :math:`2^{32}` or more elements. (:pr:`12615`)
 - Synchronize the number of targets across distributed workers, including those with no training data. (:pr:`12564`)
@@ -88,13 +88,13 @@ Breaking Changes and Deprecations
 *********************************
 
 - Requesting approximate feature interactions now raises an error. The approximation always returned zeros off the diagonal. Use exact interactions instead. (:pr:`12873`)
-- Use one-hot encoding by default for categorical splits, which is more consistent and generally has better accuracy. Set ``max_cat_to_onehot=4`` to restore the previous behavior. (#12587)
-- Remove federated learning plugin, which was excluded from Python binary wheels in 3.4.(#12413)
-- Deprecate the RMM plugin. Users are encouraged to use the global CUDA asynchronous memory pool with the ``use_cuda_async_pool`` parameter. (#12415)
-- Deprecate the ``logitraw`` objective. Use ``binary:logistic`` with margin output instead. (#12477)
-- Remove the deprecated feature weights from the :py:meth:`~xgboost.XGBRegressor.fit` method. (#12479)
-- Drop support for the external memory CUDA cache compression. (#12580)
-- Deprecation of ``reg:squaredlogerror`` in favor of ``reg:squaredlog1perror`` as mentioned in the objective changes. (#12986)
+- Use one-hot encoding by default for categorical splits, which is more consistent and generally has better accuracy. Set ``max_cat_to_onehot=4`` to restore the previous behavior. (:pr:`12587`)
+- Remove federated learning plugin, which was excluded from Python binary wheels in 3.4. (:pr:`12413`)
+- Deprecate the RMM plugin. Users are encouraged to use the global CUDA asynchronous memory pool with the ``use_cuda_async_pool`` parameter. (:pr:`12415`)
+- Deprecate the ``logitraw`` objective. Use ``binary:logistic`` with margin output instead. (:pr:`12477`)
+- Remove the deprecated feature weights from the :py:meth:`~xgboost.XGBRegressor.fit` method. (:pr:`12479`)
+- Drop support for the external memory CUDA cache compression. (:pr:`12580`)
+- Deprecation of ``reg:squaredlogerror`` in favor of ``reg:squaredlog1perror`` as mentioned in the objective changes. (:pr:`12986`)
 
 **************
 Python Package
@@ -120,15 +120,15 @@ We have various small optimizations for the Python package.
 
 Some Dask-specific changes are listed below
 
-- Remove deprecated scheduler addr option. (#12480)
-- Accept array-like feature weights in DaskDMatrix and the estimators (#12845)
-- Small fixes including keeping the objective parameter of the :py:meth:`xgboost.dask.DaskXGBClassifier` and some flaky tests. (#12952, #12718)
+- Remove deprecated scheduler addr option. (:pr:`12480`)
+- Accept array-like feature weights in DaskDMatrix and the estimators (:pr:`12845`)
+- Small fixes including keeping the objective parameter of the :py:meth:`xgboost.dask.DaskXGBClassifier` and some flaky tests. (:pr:`12952`, :pr:`12718`)
 
 Lastly, typing improvements and maintenance changes
 
 - Share the softmax implementation across Python interfaces and enable runtime checks for custom objectives that accept sample weights. (:pr:`12970`, :pr:`12454`)
 - Extend mypy coverage to more Python tests and demos, use pandas type stubs, and remove an obsolete type suppression. (:pr:`12412`, :pr:`12513`, :pr:`12613`, :pr:`12632`, :pr:`12783`, :pr:`12808`, :pr:`12838`, :pr:`12901`, :pr:`12905`, :pr:`12913`, :pr:`12918`, :pr:`12931`, :pr:`12935`)
-- Update Python 3.15 package metadata and simplify packaging following the migration to ``scikit-build-core`` in 3.4. (#12439, #12894, #12947)
+- Update Python 3.15 package metadata and simplify packaging following the migration to ``scikit-build-core`` in 3.4. (:pr:`12439`, :pr:`12894`, :pr:`12947`)
 
 *********
 R Package
@@ -143,7 +143,7 @@ R Package
 JVM Packages
 ************
 
-- Drop support for glibc 2.17. Starting with 3.5.0, glibc 2.28 is required (#12442)
+- Drop support for glibc 2.17. Starting with 3.5.0, glibc 2.28 is required (:pr:`12442`)
 - XGBoost4J-Spark now uses the CUDA asynchronous memory pool when ``spark.rapids.memory.gpu.pool`` is unset or set to ``async``. (:pr:`12417`)
 - Set ``enableSparseDataOptim=true`` to keep Spark ``SparseVector`` inputs sparse during training and prediction. This requires a single vector column and ``missing=0.0f``. (:pr:`12503`)
 - Fix batch prediction on Spark ``SparseVector`` inputs so that implicit zeros are handled consistently with training. (:pr:`12347`)
@@ -191,7 +191,7 @@ Build and Release Engineering
 - Update CUDA code for RAPIDS 26.08, replace Thrust tuples with ``cuda::std::tuple``, and migrate away from deprecated CCCL APIs. (:pr:`12521`, :pr:`12560`, :pr:`12666`)
 - Fix compiler warnings with Clang and on ARM64, and include the required C++ header for ``std::terminate``. (:pr:`12959`, :pr:`12568`, :pr:`12638`)
 - Pass ``-static-libstdc++`` to the linker in MinGW builds. (:pr:`12734`)
-- Prepare for 3.5.0, clean up release scripts, and incorporate the 3.4.1 release notes (#12469). (:pr:`12407`, :pr:`12410`, :pr:`12470`)
+- Prepare for 3.5.0, clean up release scripts, and incorporate the 3.4.1 release notes (:pr:`12469`). (:pr:`12407`, :pr:`12410`, :pr:`12470`)
 
 Tests and Linting
 =================
@@ -213,7 +213,7 @@ Workflows and Test Coverage
 
 - Update GitHub Actions dependencies, including the Homebrew, Python setup, and FreeBSD VM actions. (:pr:`12408`, :pr:`12438`, :pr:`12475`, :pr:`12499`, :pr:`12522`, :pr:`12544`, :pr:`12569`, :pr:`12592`, :pr:`12631`, :pr:`12657`, :pr:`12719`, :pr:`12751`, :pr:`12860`, :pr:`12890`, :pr:`12991`)
 - Run the macOS Python suite on Apple Silicon, keep basic tests on Intel Macs, and migrate jobs from the macOS 14 runner to macOS 15. (:pr:`12591`, :pr:`12682`, :pr:`12774`)
-- Add sm_70 to binary wheels (#12711)
+- Add sm_70 to binary wheels (:pr:`12711`)
 - Pin the C++ test compiler version and restore warnings as errors. (:pr:`12467`, :pr:`12483`)
 - Handle the Python's ``build`` package. (:pr:`12517`, :pr:`12811`)
 - Install ``sphinx-llm`` for the documentation tests. (:pr:`12595`)
@@ -226,7 +226,7 @@ CI Optimizations
 - Cache the Windows Conda test environment in S3 with zstd compression and run the Windows CPU and GPU test suites in parallel. (:pr:`12683`, :pr:`12708`, :pr:`12704`)
 - Move Debian R compiler caches to S3, save R and sanitizer compiler caches only on master, and reuse the checked R package for linting. (:pr:`12692`, :pr:`12710`, :pr:`12701`, :pr:`12694`)
 - Fix macOS test jobs and improve compiler cache reuse for source distribution builds. (:pr:`12669`, :pr:`12700`, :pr:`12706`)
-- Reuse audited CUDA wheel for WheelNext conversion (#12686)
+- Reuse audited CUDA wheel for WheelNext conversion (:pr:`12686`)
 - Share one SYCL build between the C++ and Python tests. (:pr:`12695`)
 - Build JVM documentation without the native CUDA library. (:pr:`12693`)
 - Skip JVM deployment jobs on pull requests. (:pr:`12696`)
