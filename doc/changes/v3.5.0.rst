@@ -92,26 +92,26 @@ Python Package
 The scikit-learn interface now supports more flexible model evaluation, from choosing metrics to scoring the fitted model.
 
 - You can now mix built-in metrics and custom callables in ``eval_metric``. XGBoost evaluates built-in metrics first, then calls the custom metrics in the order given. Early stopping uses the last metric. (:pr:`12720`)
-- Pass metric lists and named feature constraints to the booster in ``set_params()``. Clear stale evaluation history when refitting without an evaluation set and preserve the start of ``iteration_range`` when its end is zero. (:pr:`12773`, :pr:`12789`, :pr:`12801`, :pr:`12790`)
-- Fix ``XGBClassifier.predict_proba()`` for ``binary:logitraw`` and reject refits that change the number of classes. (:pr:`12472`, :pr:`12541`)
-- Use the best iteration in ``XGBRanker.score()`` and support automatic thread counts for custom ranking metrics. (:pr:`12746`, :pr:`12900`)
+- Pass metric lists and named feature constraints to the booster in :py:meth:`~xgboost.XGBRegressor.set_params`. Clear stale evaluation history when refitting without an evaluation set and preserve the start of ``iteration_range`` when its end is zero. (:pr:`12773`, :pr:`12789`, :pr:`12801`, :pr:`12790`)
+- Fix :py:meth:`xgboost.XGBClassifier.predict_proba` for ``binary:logitraw`` and reject refits that change the number of classes. (:pr:`12472`, :pr:`12541`)
+- Use the best iteration in :py:meth:`xgboost.XGBRanker.score` and support automatic thread counts for custom ranking metrics. (:pr:`12746`, :pr:`12900`)
 
 We also fixed several issues with evaluation metrics, callbacks, and cross-validation.
 
 - Allow colons and reject whitespace in evaluation dataset and custom metric names. Preserve the precision of custom metrics and handle NaN values on Windows. (:pr:`12750`, :pr:`12754`, :pr:`12758`, :pr:`12583`)
-- Apply scheduled learning rates to the current round, reject negative ``early_stopping_rounds``, and support unhashable callbacks. ``xgboost.cv()`` now honors ``shuffle`` for stratified folds, preserves ranking query weights, and handles callbacks that stop training without setting a best iteration. (:pr:`12791`, :pr:`12804`, :pr:`12814`, :pr:`12691`, :pr:`12756`, :pr:`12795`)
+- Apply scheduled learning rates to the current round, reject negative ``early_stopping_rounds``, and support unhashable callbacks. :py:func:`xgboost.cv` now honors ``shuffle`` for stratified folds, preserves ranking query weights, and handles callbacks that stop training without setting a best iteration. (:pr:`12791`, :pr:`12804`, :pr:`12814`, :pr:`12691`, :pr:`12756`, :pr:`12795`)
 
 Changes to data handling, prediction, and plotting include broader support for array types and clearer validation errors.
 
 - Handle non-native NumPy byte order, fix pandas dtype checks with older NumPy versions, and honor custom feature names for Arrow inputs. (:pr:`12434`, :pr:`12511`, :pr:`12484`)
 - Improve validation and error messages for NumPy, Arrow, and Polars inputs, feature names and types, and ``DMatrix`` metadata supplied with data iterators. (:pr:`12636`, :pr:`12627`, :pr:`12786`, :pr:`12846`, :pr:`12785`, :pr:`12752`, :pr:`12902`)
-- Accept SciPy ``csr_array`` inputs in ``Booster.inplace_predict()`` and enable categorical features by default in ``interpret.shap_values()`` for ``Booster`` models. (:pr:`12843`, :pr:`12780`)
-- Fix label placement for small feature importances in ``plot_importance()`` and reject non-positive ``max_num_features``. (:pr:`12497`, :pr:`12606`)
+- Accept SciPy ``csr_array`` inputs in :py:meth:`xgboost.Booster.inplace_predict` and enable categorical features by default in ``interpret.shap_values()`` for ``Booster`` models. (:pr:`12843`, :pr:`12780`)
+- Fix label placement for small feature importances in :py:func:`~xgboost.plot_importance` and reject non-positive ``max_num_features``. (:pr:`12497`, :pr:`12606`)
 
 The Dask interface now follows the scikit-learn interface more closely.
 
 - Accept array-like feature weights in ``DaskDMatrix`` and Dask estimators. (:pr:`12845`)
-- Preserve the specified objective in ``DaskXGBClassifier``, support ``predict_proba()`` with ``multi:softmax``, and fix intermittent test failures. (:pr:`12952`, :pr:`12718`)
+- Preserve the specified objective in ``DaskXGBClassifier``, support :py:meth:`~xgboost.dask.DaskXGBClassifier.predict_proba` with ``multi:softmax``, and fix intermittent test failures. (:pr:`12952`, :pr:`12718`)
 - Remove the deprecated ``xgboost.scheduler_address`` configuration option. (:pr:`12480`)
 
 We reduced Python overhead during import, data conversion, and training.
