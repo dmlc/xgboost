@@ -51,12 +51,12 @@ Other changes reduce the cost of prediction, SHAP computation, and common operat
 Features
 ********
 
-This section provides a cursory overview for feature changes in the 3.5 release.
+XGBoost 3.5 changes how trees select splits, brings model slicing closer to Python sequence slicing, and simplifies installation on macOS.
 
-- This release removed the experimental custom API for defining split gradient, and replace the API with a built-in random projection method. Users can specify the ratio using the new ``multi_projection_ratio`` parameter. (:pr:`12736`)
-- Starting with 3.5.0, the OpenMP support on macOS has been replaced by a custom threadpool to provide parallel CPU algorithms. (:pr:`12715`, :pr:`12717`, :pr:`12928`, :pr:`12954`, :pr:`12679`, :pr:`12688`, :pr:`12687`) We used to require users to install ``libomp`` from third-party repositories (like homebrew), which caused various compatibility issues.
-- Starting with 3.5, training enforces feature interaction constraints along the entire path from the root. A path can use multiple distinct features only if at least one interaction group contains them all. See :doc:`/tutorials/feature_interaction_constraint` for detailed description (:pr:`12896`). In addition, we fixed a few edge case, including changes parameters between iterations, and training with wide datasets (:pr:`12716`, :pr:`12883`).
-- Improve Booster slicing to a stop index doesn't line up with the slice step. (:pr:`12802`)
+- For vector-leaf trees, built-in random projection replaces the experimental API for defining custom split gradients. Use ``multi_projection_ratio`` to control the fraction of gradient dimensions retained during split search. (:pr:`12736`)
+- Training now enforces feature interaction constraints along the entire path from the root. If a path uses multiple distinct features, at least one interaction group must contain them all. See :doc:`/tutorials/feature_interaction_constraint` for examples. (:pr:`12896`) We also fixed issues with interaction constraints when parameters change between iterations or the training data has more columns than rows. (:pr:`12716`, :pr:`12883`)
+- As with Python sequences, the stop index of a ``Booster`` slice no longer needs to align with the step. (:pr:`12802`)
+- On macOS, XGBoost now uses its own thread pool for parallel CPU operations. This removes the need to install ``libomp`` separately and avoids compatibility issues. (:pr:`12715`, :pr:`12717`, :pr:`12928`, :pr:`12954`, :pr:`12679`, :pr:`12688`, :pr:`12687`)
 
 *********
 Bug Fixes
