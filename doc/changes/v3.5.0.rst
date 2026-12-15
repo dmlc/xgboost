@@ -173,25 +173,42 @@ Python Package
 Data, Prediction, and Plotting
 ==============================
 
-- Normalize non-native NumPy byte order (#12434)
-- [python-package] Fix custom feature names for Arrow inputs (#12484)
-- Fix plot_importance value-label offset for small importances (#12497)
-- Fix dtype set-membership check with old np. (#12511)
-- [python-package] Raise a clear error for unsupported Arrow column types (#12627)
-- [python-package] Reject numpy masked arrays. (#12636)
-- Reuse array interface wrapper type to avoid cyclic garbage (#12648)
-- [python] Fix tuple in the feature names/types length error message (#12752)
-- [python] Read feature info once per iteration when validating features (#12760)
-- [python] Pass pandas series meta info to the native side without a float copy (#12775)
-- [python] Pass pandas integer columns to the native side without a float copy (#12762)
-- Fix feature-name validation for Arrow and Polars inplace prediction (#12785)
-- [python] Iterate pandas columns with items() instead of a name lookup per column (#12815)
-- Guard max_num_features against 0 and negative values in plot_importance (#12606)
-- [python] Accept SciPy sparse arrays in inplace_predict (#12843)
-- [python] Reject constructor metadata when DMatrix uses a data iterator (#12902)
-- [python] Validate the feature names assigned to a Booster (#12846)
-- Validate Arrow dictionary category names and offsets (#12786)
-- [python] Enable categorical data by default in interpret.shap_values for Booster (#12780)
+Input Validation and Error Handling
+-----------------------------------
+
+- Reject NumPy arrays with masked values and report unsupported Arrow column types.
+  Validate category names and offsets in Arrow dictionary arrays. (:pr:`12636`, :pr:`12627`, :pr:`12786`)
+- Validate feature names assigned to a ``Booster`` and check feature names during
+  in-place prediction with Arrow and Polars inputs. Clarify error messages for mismatched
+  feature name and type counts. (:pr:`12846`, :pr:`12785`, :pr:`12752`)
+- When constructing a ``DMatrix`` from a data iterator, pass metadata such as labels and
+  weights with each batch. Passing it to the constructor now raises an error. (:pr:`12902`)
+
+Data Compatibility and Support
+------------------------------
+
+- Handle NumPy arrays with non-native byte order and fix pandas dtype checks with older
+  versions of NumPy. (:pr:`12434`, :pr:`12511`)
+- Honor custom feature names for Arrow inputs. (:pr:`12484`)
+- Support SciPy ``csr_array`` inputs in ``Booster.inplace_predict()``. (:pr:`12843`)
+- Enable categorical features by default in ``interpret.shap_values()`` for ``Booster``
+  models. (:pr:`12780`)
+
+Performance and Memory Efficiency
+---------------------------------
+
+- Avoid unnecessary floating-point copies of pandas integer columns and numeric
+  ``Series`` used as metadata. Iterate over columns directly to avoid repeated name
+  lookups. (:pr:`12762`, :pr:`12775`, :pr:`12815`)
+- Read feature metadata only once per boosting iteration during validation. (:pr:`12760`)
+- Reuse the NumPy and CuPy array interface wrapper class to reduce garbage collection
+  overhead. (:pr:`12648`)
+
+Plotting
+--------
+
+- Fix the placement of value labels for small feature importances in ``plot_importance()``
+  and reject non-positive values of ``max_num_features``. (:pr:`12497`, :pr:`12606`)
 
 Training and Scikit-learn Estimators
 ====================================
