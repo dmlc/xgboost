@@ -159,7 +159,7 @@ Breaking Changes and Deprecations
 - Remove the deprecated feature weights from the :py:meth:`~xgboost.XGBRegressor.fit` method. (#12479)
 - Drop support for the external memory CUDA cache compression. (#12580)
 - Use one-hot encoding by default for categorical splits. Set ``max_cat_to_onehot=4`` to restore the previous behavior. (#12587)
-- Deprecation of ``reg:squaredlogerror`` in favor of ``reg:squaredlog1perror`` as mentioned in the objective changes.
+- Deprecation of ``reg:squaredlogerror`` in favor of ``reg:squaredlog1perror`` as mentioned in the objective changes. (#12986)
 
 **************
 Python Package
