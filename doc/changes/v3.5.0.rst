@@ -364,12 +364,8 @@ Continuous Integration
 Maintenance and Test Coverage
 -----------------------------
 
-- Update GitHub Actions dependencies, including the Homebrew, Python setup, and FreeBSD
-  VM actions. (:pr:`12408`, :pr:`12438`, :pr:`12475`, :pr:`12499`, :pr:`12522`,
-  :pr:`12544`, :pr:`12569`, :pr:`12592`, :pr:`12631`, :pr:`12657`, :pr:`12719`,
-  :pr:`12751`, :pr:`12860`, :pr:`12890`, :pr:`12991`)
-- Run the macOS Python suite on Apple Silicon, keep basic tests on Intel Macs, and
-  migrate jobs from the macOS 14 runner to macOS 15. (:pr:`12591`, :pr:`12682`, :pr:`12774`)
+- Update GitHub Actions dependencies, including the Homebrew, Python setup, and FreeBSD VM actions. (:pr:`12408`, :pr:`12438`, :pr:`12475`, :pr:`12499`, :pr:`12522`, :pr:`12544`, :pr:`12569`, :pr:`12592`, :pr:`12631`, :pr:`12657`, :pr:`12719`, :pr:`12751`, :pr:`12860`, :pr:`12890`, :pr:`12991`)
+- Run the macOS Python suite on Apple Silicon, keep basic tests on Intel Macs, and migrate jobs from the macOS 14 runner to macOS 15. (:pr:`12591`, :pr:`12682`, :pr:`12774`)
 - Pin the C++ test compiler version and restore warnings as errors. (:pr:`12467`, :pr:`12483`)
 - Handle the Python's ``build`` package. (:pr:`12517`, :pr:`12811`)
 - Install ``sphinx-llm`` for the documentation tests. (:pr:`12595`)
