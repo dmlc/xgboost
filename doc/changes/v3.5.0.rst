@@ -120,11 +120,15 @@ Memory, Threading, and Ranking
 *********
 Bug Fixes
 *********
+
+We made some improvements and fixes to the the category recoder. The changes include
+
+- Preserve category metadata when slicing models and improve handling of empty containers. (:pr:`12462`, :pr:`12533`)
+- Avoid undefined behavior when recoding missing categorical values. (:pr:`12766`)
+- Use consistent unsigned UTF-8 byte ordering for category names. (:pr:`12870`)
+
+
 - Return prediction shapes from boosters and objective transforms (#12732)
-- Fix model slicing with category container. (#12462)
-- Fix getter for empty category container. (#12533)
-- [enc] Keep missing values missing when re-coding categories. (#12766)
-- [cat] Use uint8 for backing storage of strings. (#12870)
 - Fix feature type check message. (#12534)
 - Fix and unify base weight handling. (#12602)
 - Fix Driver potentially skipping valid split candidates (#12604)
