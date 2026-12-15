@@ -481,3 +481,71 @@ class TestGPUUpdaters:
             booster = xgb.train({**params, "device": device}, dnew, 1, xgb_model=model)
             pred[device] = booster.predict(dnew)
         np.testing.assert_allclose(pred["cuda"], pred["cpu"], rtol=1e-4, atol=1e-5)
+
+    def test_predict_split_feature_duplicated(self) -> None:
+        # The GPU predictor reads features with the same accessor as refresh, so it must also
+        # take the last entry. Narrow rows go through shared memory, which already does, so
+        # use enough columns to reach the accessor, and three copies so a search that stops
+        # at the first match lands on the middle one.
+        rng = np.random.default_rng(1994)
+        n_features = 512
+        X = rng.normal(size=(256, n_features))
+        y = X[:, 0] + rng.normal(size=256) * 0.1
+        model = xgb.train({"tree_method": "hist", "max_depth": 1}, xgb.DMatrix(X, y), 1)
+        n = 64
+        indptr = np.arange(0, 3 * n + 1, 3)
+        indices = np.zeros(3 * n, dtype=np.int32)
+        data = np.tile([-3.0, -3.0, 3.0, 3.0, 3.0, -3.0], n // 2)
+        csr = sp.csr_matrix((data, indices, indptr), shape=(n, n_features))
+        pred = {}
+        for device in ("cpu", "cuda"):
+            model.set_param({"device": device})
+            # A new DMatrix each time, the prediction cache would return the CPU result.
+            pred[device] = model.predict(xgb.DMatrix(csr))
+        np.testing.assert_allclose(pred["cuda"], pred["cpu"], rtol=1e-6)
+
+    def test_refresh_external_memory_unsorted(self, tmp_path: Any) -> None:
+        # External memory pages keep the input order of each row, so the GPU kernel can't
+        # assume sorted feature indices. Rows here list their features in reverse.
+        rng = np.random.default_rng(1994)
+        n_features = 4
+        X = rng.normal(size=(512, n_features))
+        y = X[:, 0] - X[:, 1] + rng.normal(size=512) * 0.1
+        model = xgb.train({"tree_method": "hist", "max_depth": 3}, xgb.DMatrix(X, y), 2)
+
+        def reversed_csr(part: np.ndarray) -> sp.csr_matrix:
+            n = part.shape[0]
+            indices = np.tile(np.arange(n_features)[::-1], n).astype(np.int32)
+            data = part[:, ::-1].ravel()
+            indptr = np.arange(0, n * n_features + 1, n_features)
+            return sp.csr_matrix((data, indices, indptr), shape=part.shape)
+
+        parts = [
+            (reversed_csr(X[i : i + 128]), y[i : i + 128]) for i in range(0, 512, 128)
+        ]
+        assert not parts[0][0].has_sorted_indices
+
+        class Iter(xgb.DataIter):
+            def __init__(self) -> None:
+                self._it = 0
+                super().__init__(cache_prefix=str(tmp_path / "cache"))
+
+            def next(self, input_data: Any) -> bool:
+                if self._it == len(parts):
+                    return False
+                input_data(data=parts[self._it][0], label=parts[self._it][1])
+                self._it += 1
+                return True
+
+            def reset(self) -> None:
+                self._it = 0
+
+        dext = xgb.DMatrix(Iter())
+        params = {"process_type": "update", "updater": "refresh"}
+        pred = {}
+        for device in ("cpu", "cuda"):
+            booster = xgb.train({**params, "device": device}, dext, 2, xgb_model=model)
+            # Predict on sorted in-memory data with the CPU, so only refresh differs.
+            booster.set_param({"device": "cpu"})
+            pred[device] = booster.predict(xgb.DMatrix(X))
+        np.testing.assert_allclose(pred["cuda"], pred["cpu"], rtol=1e-4, atol=1e-5)

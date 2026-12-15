@@ -31,36 +31,37 @@ struct SparsePageView {
         }()},
         num_features{n_features} {}
 
+  /**
+   * @brief Value of feature `fidx` in row `ridx`, NaN if missing. Entries in a row are sorted by
+   *        feature index. A row can repeat a feature, in which case the last entry wins, the
+   *        same as the CPU feature vector.
+   */
   [[nodiscard]] __device__ float GetElement(size_t ridx, size_t fidx) const {
-    // Binary search
-    auto begin_ptr = d_data.begin() + d_row_ptr[ridx];
-    auto end_ptr = d_data.begin() + d_row_ptr[ridx + 1];
-    if (end_ptr - begin_ptr == static_cast<decltype(end_ptr - begin_ptr)>(this->NumCols())) {
-      // Bypass span check for dense data. The count alone is not enough, a row can hold
-      // duplicate entries, so also check that the slot holds this feature.
-      auto const& e = d_data.data()[d_row_ptr[ridx] + fidx];
-      if (e.index == fidx) {
-        return e.fvalue;
+    auto const* first = d_data.data() + d_row_ptr[ridx];
+    auto const* last = d_data.data() + d_row_ptr[ridx + 1];
+    auto const n = static_cast<std::size_t>(last - first);
+    if (n == this->NumCols() && fidx < n) {
+      // Dense row shortcut. The count alone is not enough when a row holds duplicates, so
+      // check that the slot holds this feature and that the next slot doesn't repeat it.
+      auto const* e = first + fidx;
+      if (e->index == fidx && (fidx + 1 == n || (e + 1)->index != fidx)) {
+        return e->fvalue;
       }
     }
-    common::Span<const Entry>::iterator previous_middle;
-    while (end_ptr != begin_ptr) {
-      auto middle = begin_ptr + (end_ptr - begin_ptr) / 2;
-      if (middle == previous_middle) {
-        break;
+    // Upper bound on the feature index, then step back to the last match.
+    auto const* lo = first;
+    auto const* hi = last;
+    while (lo < hi) {
+      auto const* mid = lo + (hi - lo) / 2;
+      if (mid->index <= fidx) {
+        lo = mid + 1;
       } else {
-        previous_middle = middle;
-      }
-
-      if (middle->index == fidx) {
-        return middle->fvalue;
-      } else if (middle->index < fidx) {
-        begin_ptr = middle;
-      } else {
-        end_ptr = middle;
+        hi = mid;
       }
     }
-    // Value is missing
+    if (lo != first && (lo - 1)->index == fidx) {
+      return (lo - 1)->fvalue;
+    }
     return std::numeric_limits<float>::quiet_NaN();
   }
 

@@ -10,8 +10,10 @@
 #include <memory>  // for unique_ptr
 #include <vector>  // for vector
 
-#include "../../../src/tree/param.h"  // for TrainParam
-#include "../helpers.h"               // for GenerateRandomGradients
+#include "../../../src/common/kernel.h"         // for DispatchKernel
+#include "../../../src/tree/param.h"            // for TrainParam
+#include "../../../src/tree/updater_refresh.h"  // for RefreshStatsKernel
+#include "../helpers.h"                         // for GenerateRandomGradients
 
 namespace xgboost::tree {
 namespace {
@@ -81,6 +83,43 @@ TEST(GPUUpdater, RefreshMatchesCPU) {
           }
         }
       }
+    }
+  }
+}
+
+TEST(GPUUpdater, RefreshDeterministic) {
+  // Many rows per leaf, so the order of the atomic adds changes between runs. Gradients of
+  // very different magnitude make floating point addition order dependent, the sums must
+  // not change with it.
+  bst_idx_t constexpr kRows = 1 << 18;
+  bst_feature_t constexpr kCols = 4;
+  Context cpu_ctx;
+  auto ctx = MakeCUDACtx(0);
+  std::shared_ptr<DMatrix> p_fmat{
+      RandomDataGenerator{kRows, kCols, 0.0f}.Seed(3).GenerateDMatrix()};
+  auto gpair = GenerateRandomGradients(&cpu_ctx, kRows, 1);
+  auto& h_gpair = gpair.Grad()->Data()->HostVector();
+  for (std::size_t i = 0; i < h_gpair.size(); ++i) {
+    float grad = i % 3 == 0 ? 1e20f : (i % 3 == 1 ? -1e20f : 1.0f);
+    h_gpair[i] = GradientPair{grad, h_gpair[i].GetHess()};
+  }
+  RegTree tree{1u, kCols};
+  tree.Expand({{0, 1, 0.5f, true}, {0.0, 0.0f}, {0.2f, 0.0f}, {0.8f, 0.0f}, 0.0f});
+  std::vector<RegTree*> trees{&tree};
+
+  auto run = [&] {
+    std::vector<HostDeviceVector<bst_node_t>> position(1);
+    return common::DispatchKernel<RefreshStatsKernel>(
+        &ctx, *gpair.Grad(), p_fmat.get(), trees,
+        common::Span<HostDeviceVector<bst_node_t>>{position.data(), position.size()});
+  };
+  auto first = run();
+  for (int i = 0; i < 4; ++i) {
+    auto again = run();
+    ASSERT_EQ(first.size(), again.size());
+    for (std::size_t nidx = 0; nidx < first.size(); ++nidx) {
+      ASSERT_EQ(first[nidx].GetGrad(), again[nidx].GetGrad());
+      ASSERT_EQ(first[nidx].GetHess(), again[nidx].GetHess());
     }
   }
 }
