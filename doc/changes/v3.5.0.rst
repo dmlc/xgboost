@@ -46,12 +46,6 @@ This section provides a cursory overview for feature changes in the 3.5 release.
 - Starting with 3.5, training enforces feature interaction constraints along the entire path from the root. A path can use multiple distinct features only if at least one interaction group contains them all. See :doc:`/tutorials/feature_interaction_constraint` for detailed description (#12896). In addition, we fixed a few edge case, including changes parameters between iterations, and training with wide datasets (#12716, #12883).
 - Improve Booster slicing to a stop index doesn't line up with the slice step. (#12802)
 
-**************
-Other Features
-**************
-
-- [cat] Use uint8 for backing storage of strings. (#12870)
-
 *************
 Optimizations
 *************
@@ -129,6 +123,7 @@ Bug Fixes
 - Fix model slicing with category container. (#12462)
 - Fix getter for empty category container. (#12533)
 - [enc] Keep missing values missing when re-coding categories. (#12766)
+- [cat] Use uint8 for backing storage of strings. (#12870)
 - Fix feature type check message. (#12534)
 - Fix and unify base weight handling. (#12602)
 - Fix Driver potentially skipping valid split candidates (#12604)
