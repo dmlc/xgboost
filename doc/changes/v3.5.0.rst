@@ -291,9 +291,7 @@ Kernel Dispatch
 - Convert inplace prediction to kernel dispatch (#12620)
 - Convert AUC and AUCPR metrics to kernel abstraction (#12624)
 - Convert batch prediction to kernel dispatch (#12628)
-- Register SYCL hinge objective kernels through kernel dispatch (#12662)
-- Register SYCL multiclass objective kernels through kernel dispatch (#12749)
-- Register SYCL quantile objective kernels through kernel dispatch (#12891)
+- Migrate the existing SYCL implementations of hinge, multiclass, and quantile objectives to the new kernel dispatch infrastructure. (:pr:`12662`, :pr:`12749`, :pr:`12891`)
 
 Core Refactoring
 ================
