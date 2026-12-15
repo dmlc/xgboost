@@ -16,21 +16,26 @@ Vector Leaf and Multi-output Models
 Changes to Objective Functions
 ******************************
 
-Loss Functions, Gradients, and Curvature
-========================================
+In addition to a new normal distribution regression objective, we have examined existing objective functions in XGBoost and made extensive changes to make them more stable and robust.
 
-- Add normal distribution regression objective (#12550)
-- Replace the identity link with a log link for the squared log error. (#12986)
-- Use a Halley update for Poisson regression (#12431)
-- Use bounded-step curvature for Tweedie objectives (#12538)
+- A new ``reg:normal`` distributional regression objective that jointly estimates the conditional mean and log variance of a normally distributed response. This type of objective is commonly seen in probabilistic forecasting and uncertainty quantification. Set ``multi_strategy=multi_output_tree`` to use vector leaves. (:pr:`12550`)
+- A new ``reg:squaredlog1perror`` objective to replace the existing ``reg:squaredlogerror``. The new ``reg:squaredlog1perror`` uses log link instead of the identify link and is a convex objective with better convergence properties. (#12986)
+
+XGBoost relies on a second-order Taylor approximation of the objective function to evaluate splits and determine leaf values. The changes introduce objective-specific curvature approximations that preserve the original gradients while controlling the size of Newton updates.
+
+- Use bounded-step curvature for Poisson, Gamma, and Tweedie regression. (:pr:`12431`, :pr:`12538`)
 - Stabilize pseudo-Huber regression with MM curvature (#12576)
-- [obj] Use the absolute-residual pseudo-Hessian ``|p - y|`` for multiclass softmax (:pr:`12537`)
+- Use the absolute-residual pseudo-Hessian :math:`|p - y|` for multiclass softmax (:pr:`12537`)
+
+We have been using one step Newton as a general method of intercept estimation. XGBoost 3.5 features some objective-specific optimizations to improve estimation.
+
+- Initialize the intercept directly at zero for shift-invariant objectives, including learning-to-rank and Cox regression. (#12553)
 
 Intercept Estimation and Weighting
 ==================================
 
 - Restrict scale_pos_weight to logistic objectives (#12549)
-- Use exact intercepts for shift-invariant objectives (#12553)
+
 - Use exact intercepts for hinge and squared log error (#12554)
 - Split quantile objective kernels and update intercept (#12437)
 - Exact intercepts for absolute error and quantile objectives (#12557)
