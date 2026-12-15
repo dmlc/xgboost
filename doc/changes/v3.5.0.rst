@@ -53,6 +53,10 @@ Optimizations
 Tree Training
 =============
 
+- Unify CUDA evaluator gain calculation and histogram sort. (#12908)
+- Unify the CUDA root sum calculation. (#12921)
+- Unify cuda evaluate kernels (#12893)
+- Unify CPU evaluators. (#12784)
 - Implement CUDA split evaluation for scalar and vector leaves (#12933)
 - Align the CUDA evaluator storage to the vector leaf implementation. (#12925)
 - [opt] Optimize CPU vector histogram training (#12748)
@@ -116,7 +120,7 @@ Memory, Threading, and Ranking
 *********
 Bug Fixes
 *********
-
+- Return prediction shapes from boosters and objective transforms (#12732)
 - Fix model slicing with category container. (#12462)
 - Fix getter for empty category container. (#12533)
 - [enc] Keep missing values missing when re-coding categories. (#12766)
@@ -278,14 +282,9 @@ Core Refactoring
 - Track parameters consumed during configuration (#12432)
 - Configure learner parameters in explicit batches (#12436)
 - Separate learner model inputs from model state (#12443)
-- Return prediction shapes from boosters and objective transforms (#12732)
-- Unify CPU evaluators. (#12784)
 - [tree] Gather the leaf objective formulas in one header. (#12788)
 - Cleanup unused code in the CPU partitioner. (#12904)
 - Return accepted splits and parents for child evaluation from Driver::Pop (#12965)
-- Unify CUDA evaluator gain calculation and histogram sort. (#12908)
-- Unify the CUDA root sum calculation. (#12921)
-- Unify cuda evaluate kernels (#12893)
 - Small cleanups for GPU updaters. (#12969)
 - Define a parallel reduction for CPU. (#12678)
 
