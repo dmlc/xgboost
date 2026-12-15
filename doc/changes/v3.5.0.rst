@@ -121,12 +121,8 @@ Memory, Threading, and Ranking
 Bug Fixes
 *********
 
-We made some improvements and fixes to the the category recoder. The changes include
-
-- Preserve category metadata when slicing models and improve handling of empty containers. (:pr:`12462`, :pr:`12533`)
-- Avoid undefined behavior when recoding missing categorical values. (:pr:`12766`)
-- Use consistent unsigned UTF-8 byte ordering for category names. (:pr:`12870`)
-
+- We made some improvements and fixes to the the category recoder. The latest XGBoost preserves category metadata when slicing models and have improved handling of empty containers. (:pr:`12462`, :pr:`12533`) Also, the recoder now avoids undefined behavior when recoding missing categorical values. (:pr:`12766`) Lastly, the serialized container uses unsigned UTF-8 byte ordering for category names. (:pr:`12870`)
+- Fix build with RMM 26.10 and 26.12, including some workarounds for the updated memory pool. (#12658, #12681, #12721, #12840)
 
 - Return prediction shapes from boosters and objective transforms (#12732)
 - Fix feature type check message. (#12534)
@@ -149,10 +145,7 @@ We made some improvements and fixes to the the category recoder. The changes inc
 - [metric] Evaluate ndcg, map and pre without a cutoff over the whole list (#12794)
 - Weight queries without relevant documents in ndcg and map (#12833)
 - Fix maximize metrics. (#12664)
-- Fix build with RMM 26.10 and 26.12 (#12658)
-- Workaround CUDA memory pool on Windows (#12681)
-- Keep one memory pool per GPU (#12721)
-- Fix CUDA vector initialization after host shrink (#12840)
+
 
 *********************************
 Breaking Changes and Deprecations
