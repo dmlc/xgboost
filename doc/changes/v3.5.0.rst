@@ -250,7 +250,7 @@ R Package
 JVM Packages
 ************
 
-- [JVM] Drop support for glibc 2.17. (#12442)
+- Drop support for glibc 2.17. Starting with 3.5.0, glibc 2.28 is required (#12442)
 - XGBoost4J-Spark now uses the CUDA asynchronous memory pool when ``spark.rapids.memory.gpu.pool`` is unset or set to ``async``. (:pr:`12417`)
 - Set ``enableSparseDataOptim=true`` to keep Spark ``SparseVector`` inputs sparse during training and prediction. This requires a single vector column and ``missing=0.0f``. (:pr:`12503`)
 - Fix batch prediction on Spark ``SparseVector`` inputs so that implicit zeros are handled consistently with training. (:pr:`12347`)
