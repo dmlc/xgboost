@@ -94,13 +94,12 @@ Tree Training
 Prediction and SHAP
 ===================
 
-- predictor: skip array layout setup for small batches (#12614)
-- predictor: index array tree layouts through raw pointers (#12610)
-- predictor: inline NaN checks on MSVC (#12622)
-- Reserve the tree view vector in GBTreeModelView (#12807)
-- Run elementwise prediction transforms in blocks of rows (#12819)
-- Use fewer threads for small multiclass prediction transforms (#12821)
-- Walk each row once when predicting from a QuantileDMatrix with missing values (#12847)
+CPU-based prediction enjoys some nice performance improvements, especially for data with missing values:
+
+- Reduce CPU prediction overhead by skipping tree layout conversion for small batches, preallocating storage for tree views, and simplifying tree traversal. MSVC builds also inline missing-value checks. (:pr:`12614`, :pr:`12807`, :pr:`12610`, :pr:`12622`)
+- When predicting on a ``QuantileDMatrix`` with missing values, the CPU predictor now scans each row once instead of looking up each feature separately. (:pr:`12847`)
+- Process elementwise prediction transforms in blocks and use fewer CPU threads for small batches of multiclass predictions. (:pr:`12819`, :pr:`12821`)
+
 - QuadratureTreeSHAP GPU: Remove the O(D²) partner scan in interaction values (#12653)
 - QuadratureTreeSHAP GPU: Parallelize the final step of SHAP interaction values (#12654)
 - Use plain Gauss-Legendre nodes in QuadratureTreeSHAP (#12659)
