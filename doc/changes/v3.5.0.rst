@@ -16,7 +16,7 @@ Vector Leaf and Multi-output Models
 Changes to Objective Functions
 ******************************
 
-In addition to a new normal distribution regression objective, we have examined existing objective functions in XGBoost and made extensive changes to make them more stable and robust.
+In addition to new regression objectives, we examined existing objective functions in XGBoost and made extensive changes to improve stability and robustness.
 
 - A new ``reg:normal`` distributional regression objective that jointly estimates the conditional mean and log variance of a normally distributed response. This type of objective is commonly seen in probabilistic forecasting and uncertainty quantification. Set ``multi_strategy=multi_output_tree`` to use vector leaves. (:pr:`12550`)
 - A new ``reg:squaredlog1perror`` objective to replace the existing ``reg:squaredlogerror``. The new ``reg:squaredlog1perror`` uses log link instead of the identify link and is a convex objective with better convergence properties. (#12986)
@@ -30,22 +30,14 @@ XGBoost relies on a second-order Taylor approximation of the objective function 
 We have been using one step Newton as a general method of intercept estimation. XGBoost 3.5 features some objective-specific optimizations to improve estimation.
 
 - Initialize the intercept directly at zero for shift-invariant objectives, including learning-to-rank and Cox regression. (#12553)
-
-Intercept Estimation and Weighting
-==================================
-
-- Restrict scale_pos_weight to logistic objectives (#12549)
-
 - Use exact intercepts for hinge and squared log error (#12554)
-- Split quantile objective kernels and update intercept (#12437)
-- Exact intercepts for absolute error and quantile objectives (#12557)
+- Compute exact intercepts for absolute error and quantile regression using distributed radix selection, ensuring consistent initialization across single-node and distributed training. (:pr:`12437`, :pr:`12557`, #12437)
 
-Numerical Stability
-===================
+Some other improvements regarding the objective functions
 
-- [ obj ] Fix multiclass gradient row maximum initialization (#12744)
-- Bound the Tweedie intercept away from zero (#12848)
-- Bound the Poisson and Cox intercepts away from zero (#12864)
+- Restrict ``scale_pos_weight`` to logistic objectives (#12549)
+- Fix numerical underflow in multiclass softmax gradient computation when all prediction margins are sufficiently negative. (:pr:`12744`)
+- Prevent infinite or NaN initial prediction margins caused by non-positive intercepts in Tweedie, Poisson, and Cox regression. (:pr:`12848`, :pr:`12864`)
 
 **************
 Other Features
