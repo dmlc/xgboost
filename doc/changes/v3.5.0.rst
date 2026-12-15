@@ -49,6 +49,7 @@ This section provides a cursory overview for feature changes in the 3.5 release.
 *************
 Optimizations
 *************
+- Copy parsed JSON values into objects and arrays instead of moving them (#12796)
 
 Tree Training
 =============
@@ -125,18 +126,16 @@ Bug Fixes
 - Fix build with RMM 26.10 and 26.12, including some workarounds for the updated memory pool. (#12658, #12681, #12721, #12840)
 - XGBoost can now handle really small floating point split gain. (#12876)
 - Improved empty DMatrix handling in prediction. (#12732)
+- The ``base_weight`` in serialized models now represent weights before applying the learning rate (#12602)
+- Fix Driver potentially skipping valid split candidates (#12604)
 
 - Fix feature type check message. (#12534)
-- Fix and unify base weight handling. (#12602)
-- Fix Driver potentially skipping valid split candidates (#12604)
 - Align the GPU monotone constraint implementation to the CPU. (#12809)
 - Fix race condition in quantile sketching. (#12810)
 - Fix GPU in-place prediction row offsets above 2^32 cells (#12615)
-
 - Raise an error for approximate feature interactions (#12873)
 - fix: write `-inf` split conditions as `-Infinity` in json dumps (#12618)
 - Fix integer overflow when dumping large integer splits (#12759)
-- Copy parsed JSON values into objects and arrays instead of moving them (#12796)
 - Keep the global configuration unchanged when an update is rejected (#12817)
 - Validate model tree group index. (#12903)
 - Synchronize distributed target initialization (#12564)
