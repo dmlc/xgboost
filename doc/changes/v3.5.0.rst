@@ -277,16 +277,11 @@ Kernel Dispatch
 Core Refactoring
 ================
 
-- Move prediction cache into GBTree (#12403)
-- Remove obsolete predictor lifecycle and ntree_limit compatibility plumbing (#12414)
-- Track parameters consumed during configuration (#12432)
-- Configure learner parameters in explicit batches (#12436)
-- Separate learner model inputs from model state (#12443)
-- [tree] Gather the leaf objective formulas in one header. (#12788)
-- Cleanup unused code in the CPU partitioner. (#12904)
-- Return accepted splits and parents for child evaluation from Driver::Pop (#12965)
-- Small cleanups for GPU updaters. (#12969)
-- Define a parallel reduction for CPU. (#12678)
+- Move the prediction cache into ``GBTree`` and remove obsolete predictor initialization and ``ntree_limit`` compatibility code. (:pr:`12403`, :pr:`12414`)
+- Configure the learner in batches, track which parameters it uses, and separate configuration inputs from model state. (:pr:`12432`, :pr:`12436`, :pr:`12443`)
+- Share leaf weight and gain calculations across tree methods and devices. (:pr:`12788`)
+- Centralize the selection of child nodes for further splitting and simplify the CPU row partitioner and GPU tree updaters. (:pr:`12965`, :pr:`12904`, :pr:`12969`)
+- Introduce a shared parallel reduction for CPU computations in objectives, metrics, and statistics. (:pr:`12678`)
 
 Build and Release Engineering
 =============================
