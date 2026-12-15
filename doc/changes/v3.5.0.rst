@@ -1,6 +1,6 @@
-#####
-3.5.0
-#####
+####################
+3.5.0 (Dec 16, 2026)
+####################
 
 ***********************************
 Vector Leaf and Multi-output Models
@@ -24,7 +24,7 @@ Loss Functions, Gradients, and Curvature
 - Use a Halley update for Poisson regression (#12431)
 - Use bounded-step curvature for Tweedie objectives (#12538)
 - Stabilize pseudo-Huber regression with MM curvature (#12576)
-- [obj] Use the absolute-residual pseudo-Hessian |p - y| for multiclass softmax (#12537)
+- [obj] Use the absolute-residual pseudo-Hessian ``|p - y|`` for multiclass softmax (:pr:`12537`)
 
 Intercept Estimation and Weighting
 ==================================
@@ -217,7 +217,7 @@ Training and Scikit-learn Estimators
 - [python] Keep the first iteration when an sklearn iteration_range ends at 0 (#12790)
 - [python] Don't crash xgboost.cv when a callback other than early stopping stops training (#12795)
 - [python] Pass named feature constraints to the booster in set_params (#12789)
-- [python] Drop the previous fit's evals_result_ when a refit has no eval_set (#12801)
+- [python] Drop the previous fit's ``evals_result_`` when a refit has no ``eval_set`` (:pr:`12801`)
 - [python] Reject a negative early_stopping_rounds (#12804)
 - [python] Dedupe training callbacks by identity so an unhashable callback works (#12814)
 - [python] Handle automatic thread counts in custom ranking metrics. (#12900)
