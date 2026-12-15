@@ -122,28 +122,21 @@ Memory, Threading, and Ranking
 Bug Fixes
 *********
 
-- We made some improvements and fixes to the the category recoder. The latest XGBoost preserves category metadata when slicing models and have improved handling of empty containers. (:pr:`12462`, :pr:`12533`) Also, the recoder now avoids undefined behavior when recoding missing categorical values. (:pr:`12766`) Lastly, the serialized container uses unsigned UTF-8 byte ordering for category names. (:pr:`12870`)
+- We made some improvements and fixes to the category recoder. The latest XGBoost preserves category metadata when slicing models and have improved handling of empty containers. (:pr:`12462`, :pr:`12533`) Also, the recoder now avoids undefined behavior when recoding missing categorical values. (:pr:`12766`) Lastly, the serialized container uses unsigned UTF-8 byte ordering for category names. (:pr:`12870`)
 - Fix build with RMM 26.10 and 26.12, including some workarounds for the updated memory pool. (#12658, #12681, #12721, #12840)
 - XGBoost can now handle really small floating point split gain. (#12876)
 - Improved empty DMatrix handling in prediction. (#12732)
 - The ``base_weight`` in serialized models now represent weights before applying the learning rate (#12602)
 - Fix Driver potentially skipping valid split candidates (#12604)
-
-- Fix feature type check message. (#12534)
-- Align the GPU monotone constraint implementation to the CPU. (#12809)
-- Fix race condition in quantile sketching. (#12810)
-- Fix GPU in-place prediction row offsets above 2^32 cells (#12615)
-- Raise an error for approximate feature interactions (#12873)
-- fix: write `-inf` split conditions as `-Infinity` in json dumps (#12618)
-- Fix integer overflow when dumping large integer splits (#12759)
-- Keep the global configuration unchanged when an update is rejected (#12817)
-- Validate model tree group index. (#12903)
-- Synchronize distributed target initialization (#12564)
-- Fix tweedie-nloglik at rho=1 (#12849)
-- [metric] Evaluate ndcg, map and pre without a cutoff over the whole list (#12794)
-- Weight queries without relevant documents in ndcg and map (#12833)
-- Fix maximize metrics. (#12664)
-
+- Fix a race condition in GPU quantile sketching. (:pr:`12810`)
+- Prevent row offsets from overflowing during GPU in-place prediction on inputs with :math:`2^{32}` or more elements. (:pr:`12615`)
+- Synchronize the number of targets across distributed workers, including those with no training data. (:pr:`12564`)
+- Fix integer overflow for large split thresholds in model dumps and write negative infinity as ``-Infinity`` in JSON dumps. Correct the error message when the feature map and model disagree on a feature's type. (:pr:`12759`, :pr:`12618`, :pr:`12534`)
+- Evaluate ``ndcg``, ``map``, and ``pre`` over the full ranked list when no cutoff is specified. Apply query weights to ``ndcg`` and ``map`` even when a query has no relevant documents. (:pr:`12794`, :pr:`12833`)
+- Fix ``tweedie-nloglik`` at :math:`\rho = 1`. (:pr:`12849`)
+- Early stopping now maximizes ``ams`` and ``interval-regression-accuracy`` by default. In R, it also correctly minimizes ``mape``. (:pr:`12664`)
+- Reject invalid tree group indices when loading a model. (:pr:`12903`)
+- Preserve the global configuration when an update fails. (:pr:`12817`)
 
 *********************************
 Breaking Changes and Deprecations
