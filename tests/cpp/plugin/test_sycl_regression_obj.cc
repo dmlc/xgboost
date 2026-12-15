@@ -10,6 +10,7 @@
 #include <xgboost/context.h>
 
 #include "../../../src/common/kernel.h"              // for GetKernelRegistry
+#include "../../../src/objective/absolute_error_obj.h"  // for AbsoluteErrorGradientKernel
 #include "../../../src/objective/pseudohuber_obj.h"  // for PseudoHuberGradientKernel
 #include "../helpers.h"
 #include "../objective/test_regression_obj.h"
@@ -93,6 +94,13 @@ TEST(SyclObjective, AbsoluteError) {
   Context ctx;
   ctx.UpdateAllowUnknown(Args{{"device", "sycl"}});
   TestAbsoluteError(&ctx);
+}
+
+TEST(SyclObjective, AbsoluteErrorKernelRegistration) {
+  for (auto device : {DeviceOrd::kSyclDefault}) {
+    EXPECT_NE(common::GetKernelRegistry<obj::AbsoluteErrorGradientKernel>().Find(device), nullptr)
+        << device;
+  }
 }
 
 TEST(SyclObjective, DeclareUnifiedTest(PseudoHuber)) {

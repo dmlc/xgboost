@@ -52,16 +52,16 @@ NVL <- function(x, val) {
 
 .REGRESSION_OBJECTIVES <- function() {
   return(c(
-    "reg:squarederror", "reg:squaredlogerror", "reg:logistic", "reg:pseudohubererror",
-    "reg:absoluteerror", "reg:quantileerror", "reg:expectileerror", "count:poisson",
-    "reg:gamma", "reg:tweedie"
+    "reg:squarederror", "reg:squaredlogerror", "reg:squaredlog1perror", "reg:logistic",
+    "reg:pseudohubererror", "reg:absoluteerror", "reg:quantileerror", "reg:expectileerror",
+    "count:poisson", "reg:gamma", "reg:tweedie"
   ))
 }
 
 .MULTI_TARGET_OBJECTIVES <- function() {
   return(c(
-    "reg:squarederror", "reg:squaredlogerror", "reg:logistic", "reg:pseudohubererror",
-    "reg:quantileerror", "reg:gamma"
+    "reg:squarederror", "reg:squaredlogerror", "reg:squaredlog1perror", "reg:logistic",
+    "reg:pseudohubererror", "reg:quantileerror", "reg:gamma"
   ))
 }
 
