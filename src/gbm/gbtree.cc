@@ -184,47 +184,23 @@ void GPUDartPredictInc(common::Span<float>, common::Span<float>, float, size_t, 
 }
 #endif
 
-bool GPUBitwiseEqual(Context const*, HostDeviceVector<float> const&, HostDeviceVector<float> const&)
-#if defined(XGBOOST_USE_CUDA)
-    ;  // NOLINT
-#else
-{
-  common::AssertGPUSupport();
-  return false;
-}
-#endif
-
 namespace {
 /** @brief Whether the base margin in the cache is the same as the one in the DMatrix. */
-bool SameBaseMargin(Context const* ctx, HostDeviceVector<float> const& cached,
-                    MetaInfo const& info) {
-  auto const& margin = *info.base_margin_.Data();
-  if (cached.Size() != margin.Size()) {
+bool SameBaseMargin(std::vector<float> const& cached, MetaInfo const& info) {
+  auto const& margin = info.base_margin_.Data()->ConstHostVector();
+  if (cached.size() != margin.size()) {
     return false;
   }
-  if (margin.Empty()) {
+  if (margin.empty()) {
     return true;
   }
-  // Compare on the device that has the base margin, to avoid copying it to another device.
-  if (ctx->IsCUDA() && margin.DeviceCanRead()) {
-    return GPUBitwiseEqual(ctx, cached, margin);
-  }
   // Compare the bits, so that NaN is equal to NaN.
-  auto const& h_cached = cached.ConstHostVector();
-  auto const& h_margin = margin.ConstHostVector();
-  return std::memcmp(h_cached.data(), h_margin.data(), margin.Size() * sizeof(float)) == 0;
+  return std::memcmp(cached.data(), margin.data(), margin.size() * sizeof(float)) == 0;
 }
 
-/**
- * @brief Keep a copy of the base margin used to initialize the cached predictions. The copy is on
- *        the same device as the base margin.
- */
+/** @brief Keep a copy of the base margin used to initialize the cached predictions. */
 void CacheBaseMargin(MetaInfo const& info, PredictionCacheEntry* cache) {
-  auto const& margin = *info.base_margin_.Data();
-  cache->base_margin.Resize(margin.Size());
-  if (!margin.Empty()) {
-    cache->base_margin.Copy(margin);
-  }
+  cache->base_margin = info.base_margin_.Data()->ConstHostVector();
 }
 }  // namespace
 
@@ -740,7 +716,7 @@ std::vector<bst_ulong> GBTree::PredictBatch(std::shared_ptr<DMatrix> p_fmat,
   // - the result itself is cacheable
   // - the base margin has not changed since the cache was initialized
   // - the requested range does not move backwards past the cached version
-  auto reuse_cache = preserve_cache && SameBaseMargin(ctx_, cache->base_margin, p_fmat->Info()) &&
+  auto reuse_cache = preserve_cache && SameBaseMargin(cache->base_margin, p_fmat->Info()) &&
                      layer_end >= static_cast<bst_layer_t>(cache_version);
   // Initialize output when:
   // - the cached prefix cannot be reused, or
