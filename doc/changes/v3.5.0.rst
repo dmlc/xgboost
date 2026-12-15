@@ -310,22 +310,16 @@ Build and Release Engineering
 Tests and Linting
 =================
 
-- Restore dmatrix.__init__ even if validate_data_initialization raises (#12398)
-- Spawn subprocesses with `sys.executable` (#12450)
-- Disable dashboard in Dask concurrent training test. (#12491)
+- Improve Python test isolation by restoring the ``DMatrix`` constructor after failures, running subprocesses with the active Python interpreter, and disabling the Dask dashboard in tests. (:pr:`12398`, :pr:`12450`, :pr:`12491`, :pr:`12498`)
+- Run Modin tests when Modin is available and skip external memory demo tests when ``loky`` is unavailable. (:pr:`12597`, :pr:`12755`)
+- Update categorical tests for Polars 2.0 and honor integer category types in generated test data. (:pr:`12663`, :pr:`12776`)
+- Speed up Python tests for categorical recoding, data iterators, and NCCL loading. (:pr:`12684`, :pr:`12698`)
 - Stop using dmlc-core's GTest, running its C++ tests (#12494)
-- [dask] Disable dashboard in tests. (#12498)
 - [CI] fix pre-commit errors: whitespace, executable files, pylint (#12528)
 - Linter integration improvements and fixes. (#12535, #12488, #12539)
 - Fix test include paths. (#12562)
-- Fix no_modin() always skipping modin tests regardless of import success (#12597)
 - Don't read reserved vector storage in the partitioner overrun test (#12637)
 - Cleanup GPU histogram tests. (#12647)
-- [python-package] Fix the polars categorical test for polars 2.0 (#12663)
-- [CI] Reduce categorical recoding test runtime (#12684)
-- [CI] Speed up Python iterator and NCCL loading tests (#12698)
-- [python] skip external memory demo tests if 'loky' is not installed (#12755)
-- Honor integer cat_dtype in `make_categorical()` (#12776)
 
 Continuous Integration
 ======================
