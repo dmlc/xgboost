@@ -50,41 +50,7 @@ This section provides a cursory overview for feature changes in the 3.5 release.
 Optimizations
 *************
 
-In this release, we have significant optimizations for both the scalar tree and vector leaf updaters, while unifying some of the implementations. The optimization covers both CPU and GPU and spans across different grow policies and feature types. (#12908, #12921, #12893, #12933, #12925, #12945, #12630, #12635)
-
-- Copy parsed JSON values into objects and arrays instead of moving them (#12796)
-
-Tree Training
-=============
-
-- Unify CPU split evaluation for scalar and vector leaves. (:pr:`12784`)
-- Unify how CPU and GPU tree updaters propagate monotonic constraints. The GPU updater now batches these updates and avoids a redundant copy of the constraints. (:pr:`12784`, :pr:`12809`, :pr:`12920`)
-
-- [opt] Optimize CPU vector histogram training (#12748)
-- Avoid repeated CPU histogram buffer reallocations (#12677)
-- Skip terminal sibling pairs in CPU and GPU histogram training (#12741)
-- Reuse the leaf position buffers between trees. (#12779)
-- [CPU] Skip empty bins when enumerating splits (#12743)
-- [CPU] Partition rows without a data-dependent branch (#12742)
-- [CPU] Use the bin index already read when partitioning rows on a categorical split (#12895)
-- Implement swizzle for the GPU histogram kernel. (#12753)
-- [GPU] Remove the candidate fill before split evaluation. (#12768)
-- [GPU] Batch the histogram subtraction trick into one kernel per level. (#12767)
-- [GPU] Skip the second split gain when a feature has no missing values. (#12770)
-- [GPU] Speed up the row partitioner's scan. (#12769)
-- [GPU] Zero histograms when they are allocated. (#12778)
-- [GPU] Partition rows in a single pass into a second buffer. (#12782)
-- [GPU] Skip the empty bins when flushing a shared histogram. (#12799)
-- [GPU] Finalise row positions in two passes. (#12797)
-- Sort only partition-based categorical histogram segments on GPU (#12723)
-- [GPU] Step the histogram entries in full and partial tiles. (#12818)
-
-- [GPU] Compute interaction constraints during split evaluation (#12960)
-
-- Partition GPU histogram rows directly from expand entries (#12966)
-- Improved CPU cache sizes detection on Apple Silicon (#12452)
-
-
+In this release, we have significant optimizations for both the scalar tree and vector leaf updaters, while unifying some of the implementations. The optimization covers both CPU and GPU and spans across different grow policies and feature types. Optimizations include better grow termination to improved kernel implementations and better hardware adaptation. In fact, optimizations contribute the majority part of changes in this release. We won't list them here, please try it out with your workflows. (#12908, #12921, #12893, #12933, #12925, #12945, #12630, #12635, #12782, #12770, #12767, #12769, #12797, #12799, #12723, #12818, #12768, #12753, #12960, #12677, #12748, #12741, #12779, #12966, #12742, #12743, #12895, #12452, :pr:`12784`, :pr:`12784`, :pr:`12809`, :pr:`12920`)
 
 Prediction and SHAP
 ===================
@@ -106,10 +72,11 @@ Memory, Threading, and Ranking
 ==============================
 
 - A potential reduction in GPU memory usage with categorical features. The size of histogram bin index now adapts to the number of categories for each feature, instead of using a global maximum number of bins. (#12937, 12747)
-- The GPU updater now enjoys using lesser GPU memory with higher performance thanks to optimizations for the histogram cache. (#12962, #12957)
+- The GPU updater now enjoys using lesser GPU memory with higher performance thanks to optimizations for the histogram cache. (#12962, #12957, #12778)
 - We optimized the GPU external memory training by better batch balancing and by introducing an internal memory pool. (#12586, #12670)
 - Prevent the OpenMP team size from being changed by the inputs. (#12792, #12803, #12867, #12852, #12816, #12978)
 - Optimized a sort in the MAP objective away. (#12633)
+- Copy parsed JSON values into objects and arrays instead of moving them (#12796)
 
 *********
 Bug Fixes
