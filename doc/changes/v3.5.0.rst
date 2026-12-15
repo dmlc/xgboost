@@ -39,6 +39,8 @@ XGBoost 3.5 features some objective-specific optimizations to improve the interc
 Features
 ********
 
+This section provides a cursory overview for feature changes in the 3.5 release.
+
 - This release removed the experimental custom API for defining split gradient, and replace the API with a built-in random projection method. Users can specify the ratio using the new ``multi_projection_ratio`` parameter. (#12736)
 - Starting with 3.5.0, the OpenMP support on macOS has been replaced by a custom threadpool to provide parallel CPU algorithms. (#12715, #12928, #12954) We used to require users to install ``libomp`` from third-party repositories (like homebrew), which caused various compatibility issues.
 
@@ -258,29 +260,16 @@ JVM Packages
 Documentation and Demos
 ***********************
 
-- [doc] Remove ray tutorial. (#12464)
-- [Forward] 3.4.1 news. (#12469) (#12470)
-- [doc] Brief note about the history of multi-output models. (#12482)
-- [doc] Update wording for the `max_cached_hist_node`. (#12493)
-- [doc] Replace the obsoleted forum. (#12500)
-- [doc] Add Kaggle Playground S5E6 1st place XGBoost solution (#12474)
-- docs: fix typo controling -> controlling (#12512)
-- Fix two typos: evaluataion, qutie (#12516)
-- docs: add S5E11 winning XGBoost solution (#12514)
-- [doc] Fix typos in demo/README.md and two learning-to-rank demos (#12524)
-- [doc] Fix parameter names (#12556)
-- docs: generate LLM-friendly documentation (#12590)
-- [doc] Fix link to the security page. (#12665)
-- Fix typo in parameter documentation (#12707)
-- [doc] Fix the scikit-learn behaviour described for single-class AUC (#12725)
-- [doc] Add Insurance Dataset and March Mania 2026 winning solutions  (#12728)
-- Update CONTRIBUTORS.md
-- [Doc] Document parameter `fail_on_invalid_gpu_id` (#12739)
-- [doc] Fix dead links to the ranking demo and the Dask-CUDA quickstart (#12781)
-- [doc] Refactor AFT survival analysis tutorial to use tabs for code examples (#12393)
-- Fix typos in comments and docstrings (#12605)
-- Fix typos in comments and docs (#12941)
-- [doc] Show how to save and restore booster configuration in R and Python (#12968)
+- Publish Markdown versions of the documentation and an ``llms.txt`` index for language models. (:pr:`12590`)
+- Show how to save and restore a booster's configuration in Python and R. (:pr:`12968`)
+- Organize the Python and R examples in the accelerated failure time (AFT) tutorial into tabs. (:pr:`12393`)
+- Document the history and current capabilities of multi-output models. (:pr:`12482`)
+- Clarify when to adjust ``max_cached_hist_node`` and how ``fail_on_invalid_gpu_id`` handles invalid CUDA device IDs. (:pr:`12493`, :pr:`12739`)
+- Correct the description of scikit-learn's AUC behavior for single-class data. (:pr:`12725`)
+- Add links to four winning Kaggle solutions from the Playground Series and March Machine Learning Mania 2026. (:pr:`12474`, :pr:`12514`, :pr:`12728`)
+- Remove the Ray tutorial. (:pr:`12464`)
+- Update community links to point to GitHub Discussions and fix broken links in the documentation. (:pr:`12500`, :pr:`12665`, :pr:`12781`)
+- Correct parameter names and typos in the documentation, demos, and code comments. (:pr:`12512`, :pr:`12516`, :pr:`12524`, :pr:`12556`, :pr:`12605`, :pr:`12707`, :pr:`12941`)
 
 ******************
 CI and Maintenance
@@ -345,6 +334,8 @@ Core Refactoring
 Build and Release Engineering
 =============================
 
+- Update CONTRIBUTORS.md
+- Include the 3.4.1 release notes (#12469) in the main documentation. (:pr:`12470`)
 - Bump version to 3.5.0 dev. (#12407)
 - Cleanup release scripts (#12410)
 - Update dmlc-core submodule to fix -msse2 warning on arm64 (#12568)
