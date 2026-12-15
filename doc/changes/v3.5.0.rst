@@ -213,30 +213,45 @@ Plotting
 Training and Scikit-learn Estimators
 ====================================
 
-- Make `sklearn._SklObjWProto` runtime checkable (#12454)
-- Fix `XGBClassifier.predict_proba` for `binary:logitraw`. (#12472)
-- Fix XGBClassifier refit after class-count changes (#12541)
-- fix: tolerate non-finite metric strings from the native library (#12583)
-- Honor shuffle in stratified cross-validation (#12691)
-- [python] Use the best iteration in XGBRanker.score. (#12746)
-- [python] Support multiple custom metrics in sklearn estimators (#12720)
-- [python] Allow ":" in evaluation and custom metric names (#12750)
-- [python] Reject whitespace in evaluation and custom metric names (#12754)
-- Keep query weights in ranking cross-validation folds (#12756)
-- [python] Keep full precision for custom metric values (#12758)
-- [python] Skip the global config round trip when an sklearn model has no verbosity (#12761)
-- [python] Pass eval_metric lists to the booster in set_params (#12773)
-- [python] Apply LearningRateScheduler rates to the tree of the same round (#12791)
-- [python] Keep the first iteration when an sklearn iteration_range ends at 0 (#12790)
-- [python] Don't crash xgboost.cv when a callback other than early stopping stops training (#12795)
-- [python] Pass named feature constraints to the booster in set_params (#12789)
-- [python] Drop the previous fit's ``evals_result_`` when a refit has no ``eval_set`` (:pr:`12801`)
-- [python] Reject a negative early_stopping_rounds (#12804)
-- [python] Dedupe training callbacks by identity so an unhashable callback works (#12814)
-- [python] Handle automatic thread counts in custom ranking metrics. (#12900)
-- Unify the Python softmax definitions. (#12970)
+Evaluation Metrics
+------------------
 
+- Scikit-learn estimators now accept a mix of built-in metrics and custom callables in
+  ``eval_metric``. Built-in metrics run first, followed by callables in the supplied order.
+  Early stopping uses the last metric. (:pr:`12720`)
+- Allow colons and reject whitespace in evaluation dataset names and custom metric
+  names. (:pr:`12750`, :pr:`12754`)
+- Preserve the full precision of custom metric values and handle NaN values reported
+  by the native library on Windows. (:pr:`12758`, :pr:`12583`)
+- Support automatic thread counts for custom ranking metrics. (:pr:`12900`)
 
+Callbacks and Cross-Validation
+------------------------------
+
+- ``LearningRateScheduler`` now applies each learning rate to the current boosting round.
+  Previously, it took effect one round later. (:pr:`12791`)
+- Reject negative values of ``early_stopping_rounds``. (:pr:`12804`)
+- Support unhashable callbacks and run each callback object only once per event. (:pr:`12814`)
+- ``xgboost.cv()`` now honors ``shuffle`` for stratified folds and preserves per-query
+  weights in ranking folds. (:pr:`12691`, :pr:`12756`)
+- Return results for all completed rounds when a custom callback stops
+  ``xgboost.cv()`` without recording a best iteration. (:pr:`12795`)
+
+Scikit-learn Estimators
+-----------------------
+
+- ``XGBClassifier`` now rejects refits with a different number of classes and preserves
+  the fitted model. Refitting an estimator without an ``eval_set`` clears the previous
+  evaluation history. (:pr:`12541`, :pr:`12801`)
+- Fix ``XGBClassifier.predict_proba()`` for ``binary:logitraw`` by converting raw margins
+  to probabilities. (:pr:`12472`)
+- Use the best iteration from early stopping in ``XGBRanker.score()``. (:pr:`12746`)
+- Preserve the requested starting iteration when ``iteration_range`` ends at zero. (:pr:`12790`)
+- Forward lists of evaluation metrics and constraints specified by feature name to
+  the fitted booster in ``set_params()``. (:pr:`12773`, :pr:`12789`)
+- Skip saving and restoring the global configuration when ``verbosity`` is unset. (:pr:`12761`)
+- Enable runtime checks for custom objectives that accept sample weights. (:pr:`12454`)
+- Share the softmax implementation across Python interfaces. (:pr:`12970`)
 
 Dask
 ====
