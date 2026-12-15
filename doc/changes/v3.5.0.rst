@@ -1,5 +1,5 @@
 ####################
-3.5.0 (Dec 16, 2026)
+3.5.0 (Dec 18, 2026)
 ####################
 
 XGBoost 3.5 introduces new regression objectives and improves the numerical stability of existing objectives. This release also improves training performance and reduces GPU memory usage. For categorical features, one-hot splits are now the default. The release notes cover the major changes and optimizations before turning to package-specific updates.
