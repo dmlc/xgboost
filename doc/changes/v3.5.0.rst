@@ -2,16 +2,6 @@
 3.5.0 (Dec 16, 2026)
 ####################
 
-***********************************
-Vector Leaf and Multi-output Models
-***********************************
-
-- [mt] Replace the custom grad reduction with random projection. (#12736)
-- Implement CUDA split evaluation for scalar and vector leaves (#12933)
-- Align the CUDA evaluator storage to the vector leaf implementation. (#12925)
-- [opt] Optimize CPU vector histogram training (#12748)
-- [GPU] Parallelize split finalization across targets (#12945)
-
 ******************************
 Changes to Objective Functions
 ******************************
@@ -44,12 +34,18 @@ XGBoost 3.5 features some objective-specific optimizations to improve the interc
 - Restrict ``scale_pos_weight`` to logistic objectives and compute the exact reweighted intercept. (#12549)
 - Prevent non-positive intercepts from producing infinite or NaN prediction margins in Tweedie, Poisson, and Cox regression. (#12848, #12864)
 
+
+********
+Features
+********
+
+- This release removed the experimental custom API for defining split gradient, and replace the API with a built-in random projection method. Users can specify the ratio using the new ``multi_projection_ratio`` parameter. (#12736)
+- Starting with 3.5.0, the OpenMP support on macOS has been replaced by a custom threadpool to provide parallel CPU algorithms. (#12715, #12928, #12954) We used to require users to install ``libomp`` from third-party repositories (like homebrew), which caused various compatibility issues.
+
 **************
 Other Features
 **************
 
-- Make threadpool an alternative to OpenMP. (#12715)
-- Replace OpenMP with threadpool for macos (#12954)
 - [CI] Add sm_70 to binary wheels (#12711)
 - Allow Booster slices whose stop does not line up with the step (#12802)
 - [cat] Use uint8 for backing storage of strings. (#12870)
@@ -61,6 +57,10 @@ Optimizations
 Tree Training
 =============
 
+- Implement CUDA split evaluation for scalar and vector leaves (#12933)
+- Align the CUDA evaluator storage to the vector leaf implementation. (#12925)
+- [opt] Optimize CPU vector histogram training (#12748)
+- [GPU] Parallelize split finalization across targets (#12945)
 - Unify and optimize the histogram kernels. (#12630)
 - Use batched histogram build API for single target updater. (#12635)
 - Avoid repeated CPU histogram buffer reallocations (#12677)
@@ -116,7 +116,6 @@ Memory, Threading, and Ranking
 - Optimize eight-bit compressed iterator reads (#12747)
 - Detect CPU cache sizes on Apple Silicon (#12452)
 - Push a batch with no more threads than rows (#12816)
-- Small optimizations for the thread pool (#12928)
 - Avoid resizing the OpenMP thread pool. (#12978)
 - Avoid redundant sort in the MAP objective. (#12633)
 
