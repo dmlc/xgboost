@@ -149,6 +149,7 @@ Bug Fixes
 Breaking Changes and Deprecations
 *********************************
 
+- Requesting approximate feature interactions now raises an error. The approximation always returned zeros off the diagonal. Use exact interactions instead. (:pr:`12873`)
 - Use one-hot encoding by default for categorical splits, which is more consistent and generally has better accuracy. Set ``max_cat_to_onehot=4`` to restore the previous behavior. (#12587)
 - Remove federated learning plugin, which was excluded from Python binary wheels in 3.4.(#12413)
 - Deprecate the RMM plugin. Users are encouraged to use the global CUDA asynchronous memory pool with the ``use_cuda_async_pool`` parameter. (#12415)
