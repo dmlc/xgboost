@@ -82,12 +82,14 @@ Tree Training
 - [GPU] Finalise row positions in two passes. (#12797)
 - Sort only partition-based categorical histogram segments on GPU (#12723)
 - [GPU] Step the histogram entries in full and partial tiles. (#12818)
-- [GPU] Size the histogram cache by histogram width (#12957)
+
 - [GPU] Compute interaction constraints during split evaluation (#12960)
-- Reuse parent histogram buffer for CUDA updaters. (#12962)
+
 - Partition GPU histogram rows directly from expand entries (#12966)
 - Optimized a sort in the MAP objective away. (#12633)
 - Improved CPU cache sizes detection on Apple Silicon (#12452)
+
+
 
 Prediction and SHAP
 ===================
@@ -114,6 +116,7 @@ Memory, Threading, and Ranking
 ==============================
 
 - A potential reduction in GPU memory usage with categorical features. The size of histogram bin index now adapts to the number of categories for each feature, instead of using a global maximum number of bins. (#12937, 12747)
+- The GPU updater now enjoys using lesser GPU memory with higher performance thanks to optimizations for the histogram cache. (#12962, #12957)
 - We optimized the GPU external memory training by better batch balancing and by introducing an internal memory pool. (#12586, #12670)
 - Prevent the OpenMP team size from being changed by the inputs. (#12792, #12803, #12867, #12852, #12816, #12978)
 
