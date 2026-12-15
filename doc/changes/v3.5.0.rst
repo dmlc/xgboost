@@ -268,29 +268,9 @@ CI and Maintenance
 Kernel Dispatch
 ===============
 
-- Add typed device kernel dispatch and split the hinge objective (#12411)
-- Split pseudo-Huber objective CPU and CUDA kernels (#12422)
-- Split Poisson and Tweedie objective kernels (#12425)
-- Split gamma and squared log objective kernels (#12427)
-- Split squared error and logistic objective kernels (#12430)
-- Split multiclass and absolute-error objective kernels (#12435)
-- Split AFT and expectile objective kernels (#12447)
-- Begin converting metrics to the kernel abstraction (#12558)
-- Convert MAE and MAPE to the kernel abstraction (#12563)
-- Convert log loss and pseudo-Huber metrics to kernel abstraction (#12573)
-- Convert leaf prediction to the kernel abstraction (#12579)
-- Convert error and Poisson metrics to kernel abstraction (#12577)
-- Convert interaction prediction to the kernel abstraction (#12585)
-- Convert gamma, Tweedie, and normal metrics to kernel abstraction (#12584)
-- Convert contribution prediction to the kernel abstraction (#12588)
-- Convert quantile, expectile, and multiclass metrics to the kernel abstraction (#12589)
-- Convert leaf-id prediction to the kernel abstraction (#12593)
-- Convert survival, Cox, and AMS metrics to the kernel abstraction (#12594)
-- Move prediction initialization to free functions and kernel dispatch (#12600)
-- Convert cached ranking metrics to kernel abstraction (#12607)
-- Convert inplace prediction to kernel dispatch (#12620)
-- Convert AUC and AUCPR metrics to kernel abstraction (#12624)
-- Convert batch prediction to kernel dispatch (#12628)
+- Introduce a typed kernel dispatcher that selects the implementation for the configured device and falls back to the CPU when needed. Separate CPU and CUDA kernels for training objectives. (:pr:`12411`, :pr:`12422`, :pr:`12425`, :pr:`12427`, :pr:`12430`, :pr:`12435`, :pr:`12447`)
+- Migrate regression, classification, ranking, and survival metrics to the new dispatcher. (:pr:`12558`, :pr:`12563`, :pr:`12573`, :pr:`12577`, :pr:`12584`, :pr:`12589`, :pr:`12594`, :pr:`12607`, :pr:`12624`)
+- Use the same dispatcher for prediction initialization, batch and in-place prediction, leaf indices, and SHAP contributions and interactions. (:pr:`12579`, :pr:`12585`, :pr:`12588`, :pr:`12593`, :pr:`12600`, :pr:`12620`, :pr:`12628`)
 - Migrate the existing SYCL implementations of hinge, multiclass, and quantile objectives to the new kernel dispatch infrastructure. (:pr:`12662`, :pr:`12749`, :pr:`12891`)
 
 Core Refactoring
