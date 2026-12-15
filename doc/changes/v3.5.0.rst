@@ -227,9 +227,7 @@ Training and Scikit-learn Estimators
 Packaging
 =========
 
-- Remove the unneeded `XGBOOST_USE_SYSTEM_LIBXGBOOST` option. (#12439)
-- [python] drop unnecessary 'setuptools' uses (#12894)
-- Add Python 3.15 to pyproject. (#12947)
+- Update Python 3.15 package metadata and simplify packaging following the migration to ``scikit-build-core`` in 3.4. (#12439, #12894, #12947)
 
 Dask
 ====
