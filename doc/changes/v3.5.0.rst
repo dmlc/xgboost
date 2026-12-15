@@ -241,10 +241,9 @@ R Package
 *********
 
 - The R package now shares the C++ core's CMake build system, replacing Autotools. On Linux, set ``XGBOOST_USE_CUDA=ON`` when running ``R CMD INSTALL`` to enable GPU support. (:pr:`12416`, :pr:`12489`, :pr:`12936`)
-- [R] Warn about ignored arguments in `predict.xgboost` (#12616)
-- [R] Use original row indices for stratified cross-validation (#12906)
-- [R] Fix verbose early stopping best iteration output (#12646)
-- [R] Raise an error in xgb.cv when there are fewer rows than folds (#12865)
+- ``predict.xgboost()`` now warns when it ignores arguments passed through ``...``. (:pr:`12616`)
+- ``xgb.cv()`` now uses the original row indices to create stratified folds and raises an error when the requested number of folds exceeds the number of rows. (:pr:`12906`, :pr:`12865`)
+- The verbose early stopping message now reports the best iteration and its evaluation metrics. Previously, it reported the iteration at which training stopped. (:pr:`12646`)
 
 ************
 JVM Packages
