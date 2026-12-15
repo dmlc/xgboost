@@ -11,6 +11,7 @@
 
 #include "../../../src/common/kernel.h"                 // for GetKernelRegistry
 #include "../../../src/objective/absolute_error_obj.h"  // for AbsoluteErrorGradientKernel
+#include "../../../src/objective/pseudohuber_obj.h"     // for PseudoHuberGradientKernel
 #include "../helpers.h"
 #include "../objective/test_regression_obj.h"
 
@@ -106,6 +107,13 @@ TEST(SyclObjective, DeclareUnifiedTest(PseudoHuber)) {
   Context ctx;
   ctx.UpdateAllowUnknown(Args{{"device", "sycl"}});
   TestPseudoHuber(&ctx);
+}
+
+TEST(SyclObjective, PseudoHuberKernelRegistration) {
+  for (auto device : {DeviceOrd::kSyclDefault}) {
+    EXPECT_NE(common::GetKernelRegistry<obj::PseudoHuberGradientKernel>().Find(device), nullptr)
+        << device;
+  }
 }
 
 TEST(SyclObjective, CPUvsSycl) {
