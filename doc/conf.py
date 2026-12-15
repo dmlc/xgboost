@@ -266,6 +266,14 @@ extensions = [
 
 sphinx_tabs_valid_builders = ["html", "doctest"]
 
+# The sphinx-llm Markdown writer skips these nodes. Keep warnings for other node types.
+llms_txt_suppress_unknown_node_warnings = [
+    "abbreviation",
+    "caption",
+    "classifier",
+    "toctree",
+]
+
 # We need the real XGBoost library for running tests.
 doctest_global_setup = """
 import os
