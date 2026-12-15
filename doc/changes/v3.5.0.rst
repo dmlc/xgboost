@@ -157,65 +157,33 @@ Documentation and Demos
 Maintenance
 ***********
 
-Kernel Dispatch
-===============
-
-- Introduce a typed kernel dispatcher that selects the implementation for the configured device and falls back to the CPU when needed. Separate CPU and CUDA kernels for training objectives. (:pr:`12411`, :pr:`12422`, :pr:`12425`, :pr:`12427`, :pr:`12430`, :pr:`12435`, :pr:`12447`)
-- Migrate regression, classification, ranking, and survival metrics to the new dispatcher. (:pr:`12558`, :pr:`12563`, :pr:`12573`, :pr:`12577`, :pr:`12584`, :pr:`12589`, :pr:`12594`, :pr:`12607`, :pr:`12624`)
-- Use the same dispatcher for prediction initialization, batch and in-place prediction, leaf indices, and SHAP contributions and interactions. (:pr:`12579`, :pr:`12585`, :pr:`12588`, :pr:`12593`, :pr:`12600`, :pr:`12620`, :pr:`12628`)
-- Migrate the existing SYCL implementations of hinge, multiclass, and quantile objectives to the new kernel dispatch infrastructure. (:pr:`12662`, :pr:`12749`, :pr:`12891`)
-
-Core Refactoring
-================
-
-- Move the prediction cache into ``GBTree`` and remove obsolete predictor initialization and ``ntree_limit`` compatibility code. Training continuation might have increased GPU memory usage in some cases as we now honor the ``device`` unconditionally (:pr:`12403`, :pr:`12414`, :pr:`12634`)
-- Configure the learner in batches, track which parameters it uses, and separate configuration inputs from model state. (:pr:`12432`, :pr:`12436`, :pr:`12443`, :pr:`12745`)
-- Share leaf weight and gain calculations across tree methods and devices. (:pr:`12788`)
-- Centralize the selection of child nodes for further splitting and simplify the CPU row partitioner and GPU tree updaters. (:pr:`12965`, :pr:`12904`, :pr:`12969`)
-- Introduce a shared parallel reduction for CPU computations in objectives, metrics, and statistics. (:pr:`12678`)
-
-Build and Release Engineering
-=============================
-
-- Update CUDA code for RAPIDS 26.08, replace Thrust tuples with ``cuda::std::tuple``, and migrate away from deprecated CCCL APIs. (:pr:`12521`, :pr:`12560`, :pr:`12666`)
-- Fix compiler warnings with Clang and on ARM64, and include the required C++ header for ``std::terminate``. (:pr:`12959`, :pr:`12568`, :pr:`12638`)
-- Pass ``-static-libstdc++`` to the linker in MinGW builds. (:pr:`12734`)
-- Prepare for 3.5.0, clean up release scripts, and incorporate the 3.4.1 release notes (:pr:`12469`). (:pr:`12407`, :pr:`12410`, :pr:`12470`)
-
-Tests and Linting
-=================
-
-- Improve Python test isolation by restoring the ``DMatrix`` constructor after failures, running subprocesses with the active Python interpreter, and disabling the Dask dashboard in tests. (:pr:`12398`, :pr:`12450`, :pr:`12491`, :pr:`12498`)
-- Run Modin tests when Modin is available and skip external memory demo tests when ``loky`` is unavailable. (:pr:`12597`, :pr:`12755`)
-- Update categorical tests for Polars 2.0 and honor integer category types in generated test data. (:pr:`12663`, :pr:`12776`)
-- Speed up Python tests for categorical recoding, data iterators, and NCCL loading. (:pr:`12684`, :pr:`12698`)
-- Configure GoogleTest independently of ``dmlc-core``, remove ``USE_DMLC_GTEST``, and fix C++ test include paths. (:pr:`12494`, :pr:`12562`)
-- Fix an out-of-bounds read in the row partitioner test and expand GPU histogram tests to cover large and wide datasets. (:pr:`12637`, :pr:`12647`)
-- Linter integration improvements and fixes, in addition to formatting changes. (:pr:`12535`, :pr:`12488`, :pr:`12528`, :pr:`12539`)
+- Introduce a typed kernel dispatcher with CPU fallback and separate CPU and CUDA kernels for training objectives. (:pr:`12411`, :pr:`12422`, :pr:`12425`, :pr:`12427`, :pr:`12430`, :pr:`12435`, :pr:`12447`)
+- Use the dispatcher for evaluation metrics, prediction, and SHAP computations. (:pr:`12558`, :pr:`12563`, :pr:`12573`, :pr:`12577`, :pr:`12584`, :pr:`12589`, :pr:`12594`, :pr:`12607`, :pr:`12624`, :pr:`12579`, :pr:`12585`, :pr:`12588`, :pr:`12593`, :pr:`12600`, :pr:`12620`, :pr:`12628`)
+- Migrate the existing SYCL implementations of hinge, multiclass, and quantile objectives to the dispatcher. (:pr:`12662`, :pr:`12749`, :pr:`12891`)
+- Move the prediction cache into ``GBTree`` and remove obsolete predictor code. Resuming training now always honors ``device``, which can increase GPU memory usage. (:pr:`12403`, :pr:`12414`, :pr:`12634`)
+- Simplify learner configuration and separate input parameters from model state. (:pr:`12432`, :pr:`12436`, :pr:`12443`, :pr:`12745`)
+- Share leaf weight and gain calculations across tree methods and centralize the selection of nodes for further splitting. (:pr:`12788`, :pr:`12965`, :pr:`12904`, :pr:`12969`)
+- Share CPU parallel reduction code across objectives, metrics, and statistics. (:pr:`12678`)
+- Update CUDA code for RAPIDS 26.08 and replace deprecated CCCL APIs. (:pr:`12521`, :pr:`12560`, :pr:`12666`)
+- Fix compiler warnings and missing headers, and correct MinGW linker flags. (:pr:`12959`, :pr:`12568`, :pr:`12638`, :pr:`12734`)
+- Clean up release scripts, prepare for 3.5.0, and include the 3.4.1 release notes. (:pr:`12469`, :pr:`12407`, :pr:`12410`, :pr:`12470`)
+- Improve Python test isolation and handling of optional dependencies. (:pr:`12398`, :pr:`12450`, :pr:`12491`, :pr:`12498`, :pr:`12597`, :pr:`12755`)
+- Update categorical tests for Polars 2.0 and speed up tests for category recoding, data iterators, and NCCL loading. (:pr:`12663`, :pr:`12776`, :pr:`12684`, :pr:`12698`)
+- Decouple GoogleTest from ``dmlc-core``, fix the row partitioner test, and expand GPU histogram test coverage. (:pr:`12494`, :pr:`12562`, :pr:`12637`, :pr:`12647`)
+- Improve linter integration and update code formatting. (:pr:`12535`, :pr:`12488`, :pr:`12528`, :pr:`12539`)
 
 **********************
 Continuous Integration
 **********************
 
-Workflows and Test Coverage
-===========================
-
-- Update GitHub Actions dependencies, including the Homebrew, Python setup, and FreeBSD VM actions. (:pr:`12408`, :pr:`12438`, :pr:`12475`, :pr:`12499`, :pr:`12522`, :pr:`12544`, :pr:`12569`, :pr:`12592`, :pr:`12631`, :pr:`12657`, :pr:`12719`, :pr:`12751`, :pr:`12860`, :pr:`12890`, :pr:`12991`)
-- Run the macOS Python suite on Apple Silicon, keep basic tests on Intel Macs, and migrate jobs from the macOS 14 runner to macOS 15. (:pr:`12591`, :pr:`12682`, :pr:`12774`)
-- Add sm_70 to binary wheels (:pr:`12711`)
-- Pin the C++ test compiler version and restore warnings as errors. (:pr:`12467`, :pr:`12483`)
-- Handle the Python's ``build`` package. (:pr:`12517`, :pr:`12811`)
-- Install ``sphinx-llm`` for the documentation tests. (:pr:`12595`)
+- Update GitHub Actions dependencies. (:pr:`12408`, :pr:`12438`, :pr:`12475`, :pr:`12499`, :pr:`12522`, :pr:`12544`, :pr:`12569`, :pr:`12592`, :pr:`12631`, :pr:`12657`, :pr:`12719`, :pr:`12751`, :pr:`12860`, :pr:`12890`, :pr:`12991`)
+- Move macOS jobs to macOS 15, run the full Python suite on Apple Silicon and basic tests on Intel Macs, and improve build caching. (:pr:`12591`, :pr:`12682`, :pr:`12774`, :pr:`12669`, :pr:`12700`, :pr:`12706`)
+- Include ``sm_70`` in binary wheels and reuse the audited CUDA wheel for WheelNext conversion. (:pr:`12711`, :pr:`12686`)
+- Pin the C++ test compiler version and treat warnings as errors again. (:pr:`12467`, :pr:`12483`)
+- Update the Python ``build`` package and install ``sphinx-llm`` for documentation tests. (:pr:`12517`, :pr:`12811`, :pr:`12595`)
 - Fix the nightly CCCL build and retire the nightly RMM test. (:pr:`12492`, :pr:`12916`)
-
-CI Optimizations
-================
-
-- Reuse CUDA compiler caches across main and pull request builds, including SM75 builds for Windows and the JVM packages. Cache CuPy initialization for GPU tests. (:pr:`12685`, :pr:`12699`, :pr:`12705`, :pr:`12757`, :pr:`12668`)
-- Cache the Windows Conda test environment in S3 with zstd compression and run the Windows CPU and GPU test suites in parallel. (:pr:`12683`, :pr:`12708`, :pr:`12704`)
-- Move Debian R compiler caches to S3, save R and sanitizer compiler caches only on master, and reuse the checked R package for linting. (:pr:`12692`, :pr:`12710`, :pr:`12701`, :pr:`12694`)
-- Fix macOS test jobs and improve compiler cache reuse for source distribution builds. (:pr:`12669`, :pr:`12700`, :pr:`12706`)
-- Reuse audited CUDA wheel for WheelNext conversion (:pr:`12686`)
-- Share one SYCL build between the C++ and Python tests. (:pr:`12695`)
-- Build JVM documentation without the native CUDA library. (:pr:`12693`)
-- Skip JVM deployment jobs on pull requests. (:pr:`12696`)
+- Share CUDA compiler caches across builds and cache CuPy initialization for GPU tests. (:pr:`12685`, :pr:`12699`, :pr:`12705`, :pr:`12757`, :pr:`12668`)
+- Cache the Windows Conda environment in S3 and run CPU and GPU tests in parallel. (:pr:`12683`, :pr:`12708`, :pr:`12704`)
+- Improve compiler caching for R and sanitizer builds and reuse the checked R package for linting. (:pr:`12692`, :pr:`12710`, :pr:`12701`, :pr:`12694`)
+- Share one SYCL build between C++ and Python tests. (:pr:`12695`)
+- Build JVM documentation without the native CUDA library and skip JVM deployment jobs on pull requests. (:pr:`12693`, :pr:`12696`)
