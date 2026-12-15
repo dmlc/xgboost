@@ -42,7 +42,7 @@ Features
 This section provides a cursory overview for feature changes in the 3.5 release.
 
 - This release removed the experimental custom API for defining split gradient, and replace the API with a built-in random projection method. Users can specify the ratio using the new ``multi_projection_ratio`` parameter. (#12736)
-- Starting with 3.5.0, the OpenMP support on macOS has been replaced by a custom threadpool to provide parallel CPU algorithms. (#12715, #12928, #12954) We used to require users to install ``libomp`` from third-party repositories (like homebrew), which caused various compatibility issues.
+- Starting with 3.5.0, the OpenMP support on macOS has been replaced by a custom threadpool to provide parallel CPU algorithms. (#12715, #12928, #12954, #12679, #12688, #12687) We used to require users to install ``libomp`` from third-party repositories (like homebrew), which caused various compatibility issues.
 - Starting with 3.5, training enforces feature interaction constraints along the entire path from the root. A path can use multiple distinct features only if at least one interaction group contains them all. See :doc:`/tutorials/feature_interaction_constraint` for detailed description (#12896). In addition, we fixed a few edge case, including changes parameters between iterations, and training with wide datasets (#12716, #12883).
 - Improve Booster slicing to a stop index doesn't line up with the slice step. (#12802)
 
@@ -291,13 +291,7 @@ Core Refactoring
 - Unify cuda evaluate kernels (#12893)
 - Small cleanups for GPU updaters. (#12969)
 - Define a parallel reduction for CPU. (#12678)
-- Implement worker handle for parallel loop. (#12687)
-- Replace omp functions in histogram updater. (#12688)
-- Avoid calling OMP functions directly. (#12679)
-- Cap OpenMP loop threads at the loop size (#12792)
-- Cap OpenMP threads at the block count in ParallelFor2d (#12803)
-- Revert "Cap OpenMP threads at the block count in ParallelFor2d (#12803)" (#12867)
-- Revert "Cap OpenMP loop threads at the loop size (#12792)" (#12852)
+- Investigate OpenMP scaling limit when input is small. (#12792, #12803, #12867, #12852)
 
 Build and Release Engineering
 =============================
