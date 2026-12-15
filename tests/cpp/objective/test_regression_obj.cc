@@ -69,29 +69,9 @@ void TestLinearRegressionGPair(const Context* ctx) {
   ASSERT_NO_THROW({ [[maybe_unused]] auto _ = obj->DefaultEvalMetric(); });
 }
 
-void TestSquaredLog(const Context* ctx) {
-  std::string obj_name = "reg:squaredlogerror";
-  std::vector<std::pair<std::string, std::string>> args;
-
-  std::unique_ptr<ObjFunction> obj{ObjFunction::Create(obj_name, ctx)};
-  obj->Configure(args);
-  CheckConfigReload(obj, obj_name);
-  // clang-format off
-  CheckObjFunction(obj,
-                   {0.1f, 0.2f, 0.4f, 0.8f, 1.6f},  // pred
-                   {1.0f, 1.0f, 1.0f, 1.0f, 1.0f},  // labels
-                   {1.0f, 1.0f, 1.0f, 1.0f, 1.0f},  // weights
-                   {-0.5435f, -0.4257f, -0.25475f, -0.05855f, 0.1009f},
-                   { 1.3205f,  1.0492f,  0.69215f,  0.34115f, 0.1091f});
-  CheckObjFunction(obj,
-                   {0.1f, 0.2f, 0.4f, 0.8f, 1.6f},  // pred
-                   {1.0f, 1.0f, 1.0f, 1.0f, 1.0f},  // labels
-                   {},                              // empty weights
-                   {-0.5435f, -0.4257f, -0.25475f, -0.05855f, 0.1009f},
-                   { 1.3205f,  1.0492f,  0.69215f,  0.34115f, 0.1091f});
-  // clang-format on
-  ASSERT_EQ(obj->DefaultEvalMetric(), std::string{"rmsle"});
-
+namespace {
+void CheckSquaredLogIntercept(ObjFunction const* obj) {
+  auto ctx = obj->Ctx();
   MetaInfo info;
   info.num_row_ = 3;
   info.labels =
@@ -113,6 +93,52 @@ void TestSquaredLog(const Context* ctx) {
   info.weights_.HostVector().clear();
   obj->InitEstimation(info, &base_score);
   ASSERT_EQ(base_score(0), std::numeric_limits<float>::max());
+
+  info.labels.HostView()(0, 0) = -1.0f;
+  ASSERT_THAT([&] { obj->InitEstimation(info, &base_score); },
+              GMockThrow("label must be greater than -1"));
+}
+}  // namespace
+
+void TestSquaredLog(const Context* ctx) {
+  auto make_obj = [ctx](std::string const& name) {
+    std::unique_ptr<ObjFunction> obj{ObjFunction::Create(name, ctx)};
+    obj->Configure({});
+    CheckConfigReload(obj, name);
+    EXPECT_STREQ(obj->DefaultEvalMetric(), "rmsle");
+    CheckSquaredLogIntercept(obj.get());
+    return obj;
+  };
+
+  auto legacy = make_obj("reg:squaredlogerror");
+  ASSERT_FALSE(legacy->Task().const_hess);
+  std::vector<float> preds{0.1f, 0.2f, 0.4f, 0.8f, 1.6f};
+  std::vector<float> ones(5, 1.0f);
+  std::vector<float> grad{-0.5435f, -0.4257f, -0.25475f, -0.05855f, 0.1009f};
+  std::vector<float> hess{1.3205f, 1.0492f, 0.69215f, 0.34115f, 0.1091f};
+  CheckObjFunction(legacy, preds, ones, ones, grad, hess);
+  CheckObjFunction(legacy, preds, ones, {}, grad, hess);
+
+  auto obj = make_obj("reg:squaredlog1perror");
+  ASSERT_TRUE(obj->Task().const_hess);
+  auto log2 = std::log(2.0f);
+  CheckObjFunction(obj, {-2, 0}, {-0.5f, 1}, {}, {-2 + log2, -log2}, {1, 1});
+  CheckObjFunction(obj, {-2, 0}, {-0.5f, 1}, {2, 3}, {2 * (-2 + log2), -3 * log2}, {2, 3});
+  ASSERT_THAT([&] { CheckObjFunction(obj, {0}, {-1}, {}, {0}, {0}); },
+              GMockThrow("label must be greater than -1"));
+  ASSERT_THAT([&] { CheckProbaToMargin(obj, -1, 0); },
+              GMockThrow("base_score must be greater than -1"));
+
+  linalg::Vector<float> score{{-0.5f}, {1}, ctx->Device()};
+  obj->ProbToMargin(&score);
+  ASSERT_NEAR(score(0), -log2, kRtEps);
+  obj->PredTransform(score.Data(), {1, 1});
+  ASSERT_NEAR(score(0), -0.5f, kRtEps);
+
+  HostDeviceVector<float> extreme{-100.0f, 100.0f};
+  obj->PredTransform(&extreme, {2, 1});
+  ASSERT_EQ(extreme.ConstHostVector()[0], std::nextafter(-1.0f, 0.0f));
+  ASSERT_EQ(extreme.ConstHostVector()[1], std::numeric_limits<float>::max());
 }
 
 void TestLogisticRegressionGPair(const Context* ctx) {
