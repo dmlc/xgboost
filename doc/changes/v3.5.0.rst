@@ -44,13 +44,12 @@ This section provides a cursory overview for feature changes in the 3.5 release.
 - This release removed the experimental custom API for defining split gradient, and replace the API with a built-in random projection method. Users can specify the ratio using the new ``multi_projection_ratio`` parameter. (#12736)
 - Starting with 3.5.0, the OpenMP support on macOS has been replaced by a custom threadpool to provide parallel CPU algorithms. (#12715, #12928, #12954) We used to require users to install ``libomp`` from third-party repositories (like homebrew), which caused various compatibility issues.
 - Starting with 3.5, training enforces feature interaction constraints along the entire path from the root. A path can use multiple distinct features only if at least one interaction group contains them all. See :doc:`/tutorials/feature_interaction_constraint` for detailed description (#12896). In addition, we fixed a few edge case, including changes parameters between iterations, and training with wide datasets (#12716, #12883).
+- Improve Booster slicing to a stop index doesn't line up with the slice step. (#12802)
 
 **************
 Other Features
 **************
 
-- [CI] Add sm_70 to binary wheels (#12711)
-- Allow Booster slices whose stop does not line up with the step (#12802)
 - [cat] Use uint8 for backing storage of strings. (#12870)
 
 *************
@@ -60,6 +59,7 @@ Optimizations
 Tree Training
 =============
 
+- [CI] Add sm_70 to binary wheels (#12711)
 - Implement CUDA split evaluation for scalar and vector leaves (#12933)
 - Align the CUDA evaluator storage to the vector leaf implementation. (#12925)
 - [opt] Optimize CPU vector histogram training (#12748)
