@@ -240,13 +240,11 @@ Dask
 R Package
 *********
 
-- [R] Replace autotools with CMake. (#12416)
-- gitignore CMake files in R package (#12489)
+- The R package now shares the C++ core's CMake build system, replacing Autotools. On Linux, set ``XGBOOST_USE_CUDA=ON`` when running ``R CMD INSTALL`` to enable GPU support. (:pr:`12416`, :pr:`12489`, :pr:`12936`)
 - [R] Warn about ignored arguments in `predict.xgboost` (#12616)
 - [R] Use original row indices for stratified cross-validation (#12906)
 - [R] Fix verbose early stopping best iteration output (#12646)
 - [R] Raise an error in xgb.cv when there are fewer rows than folds (#12865)
-- [R] Fix CMake unused flag warning. (#12936)
 
 ************
 JVM Packages
