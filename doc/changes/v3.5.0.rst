@@ -66,7 +66,7 @@ Bug Fixes
 - Fix build with RMM 26.10 and 26.12, including some workarounds for the updated memory pool. (:pr:`12658`, :pr:`12681`, :pr:`12721`, :pr:`12840`)
 - XGBoost can now handle really small floating point split gain. (:pr:`12876`)
 - Improved empty DMatrix handling in prediction and multi-target training. (:pr:`12732`, :pr:`12564`)
-- The ``base_weight`` in serialized models now represent weights before applying the learning rate (:pr:`12602`)
+- The ``base_weights`` in serialized models now represent weights before applying the learning rate (:pr:`12602`)
 - Fix Driver potentially skipping valid split candidates (:pr:`12604`)
 - Fix a race condition in GPU quantile sketching. (:pr:`12810`)
 - Prevent row offsets from overflowing during GPU in-place prediction on large inputs. (:pr:`12615`)
@@ -85,7 +85,7 @@ Breaking Changes and Deprecations
 - Use one-hot encoding by default for categorical splits, which is more consistent and generally has better accuracy. Set ``max_cat_to_onehot=4`` to restore the previous behavior. (:pr:`12587`)
 - Remove federated learning plugin, which was excluded from Python binary wheels in 3.4. (:pr:`12413`)
 - Deprecate the RMM plugin. Users are encouraged to use the global CUDA asynchronous memory pool with the ``use_cuda_async_pool`` parameter. (:pr:`12415`)
-- Deprecate the ``logitraw`` objective. Use ``binary:logistic`` with margin output instead. (:pr:`12477`)
+- Deprecate the ``binary:logitraw`` objective. Use ``binary:logistic`` with margin output instead. (:pr:`12477`)
 - Remove the deprecated feature weights from the :py:meth:`~xgboost.XGBRegressor.fit` method. (:pr:`12479`)
 - Drop support for the external memory CUDA cache compression. (:pr:`12580`)
 - Deprecation of ``reg:squaredlogerror`` in favor of ``reg:squaredlog1perror`` as mentioned in the objective changes. (:pr:`12986`)
@@ -117,7 +117,7 @@ The Dask interface now follows the scikit-learn interface more closely.
 
 - Accept array-like feature weights in ``DaskDMatrix`` and Dask estimators. (:pr:`12845`)
 - Preserve the specified objective in ``DaskXGBClassifier``, support :py:meth:`~xgboost.dask.DaskXGBClassifier.predict_proba` with ``multi:softmax``, and fix intermittent test failures. (:pr:`12952`, :pr:`12718`)
-- Remove the deprecated ``xgboost.scheduler_address`` configuration option. (:pr:`12480`)
+- Remove the deprecated ``xgboost.scheduler_address`` configuration option. Use the :py:class:`~xgboost.collective.Config` instead. (:pr:`12480`)
 
 We reduced Python overhead during import, data conversion, and training.
 
