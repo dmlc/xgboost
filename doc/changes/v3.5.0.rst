@@ -50,7 +50,7 @@ This section provides a cursory overview for feature changes in the 3.5 release.
 Optimizations
 *************
 
-Optimization was a major focus of XGBoost 3.5.
+Optimization was a major focus of XGBoost 3.5. This release speeds up CPU and GPU training for both scalar and vector leaf trees. GPU training can also use significantly less memory, especially with categorical features or deep trees. In addition, we reduced CPU prediction overhead and made SHAP values and interactions more efficient.
 
 - On both CPU and GPU, trees with scalar and vector leaves now share more of the split evaluation code, including the implementation of monotonic constraints. (:pr:`12784`, :pr:`12908`, :pr:`12921`, :pr:`12925`, :pr:`12933`, :pr:`12893`, :pr:`12945`, :pr:`12809`, :pr:`12920`)
 - The improvements span different grow policies and feature types. XGBoost can now identify terminal nodes earlier and avoid unnecessary split evaluations. (:pr:`12741`, :pr:`12743`, :pr:`12770`)
