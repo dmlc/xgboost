@@ -170,6 +170,7 @@ Python Package
 - Extend mypy coverage to more Python tests and demos, use pandas type stubs, and remove an obsolete type suppression. (:pr:`12412`, :pr:`12513`, :pr:`12613`, :pr:`12632`, :pr:`12783`, :pr:`12808`, :pr:`12838`, :pr:`12901`, :pr:`12905`, :pr:`12913`, :pr:`12918`, :pr:`12931`, :pr:`12935`)
 - Update Python 3.15 package metadata and simplify packaging following the migration to ``scikit-build-core`` in 3.4. (#12439, #12894, #12947)
 - Strengthen input validation and improve error messages for NumPy, Arrow, and Polars inputs, feature names and types, and metadata passed to ``DMatrix`` when using a data iterator. (:pr:`12636`, :pr:`12627`, :pr:`12786`, :pr:`12846`, :pr:`12785`, :pr:`12752`, :pr:`12902`)
+- Apply scheduled learning rates to the current boosting round, reject negative ``early_stopping_rounds``, and support unhashable callbacks. ``xgboost.cv()`` now honors ``shuffle`` for stratified folds, preserves ranking query weights, and returns all completed rounds when a callback stops training without recording a best iteration. (:pr:`12791`, :pr:`12804`, :pr:`12814`, :pr:`12691`, :pr:`12756`, :pr:`12795`)
 
 We have various small optimizations for the Python package.
 
@@ -177,6 +178,7 @@ We have various small optimizations for the Python package.
 - Avoid unnecessary floating-point copies of pandas integer columns and numeric ``Series`` used as metadata. Iterate over columns directly to avoid repeated name lookups. (:pr:`12762`, :pr:`12775`, :pr:`12815`)
 - Read feature metadata only once per boosting iteration during validation. (:pr:`12760`)
 - Reuse the NumPy and CuPy array interface wrapper class to reduce garbage collection overhead. (:pr:`12648`)
+
 
 Data, Prediction, and Plotting
 ==============================
@@ -206,18 +208,6 @@ Evaluation Metrics
 - Preserve the full precision of custom metric values and handle NaN values reported
   by the native library on Windows. (:pr:`12758`, :pr:`12583`)
 - Support automatic thread counts for custom ranking metrics. (:pr:`12900`)
-
-Callbacks and Cross-Validation
-------------------------------
-
-- ``LearningRateScheduler`` now applies each learning rate to the current boosting round.
-  Previously, it took effect one round later. (:pr:`12791`)
-- Reject negative values of ``early_stopping_rounds``. (:pr:`12804`)
-- Support unhashable callbacks and run each callback object only once per event. (:pr:`12814`)
-- ``xgboost.cv()`` now honors ``shuffle`` for stratified folds and preserves per-query
-  weights in ranking folds. (:pr:`12691`, :pr:`12756`)
-- Return results for all completed rounds when a custom callback stops
-  ``xgboost.cv()`` without recording a best iteration. (:pr:`12795`)
 
 Scikit-learn Estimators
 -----------------------
