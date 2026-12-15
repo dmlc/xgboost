@@ -31,7 +31,7 @@ Optimizations
 
 Optimization was a major focus of XGBoost 3.5. This release speeds up CPU and GPU training for both scalar and vector leaf trees. GPU training can also use significantly less memory, especially with categorical features or deep trees.
 
-- On both CPU and GPU, trees with scalar and vector leaves now share more of the code for evaluating splits and applying monotonic constraints. (:pr:`12784`, :pr:`12908`, :pr:`12921`, :pr:`12925`, :pr:`12933`, :pr:`12893`, :pr:`12945`, :pr:`12809`, :pr:`12920`)
+- On both CPU and GPU, trees with scalar and vector leaves now share more of the code for evaluating splits and are jointly optimized. (:pr:`12784`, :pr:`12908`, :pr:`12921`, :pr:`12925`, :pr:`12933`, :pr:`12893`, :pr:`12945`, :pr:`12809`, :pr:`12920`)
 - XGBoost can now identify terminal nodes earlier and skip unnecessary split evaluations. (:pr:`12741`, :pr:`12743`, :pr:`12770`)
 - We improved histogram construction and row partitioning on both CPU and GPU. (:pr:`12630`, :pr:`12635`, :pr:`12677`, :pr:`12748`, :pr:`12779`, :pr:`12742`, :pr:`12895`, :pr:`12782`, :pr:`12769`, :pr:`12797`, :pr:`12966`, :pr:`12767`)
 - GPU training also benefits from more efficient histogram kernels and better handling of categorical splits and feature interaction constraints. (:pr:`12753`, :pr:`12799`, :pr:`12818`, :pr:`12768`, :pr:`12723`, :pr:`12960`)
@@ -69,8 +69,8 @@ Bug Fixes
 - The ``base_weight`` in serialized models now represent weights before applying the learning rate (:pr:`12602`)
 - Fix Driver potentially skipping valid split candidates (:pr:`12604`)
 - Fix a race condition in GPU quantile sketching. (:pr:`12810`)
-- Prevent row offsets from overflowing during GPU in-place prediction on inputs with :math:`2^{32}` or more elements. (:pr:`12615`)
-- Synchronize the number of targets across distributed workers, including those with no training data. (:pr:`12564`)
+- Prevent row offsets from overflowing during GPU in-place prediction on large inputs. (:pr:`12615`)
+- Synchronize the number of targets across distributed workers to better handing empty workers. (:pr:`12564`)
 - Fix integer overflow for large split thresholds in model dumps and write negative infinity as ``-Infinity`` in JSON dumps. Correct the error message when the feature map and model disagree on a feature's type. (:pr:`12759`, :pr:`12618`, :pr:`12534`)
 - Evaluate ``ndcg``, ``map``, and ``pre`` over the full ranked list when no cutoff is specified. Apply query weights to ``ndcg`` and ``map`` even when a query has no relevant documents. (:pr:`12794`, :pr:`12833`)
 - Fix ``tweedie-nloglik`` at :math:`\rho = 1`. (:pr:`12849`)
