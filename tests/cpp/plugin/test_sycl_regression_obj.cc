@@ -9,9 +9,9 @@
 #pragma GCC diagnostic pop
 #include <xgboost/context.h>
 
-#include "../../../src/common/kernel.h"              // for GetKernelRegistry
+#include "../../../src/common/kernel.h"                 // for GetKernelRegistry
 #include "../../../src/objective/absolute_error_obj.h"  // for AbsoluteErrorGradientKernel
-#include "../../../src/objective/pseudohuber_obj.h"  // for PseudoHuberGradientKernel
+#include "../../../src/objective/pseudohuber_obj.h"     // for PseudoHuberGradientKernel
 #include "../helpers.h"
 #include "../objective/test_regression_obj.h"
 
