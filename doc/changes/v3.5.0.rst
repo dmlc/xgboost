@@ -50,33 +50,19 @@ This section provides a cursory overview for feature changes in the 3.5 release.
 Optimizations
 *************
 
-In this release, we have significant optimizations for both the scalar tree and vector leaf updaters, while unifying some of the implementations. The optimization covers both CPU and GPU and spans across different grow policies and feature types. Optimizations include better grow termination to improved kernel implementations and better hardware adaptation. In fact, optimizations contribute the majority part of changes in this release. We won't list them here, please try it out with your workflows. (#12908, #12921, #12893, #12933, #12925, #12945, #12630, #12635, #12782, #12770, #12767, #12769, #12797, #12799, #12723, #12818, #12768, #12753, #12960, #12677, #12748, #12741, #12779, #12966, #12742, #12743, #12895, #12452, :pr:`12784`, :pr:`12784`, :pr:`12809`, :pr:`12920`)
+Tree training was a major focus of XGBoost 3.5.
 
-Prediction and SHAP
-===================
-
-CPU-based prediction enjoys some nice performance improvements, especially for data with missing values:
-
-- Reduce CPU prediction overhead by skipping tree layout conversion for small batches, preallocating storage for tree views, and simplifying tree traversal. MSVC builds also inline missing-value checks. (:pr:`12614`, :pr:`12807`, :pr:`12610`, :pr:`12622`)
-- When predicting on a ``QuantileDMatrix`` with missing values, the CPU predictor now scans each row once instead of looking up each feature separately. (:pr:`12847`)
-- Process elementwise prediction transforms in blocks and use fewer CPU threads for small batches of multiclass predictions. (:pr:`12819`, :pr:`12821`)
-
-We improved the accuracy and performance of ``QuadratureTreeSHAP`` on CPU and GPU.
-
-- We now apply eight-point Gauss–Legendre quadrature directly on :math:`[0, 1]`. Up to floating-point rounding, the rule is exact for paths with up to 16 distinct features, compared with 8 previously. (:pr:`12659`)
-- Both implementations now track repeated splits as they traverse a tree. Listing the potential interaction partners for a split now takes :math:`O(D)` instead of :math:`O(D^2)` time for a path of depth :math:`D`. (:pr:`12661`, :pr:`12653`)
-- On CPU, we precompute child-to-parent cover ratios, cache interaction factors for each distinct feature on the path, and apply quadrature weights when returning from each child. We accumulate SHAP values only for features used by each tree. (:pr:`12660`, :pr:`12661`, :pr:`12650`, :pr:`12823`)
-- On GPU, we parallelize the final calculation of the interaction matrix and skip features unused by the model. Threads read path probabilities directly, and a final batch of fewer than four rows no longer requires a separate kernel launch. (:pr:`12654`, :pr:`12825`, :pr:`12652`, :pr:`12655`)
-
-Memory, Threading, and Ranking
-==============================
-
-- A potential reduction in GPU memory usage with categorical features. The size of histogram bin index now adapts to the number of categories for each feature, instead of using a global maximum number of bins. (#12937, 12747)
-- The GPU updater now enjoys using lesser GPU memory with higher performance thanks to optimizations for the histogram cache. (#12962, #12957, #12778)
-- We optimized the GPU external memory training by better batch balancing and by introducing an internal memory pool. (#12586, #12670)
-- Prevent the OpenMP team size from being changed by the inputs. (#12792, #12803, #12867, #12852, #12816, #12978)
-- Optimized a sort in the MAP objective away. (#12633)
-- Copy parsed JSON values into objects and arrays instead of moving them (#12796)
+- On both CPU and GPU, trees with scalar and vector leaves now share more of the split evaluation code, including the implementation of monotonic constraints. (:pr:`12784`, :pr:`12908`, :pr:`12921`, :pr:`12925`, :pr:`12933`, :pr:`12893`, :pr:`12945`, :pr:`12809`, :pr:`12920`)
+- The improvements span different grow policies and feature types. XGBoost can now identify terminal nodes earlier and avoid unnecessary split evaluations. (:pr:`12741`, :pr:`12743`, :pr:`12770`)
+- We also optimized histogram construction and row partitioning on CPU and GPU. (:pr:`12630`, :pr:`12635`, :pr:`12677`, :pr:`12748`, :pr:`12779`, :pr:`12742`, :pr:`12895`, :pr:`12782`, :pr:`12769`, :pr:`12797`, :pr:`12966`, :pr:`12767`)
+- On GPU, we improved the histogram kernels and the handling of categorical splits and feature interaction constraints. (:pr:`12753`, :pr:`12799`, :pr:`12818`, :pr:`12768`, :pr:`12723`,
+:pr:`12960`)
+- Training on dense data can now use less GPU memory, especially when the number of categories varies widely across features. XGBoost adapts the compression of each feature to its number of bins. (:pr:`12937`, :pr:`12747`)
+- The GPU histogram cache policy has been optimized to account for histogram size and make better use of available memory. (:pr:`12957`, :pr:`12962`, :pr:`12778`)
+- The overhead of CPU prediction has been significantly reduced, particularly for small batches and for data with missing values stored in a ``QuantileDMatrix``. (:pr:`12614`, :pr:`12807`, :pr:`12610`, :pr:`12622`, :pr:`12847`) We also improved how prediction transforms use CPU threads, including for multiclass classification. (:pr:`12819`, :pr:`12821`)
+- This release improved the accuracy of ``QuadratureTreeSHAP`` and made SHAP values and interactions faster to compute on both CPU and GPU. (:pr:`12659`, :pr:`12661`, :pr:`12653`, :pr:`12823`, :pr:`12825`, :pr:`12654`, :pr:`12660`, :pr:`12650`, :pr:`12652`, :pr:`12655`)
+- We improved OpenMP thread management across varying input sizes and refined CPU cache size detection on Apple Silicon. (:pr:`12792`, :pr:`12803`, :pr:`12867`, :pr:`12852`, :pr:`12816`, :pr:`12978`, :pr:`12452`) Other changes include a more efficient GPU implementation of ``rank:map`` and fewer memory allocations during JSON parsing. (:pr:`12633`, :pr:`12796`)
+- GPU external memory training benefits from better batch balancing and memory reuse. (:pr:`12586`, :pr:`12670`)
 
 *********
 Bug Fixes
