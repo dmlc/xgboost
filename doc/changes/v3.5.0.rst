@@ -159,16 +159,13 @@ Bug Fixes
 Breaking Changes and Deprecations
 *********************************
 
-- [breaking] Remove federated learning plugin. (#12413)
-- Deprecate the RMM plugin. (#12415)
-- [JVM] Drop support for glibc 2.17. (#12442)
-- [dask] Remove deprecated scheduler addr option. (#12480)
-- Deprecate the `logitraw` objective. (#12477)
+- Remove federated learning plugin. The plugin has been removed from the Python binary wheel in 3.4 and now the implementation is fully removed. (#12413)
+- Deprecate the RMM plugin. Users are encouraged to use the global CUDA asynchronous memory pool with the ``use_cuda_async_pool`` parameter. (#12415)
+- Deprecate the `logitraw` objective. Use ``binary:logistic`` with margin output instead. (#12477)
 - Remove the deprecated feature weights from the `fit` method. (#12479)
-- [EM] Drop support for the cache compression. (#12580)
-- [breaking] Use OHE as the default method for categorical features. (#12587)
-- [breaking] Rework the CUDA interaction constraint. (#12896)
-- Restrict scale_pos_weight to logistic objectives (#12549)
+- Drop support for the external memory CUDA cache compression. (#12580)
+- We switched the one hot encoding (OHE) as the default method for training with categorical features. (#12587)
+- Starting with 3.5, training enforces feature interaction constraints along the entire path from the root. A path can use multiple distinct features only if at least one interaction group contains them all. See :doc:`/tutorials/feature_interaction_constraint` for detailed description. (#12896)
 
 **************
 Python Package
@@ -234,6 +231,7 @@ Packaging
 Dask
 ====
 
+- [dask] Remove deprecated scheduler addr option. (#12480)
 - [Dask] Fix flaky tests. (#12718)
 - [dask] Accept array-like feature weights in DaskDMatrix and the estimators (#12845)
 - [dask] Keep the objective set on DaskXGBClassifier (#12952)
@@ -251,6 +249,7 @@ R Package
 JVM Packages
 ************
 
+- [JVM] Drop support for glibc 2.17. (#12442)
 - XGBoost4J-Spark now uses the CUDA asynchronous memory pool when ``spark.rapids.memory.gpu.pool`` is unset or set to ``async``. (:pr:`12417`)
 - Set ``enableSparseDataOptim=true`` to keep Spark ``SparseVector`` inputs sparse during training and prediction. This requires a single vector column and ``missing=0.0f``. (:pr:`12503`)
 - Fix batch prediction on Spark ``SparseVector`` inputs so that implicit zeros are handled consistently with training. (:pr:`12347`)
