@@ -100,16 +100,12 @@ CPU-based prediction enjoys some nice performance improvements, especially for d
 - When predicting on a ``QuantileDMatrix`` with missing values, the CPU predictor now scans each row once instead of looking up each feature separately. (:pr:`12847`)
 - Process elementwise prediction transforms in blocks and use fewer CPU threads for small batches of multiclass predictions. (:pr:`12819`, :pr:`12821`)
 
-- QuadratureTreeSHAP GPU: Remove the O(D²) partner scan in interaction values (#12653)
-- QuadratureTreeSHAP GPU: Parallelize the final step of SHAP interaction values (#12654)
-- Use plain Gauss-Legendre nodes in QuadratureTreeSHAP (#12659)
-- QuadratureTreeSHAP: precompute cover ratios (#12660)
-- Pad the last 4-row block of GPU SHAP instead of launching a separate kernel (#12655)
-- Let each GPU SHAP thread read its row's values directly (#12652)
-- QuadratureTreeSHAP: shared polynomial construction (#12661)
-- Apply quadrature weights per return edge in CPU QuadratureTreeSHAP (#12650)
-- Only zero and accumulate split-feature columns in CPU SHAP contributions (#12823)
-- Skip unused features in GPU SHAP interaction finalization (#12825)
+We improved the accuracy and performance of ``QuadratureTreeSHAP`` on CPU and GPU.
+
+- We now apply eight-point Gauss–Legendre quadrature directly on :math:`[0, 1]`. Up to floating-point rounding, the rule is exact for paths with up to 16 distinct features, compared with 8 previously. (:pr:`12659`)
+- Both implementations now track repeated splits as they traverse a tree. Listing the potential interaction partners for a split now takes :math:`O(D)` instead of :math:`O(D^2)` time for a path of depth :math:`D`. (:pr:`12661`, :pr:`12653`)
+- On CPU, we precompute child-to-parent cover ratios, cache interaction factors for each distinct feature on the path, and apply quadrature weights when returning from each child. We accumulate SHAP values only for features used by each tree. (:pr:`12660`, :pr:`12661`, :pr:`12650`, :pr:`12823`)
+- On GPU, we parallelize the final calculation of the interaction matrix and skip features unused by the model. Threads read path probabilities directly, and a final batch of fewer than four rows no longer requires a separate kernel launch. (:pr:`12654`, :pr:`12825`, :pr:`12652`, :pr:`12655`)
 
 Memory, Threading, and Ranking
 ==============================
