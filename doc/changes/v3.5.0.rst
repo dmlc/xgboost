@@ -43,6 +43,7 @@ This section provides a cursory overview for feature changes in the 3.5 release.
 
 - This release removed the experimental custom API for defining split gradient, and replace the API with a built-in random projection method. Users can specify the ratio using the new ``multi_projection_ratio`` parameter. (#12736)
 - Starting with 3.5.0, the OpenMP support on macOS has been replaced by a custom threadpool to provide parallel CPU algorithms. (#12715, #12928, #12954) We used to require users to install ``libomp`` from third-party repositories (like homebrew), which caused various compatibility issues.
+- Starting with 3.5, training enforces feature interaction constraints along the entire path from the root. A path can use multiple distinct features only if at least one interaction group contains them all. See :doc:`/tutorials/feature_interaction_constraint` for detailed description (#12896). In addition, we fixed a few edge case, including changes parameters between iterations, and training with wide datasets (#12716, #12883).
 
 **************
 Other Features
@@ -131,8 +132,6 @@ Bug Fixes
 - Fix feature type check message. (#12534)
 - Fix and unify base weight handling. (#12602)
 - Fix Driver potentially skipping valid split candidates (#12604)
-- Fix exact interaction constraints with fewer rows than features (#12716)
-- Fix stale interaction constraints in exact training (#12883)
 - Align the GPU monotone constraint implementation to the CPU. (#12809)
 - Fix small split gain. (#12876)
 - Restore multi_strategy in the model state when unserializing a booster (#12745)
@@ -165,7 +164,6 @@ Breaking Changes and Deprecations
 - Remove the deprecated feature weights from the :py:meth:`~xgboost.XGBRegressor.fit` method. (#12479)
 - Drop support for the external memory CUDA cache compression. (#12580)
 - Use one-hot encoding by default for categorical splits. Set ``max_cat_to_onehot=4`` to restore the previous behavior. (#12587)
-- Starting with 3.5, training enforces feature interaction constraints along the entire path from the root. A path can use multiple distinct features only if at least one interaction group contains them all. See :doc:`/tutorials/feature_interaction_constraint` for detailed description. (#12896)
 - Deprecation of ``reg:squaredlogerror`` in favor of ``reg:squaredlog1perror`` as mentioned in the objective changes.
 
 **************
