@@ -82,6 +82,7 @@ Tree Training
 - [GPU] Compute interaction constraints during split evaluation (#12960)
 - Reuse parent histogram buffer for CUDA updaters. (#12962)
 - Partition GPU histogram rows directly from expand entries (#12966)
+- Optimized a sort in the MAP objective away. (#12633)
 
 Prediction and SHAP
 ===================
@@ -108,13 +109,10 @@ Memory, Threading, and Ranking
 ==============================
 
 - [GPU] Per-feature symbol widths in the dense ELLPACK. (#12937)
-- [EM] Balance internal batches. (#12586)
-- [EM] Use a page pool for creating ellpacks. (#12670)
 - Optimize eight-bit compressed iterator reads (#12747)
-- Detect CPU cache sizes on Apple Silicon (#12452)
-- Push a batch with no more threads than rows (#12816)
-- Avoid resizing the OpenMP thread pool. (#12978)
-- Avoid redundant sort in the MAP objective. (#12633)
+- Improved CPU cache sizes detection on Apple Silicon (#12452)
+- We optimized the GPU external memory training by better batch balancing and by introducing an internal memory pool. (#12586, #12670)
+- Prevent the OpenMP team size from being changed by the inputs. (#12792, #12803, #12867, #12852, #12816, #12978)
 
 *********
 Bug Fixes
@@ -291,7 +289,6 @@ Core Refactoring
 - Unify cuda evaluate kernels (#12893)
 - Small cleanups for GPU updaters. (#12969)
 - Define a parallel reduction for CPU. (#12678)
-- Investigate OpenMP scaling limit when input is small. (#12792, #12803, #12867, #12852)
 
 Build and Release Engineering
 =============================
