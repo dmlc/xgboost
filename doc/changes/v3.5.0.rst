@@ -11,7 +11,7 @@ XGBoost 3.5 introduces two regression objectives and improves numerical stabilit
 - For probabilistic forecasting and uncertainty quantification, the new ``reg:normal`` jointly estimates the conditional mean and log variance of a normally distributed response. Set ``multi_strategy=multi_output_tree`` to use vector leaves. (:pr:`12550`)
 - For squared log loss, ``reg:squaredlog1perror`` replaces the now deprecated ``reg:squaredlogerror``. The new objective uses a ``log1p`` link to make the loss convex in the prediction margin. (:pr:`12986`)
 
-XGBoost now applies more objective-specific intercept estimation to improve the accuracy or to avoid estimation altogether.
+XGBoost now uses objective-specific methods to estimate the intercept to improve the accuracy or to avoid estimation altogether.
 
 - For absolute error and quantile regression, XGBoost now computes exact medians and quantiles, including in distributed training. (:pr:`12437`, :pr:`12557`)
 - XGBoost also computes exact intercepts for hinge loss and squared log error. (:pr:`12554`)
@@ -62,12 +62,12 @@ XGBoost 3.5 changes how trees select splits, brings model slicing closer to Pyth
 Bug Fixes
 *********
 
-- We made some improvements and fixes to the category recoder. The latest XGBoost preserves category metadata when slicing models and have improved handling of empty containers. (:pr:`12462`, :pr:`12533`) Also, the recoder now avoids undefined behavior when recoding missing categorical values. (:pr:`12766`) Lastly, the serialized container uses unsigned UTF-8 byte ordering for category names. (:pr:`12870`)
+- The category recoder now preserves category metadata when slicing models and handles empty category containers correctly. (:pr:`12462`, :pr:`12533`) Also, the recoder now avoids undefined behavior when recoding missing categorical values. (:pr:`12766`) Lastly, the serialized container uses unsigned UTF-8 byte ordering for category names. (:pr:`12870`)
 - Fix build with RMM 26.10 and 26.12, including some workarounds for the updated memory pool. (:pr:`12658`, :pr:`12681`, :pr:`12721`, :pr:`12840`)
-- XGBoost can now handle really small floating point split gain. (:pr:`12876`)
+- Improve the handling of small split gains. (:pr:`12876`)
 - Improved empty DMatrix handling in prediction and multi-target training. (:pr:`12732`, :pr:`12564`)
 - The ``base_weights`` in serialized models now represent weights before applying the learning rate (:pr:`12602`)
-- Fix Driver potentially skipping valid split candidates (:pr:`12604`)
+- Fix an issue where depth-wise tree growth could skip valid split candidates. (:pr:`12604`)
 - Fix a race condition in GPU quantile sketching. (:pr:`12810`)
 - Prevent row offsets from overflowing during GPU in-place prediction on large inputs. (:pr:`12615`)
 - Fix integer overflow for large split thresholds in model dumps and write negative infinity as ``-Infinity`` in JSON dumps. Correct the error message when the feature map and model disagree on a feature's type. (:pr:`12759`, :pr:`12618`, :pr:`12534`)
@@ -145,7 +145,7 @@ R Package
 JVM Packages
 ************
 
-- Drop support for glibc 2.17. Starting with 3.5.0, glibc 2.28 is required (:pr:`12442`)
+- Drop support for glibc 2.17. Starting with XGBoost v3.5.0, the prebuilt JVM packages now require glibc 2.28 or later. (:pr:`12442`)
 - XGBoost4J-Spark now uses the CUDA asynchronous memory pool when ``spark.rapids.memory.gpu.pool`` is unset or set to ``async``. (:pr:`12417`)
 - Set ``enableSparseDataOptim=true`` to keep Spark ``SparseVector`` inputs sparse during training and prediction. This requires a single vector column and ``missing=0.0f``. (:pr:`12503`)
 - Fix batch prediction on Spark ``SparseVector`` inputs so that implicit zeros are handled consistently with training. (:pr:`12347`)
