@@ -21,7 +21,7 @@ In addition to new regression objectives, we examined existing objective functio
 - A new ``reg:normal`` distributional regression objective that jointly estimates the conditional mean and log variance of a normally distributed response. This type of objective is commonly seen in probabilistic forecasting and uncertainty quantification. Set ``multi_strategy=multi_output_tree`` to use vector leaves. (:pr:`12550`)
 - A new ``reg:squaredlog1perror`` objective to replace the existing ``reg:squaredlogerror``. The new ``reg:squaredlog1perror`` uses log link instead of the identify link and is a convex objective with better convergence properties. (#12986)
 
-XGBoost relies on a second-order Taylor approximation of the objective function to evaluate splits and determine leaf values. The changes introduce objective-specific curvature approximations that preserve the original gradients while controlling the size of Newton updates.
+Large Newton updates can exceed the region where the second-order approximation of the loss is accurate. XGBoost 3.5 introduces objective-specific curvature approximations to stabilize training.
 
 - Use bounded-step curvature for Poisson, Gamma, and Tweedie regression. (:pr:`12431`, :pr:`12538`)
 - Stabilize pseudo-Huber regression with MM curvature (#12576)
