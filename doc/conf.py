@@ -1,7 +1,8 @@
 """Sphinx configuration.
 
-See `doc/contrib/docs.rst <https://xgboost.readthedocs.io/en/stable/contrib/docs.html>`__
-for more info.
+See `doc/contrib/docs.rst
+<https://xgboost.readthedocs.io/en/stable/contrib/docs.html>`__ for more info.
+
 """
 
 import os
@@ -218,8 +219,8 @@ def is_readthedocs_build():
     warnings.warn(
         "Skipping Doxygen build... You won't have documentation for C/C++ functions. "
         "Set environment variable READTHEDOCS=True if you want to build Doxygen. "
-        "(If you do opt in, make sure to install Doxygen, Graphviz, CMake, and C++ compiler "
-        "on your system.)"
+        "(If you do opt in, make sure to install Doxygen, Graphviz, CMake, "
+        "and C++ compiler on your system.)"
     )
     return False
 
@@ -305,7 +306,8 @@ sphinx_gallery_conf = {
 }
 
 # Sphinx-issues configuration
-# Path to GitHub repo {group}/{project}  (note that `group` is the GitHub user or organization)
+# Path to GitHub repo {group}/{project} (note that `group` is the GitHub user or
+# organization)
 issues_github_path = "dmlc/xgboost"
 
 autodoc_typehints = "description"
