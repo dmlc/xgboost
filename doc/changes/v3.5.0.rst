@@ -42,7 +42,7 @@ Features
 This section provides a cursory overview for feature changes in the 3.5 release.
 
 - This release removed the experimental custom API for defining split gradient, and replace the API with a built-in random projection method. Users can specify the ratio using the new ``multi_projection_ratio`` parameter. (#12736)
-- Starting with 3.5.0, the OpenMP support on macOS has been replaced by a custom threadpool to provide parallel CPU algorithms. (#12715, #12928, #12954, #12679, #12688, #12687) We used to require users to install ``libomp`` from third-party repositories (like homebrew), which caused various compatibility issues.
+- Starting with 3.5.0, the OpenMP support on macOS has been replaced by a custom threadpool to provide parallel CPU algorithms. (#12715, #12717, #12928, #12954, #12679, #12688, #12687) We used to require users to install ``libomp`` from third-party repositories (like homebrew), which caused various compatibility issues.
 - Starting with 3.5, training enforces feature interaction constraints along the entire path from the root. A path can use multiple distinct features only if at least one interaction group contains them all. See :doc:`/tutorials/feature_interaction_constraint` for detailed description (#12896). In addition, we fixed a few edge case, including changes parameters between iterations, and training with wide datasets (#12716, #12883).
 - Improve Booster slicing to a stop index doesn't line up with the slice step. (#12802)
 
@@ -292,18 +292,10 @@ Core Refactoring
 Build and Release Engineering
 =============================
 
-- Update CONTRIBUTORS.md
-- Include the 3.4.1 release notes (#12469) in the main documentation. (:pr:`12470`)
-- Bump version to 3.5.0 dev. (#12407)
-- Cleanup release scripts (#12410)
-- Update dmlc-core submodule to fix -msse2 warning on arm64 (#12568)
-- Include <exception> in span.h for std::terminate (#12638)
-- [MacOS] In CMake, ensure that libomp is actually installed (#12717)
-- Fix -static-libstdc++ linker option for mingw (#12734)
-- Fix compiler warnings from clang. (#12959)
-- Replace Thrust tuple types with 'cuda::std::' equivalents (#12521)
-- Update rapidsai to 26.08. (#12560)
-- Address all CCCL deprecation warnings (#12666)
+- Update CUDA code for RAPIDS 26.08, replace Thrust tuples with ``cuda::std::tuple``, and migrate away from deprecated CCCL APIs. (:pr:`12521`, :pr:`12560`, :pr:`12666`)
+- Fix compiler warnings with Clang and on ARM64, and include the required C++ header for ``std::terminate``. (:pr:`12959`, :pr:`12568`, :pr:`12638`)
+- Pass ``-static-libstdc++`` to the linker in MinGW builds. (:pr:`12734`)
+- Prepare for 3.5.0, clean up release scripts, and incorporate the 3.4.1 release notes (#12469). (:pr:`12407`, :pr:`12410`, :pr:`12470`)
 
 Tests and Linting
 =================
