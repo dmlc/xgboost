@@ -57,7 +57,8 @@ Tree Training
 - Unify CUDA evaluator gain calculation and histogram sort. (#12908)
 - Unify the CUDA root sum calculation. (#12921)
 - Unify cuda evaluate kernels (#12893)
-- Unify CPU evaluators. (#12784)
+- Unify CPU split evaluation for scalar and vector leaves. (:pr:`12784`)
+- Unify how CPU and GPU tree updaters propagate monotonic constraints. The GPU updater now batches these updates and avoids a redundant copy of the constraints. (:pr:`12784`, :pr:`12809`, :pr:`12920`)
 - Implement CUDA split evaluation for scalar and vector leaves (#12933)
 - Align the CUDA evaluator storage to the vector leaf implementation. (#12925)
 - [opt] Optimize CPU vector histogram training (#12748)
@@ -80,13 +81,13 @@ Tree Training
 - [GPU] Skip the empty bins when flushing a shared histogram. (#12799)
 - [GPU] Finalise row positions in two passes. (#12797)
 - Sort only partition-based categorical histogram segments on GPU (#12723)
-- Avoid duplicated mono constrain copy in GPU. (#12920)
 - [GPU] Step the histogram entries in full and partial tiles. (#12818)
 - [GPU] Size the histogram cache by histogram width (#12957)
 - [GPU] Compute interaction constraints during split evaluation (#12960)
 - Reuse parent histogram buffer for CUDA updaters. (#12962)
 - Partition GPU histogram rows directly from expand entries (#12966)
 - Optimized a sort in the MAP objective away. (#12633)
+- Improved CPU cache sizes detection on Apple Silicon (#12452)
 
 Prediction and SHAP
 ===================
@@ -112,9 +113,7 @@ Prediction and SHAP
 Memory, Threading, and Ranking
 ==============================
 
-- [GPU] Per-feature symbol widths in the dense ELLPACK. (#12937)
-- Optimize eight-bit compressed iterator reads (#12747)
-- Improved CPU cache sizes detection on Apple Silicon (#12452)
+- A potential reduction in GPU memory usage with categorical features. The size of histogram bin index now adapts to the number of categories for each feature, instead of using a global maximum number of bins. (#12937, 12747)
 - We optimized the GPU external memory training by better batch balancing and by introducing an internal memory pool. (#12586, #12670)
 - Prevent the OpenMP team size from being changed by the inputs. (#12792, #12803, #12867, #12852, #12816, #12978)
 
