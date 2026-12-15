@@ -50,13 +50,12 @@ This section provides a cursory overview for feature changes in the 3.5 release.
 Optimizations
 *************
 
-Tree training was a major focus of XGBoost 3.5.
+Optimization was a major focus of XGBoost 3.5.
 
 - On both CPU and GPU, trees with scalar and vector leaves now share more of the split evaluation code, including the implementation of monotonic constraints. (:pr:`12784`, :pr:`12908`, :pr:`12921`, :pr:`12925`, :pr:`12933`, :pr:`12893`, :pr:`12945`, :pr:`12809`, :pr:`12920`)
 - The improvements span different grow policies and feature types. XGBoost can now identify terminal nodes earlier and avoid unnecessary split evaluations. (:pr:`12741`, :pr:`12743`, :pr:`12770`)
 - We also optimized histogram construction and row partitioning on CPU and GPU. (:pr:`12630`, :pr:`12635`, :pr:`12677`, :pr:`12748`, :pr:`12779`, :pr:`12742`, :pr:`12895`, :pr:`12782`, :pr:`12769`, :pr:`12797`, :pr:`12966`, :pr:`12767`)
-- On GPU, we improved the histogram kernels and the handling of categorical splits and feature interaction constraints. (:pr:`12753`, :pr:`12799`, :pr:`12818`, :pr:`12768`, :pr:`12723`,
-:pr:`12960`)
+- On GPU, we improved the histogram kernels and the handling of categorical splits and feature interaction constraints. (:pr:`12753`, :pr:`12799`, :pr:`12818`, :pr:`12768`, :pr:`12723`, :pr:`12960`)
 - Training on dense data can now use less GPU memory, especially when the number of categories varies widely across features. XGBoost adapts the compression of each feature to its number of bins. (:pr:`12937`, :pr:`12747`)
 - The GPU histogram cache policy has been optimized to account for histogram size and make better use of available memory. (:pr:`12957`, :pr:`12962`, :pr:`12778`)
 - The overhead of CPU prediction has been significantly reduced, particularly for small batches and for data with missing values stored in a ``QuantileDMatrix``. (:pr:`12614`, :pr:`12807`, :pr:`12610`, :pr:`12622`, :pr:`12847`) We also improved how prediction transforms use CPU threads, including for multiclass classification. (:pr:`12819`, :pr:`12821`)
