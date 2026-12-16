@@ -15,7 +15,7 @@ XGBoost 3.5 introduces two regression objectives and improves numerical stabilit
 
 XGBoost now uses objective-specific methods to estimate the intercept to improve the accuracy or to avoid estimation altogether.
 
-- For absolute error and quantile regression, XGBoost now computes exact medians and quantiles, including in distributed training. (:pr:`12437`, :pr:`12557`)
+- For absolute error and quantile regression, XGBoost now initializes the intercept with the exact median or requested quantiles, including in distributed training. (:pr:`12437`, :pr:`12557`)
 - XGBoost also computes exact intercepts for hinge loss and squared log error. (:pr:`12554`)
 - The ``scale_pos_weight`` parameter now applies only to logistic objectives, for which XGBoost computes the exact reweighted intercept. (:pr:`12549`)
 - For shift-invariant objectives, including learning-to-rank and Cox regression, XGBoost now sets the intercept directly to zero on the raw score scale. (:pr:`12553`)
