@@ -25,7 +25,9 @@ To stabilize the model updates, we tailored the curvature approximation to each 
 
 - Poisson, Gamma, and Tweedie regression now use bounded-step curvature. We also removed the Poisson-specific default for ``max_delta_step``. (:pr:`12431`, :pr:`12538`)
 - Pseudo-Huber regression now uses curvature derived from majorization-minimization (MM). (:pr:`12576`)
-- Multiclass softmax now uses the absolute residual :math:`|p - y|` as a pseudo-Hessian. We also improved numerical stability to prevent underflow. (:pr:`12537`, :pr:`12744`)
+- Multiclass softmax now uses the absolute residual :math:`|p - y|` as a pseudo-Hessian. We also improved numerical stability to prevent underflow. In benchmarks, the largest reductions in held-out log loss were on datasets with large number of classes or rare classes. (:pr:`12537`, :pr:`12744`)
+
+If you tuned a model with an earlier version of XGBoost, revisit the number of boosting rounds and the regularization parameters. Some objectives may need more rounds to converge, and the same regularization settings can have a different effect.
 
 *************
 Optimizations
