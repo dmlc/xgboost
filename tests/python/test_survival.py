@@ -1,6 +1,6 @@
 import json
 import os
-from typing import List, Optional, Tuple, cast
+from typing import Any, Dict, List, Optional, Set, Tuple, cast
 
 import numpy as np
 import pytest
@@ -67,7 +67,7 @@ def test_aft_survival_toy_data(
     acc_rec = []
 
     class Callback(xgb.callback.TrainingCallback):
-        def __init__(self):
+        def __init__(self) -> None:
             super().__init__()
 
         def after_iteration(
@@ -75,7 +75,7 @@ def test_aft_survival_toy_data(
             model: xgb.Booster,
             epoch: int,
             evals_log: xgb.callback.TrainingCallback.EvalsLog,
-        ):
+        ) -> bool:
             y_pred = model.predict(dmat)
             acc = np.sum(np.logical_and(y_pred >= y_lower, y_pred <= y_upper) / len(X))
             acc_rec.append(acc)
@@ -105,7 +105,7 @@ def test_aft_survival_toy_data(
     assert all(p <= q for p, q in zip(acc_rec, acc_rec[1:]))
     assert acc_rec[-1] == 1.0
 
-    def gather_split_thresholds(tree):
+    def gather_split_thresholds(tree: Dict[str, Any]) -> Set[float]:
         if "split_condition" in tree:
             return (
                 gather_split_thresholds(tree["children"][0])
@@ -120,7 +120,7 @@ def test_aft_survival_toy_data(
         assert gather_split_thresholds(tree).issubset({2.5, 3.5, 4.5})
 
 
-def test_aft_empty_dmatrix():
+def test_aft_empty_dmatrix() -> None:
     X = np.array([]).reshape((0, 2))
     y_lower, y_upper = np.array([]), np.array([])
     dtrain = xgb.DMatrix(X)
@@ -134,7 +134,7 @@ def test_aft_empty_dmatrix():
 
 
 @pytest.mark.skipif(**tm.no_pandas())
-def test_aft_survival_demo_data():
+def test_aft_survival_demo_data() -> None:
     import pandas as pd
 
     df = pd.read_csv(os.path.join(dpath, "veterans_lung_cancer.csv"))
@@ -158,12 +158,12 @@ def test_aft_survival_demo_data():
         "lambda": 0.01,
         "alpha": 0.02,
     }
-    nloglik_rec = {}
+    nloglik_rec: Dict[str, List[float]] = {}
     dists = ["normal", "logistic", "extreme"]
     for dist in dists:
         params = base_params
         params.update({"aft_loss_distribution": dist})
-        evals_result = {}
+        evals_result: xgb.callback.TrainingCallback.EvalsLog = {}
         bst = xgb.train(
             params,
             dtrain,
@@ -171,7 +171,7 @@ def test_aft_survival_demo_data():
             evals=[(dtrain, "train")],
             evals_result=evals_result,
         )
-        nloglik_rec[dist] = evals_result["train"]["aft-nloglik"]
+        nloglik_rec[dist] = cast(List[float], evals_result["train"]["aft-nloglik"])
         # AFT metric (negative log likelihood) improve monotonically
         assert all(p >= q for p, q in zip(nloglik_rec[dist], nloglik_rec[dist][:1]))
     # For this data, normal distribution works the best
