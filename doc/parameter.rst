@@ -515,6 +515,7 @@ Specify the learning task and the corresponding learning objective. The objectiv
     - ``mae``: `mean absolute error <https://en.wikipedia.org/wiki/Mean_absolute_error>`_
     - ``mape``: `mean absolute percentage error <https://en.wikipedia.org/wiki/Mean_absolute_percentage_error>`_
     - ``mphe``: `mean Pseudo Huber error <https://en.wikipedia.org/wiki/Huber_loss>`_. Default metric of ``reg:pseudohubererror`` objective.
+    - ``quantile``: Quantile (pinball) loss. Default metric of ``reg:quantileerror`` objective.
     - ``expectile``: Expectile regression error (asymmetric squared error). Default metric of ``reg:expectileerror`` objective.
     - ``logloss``: `negative log-likelihood <https://en.wikipedia.org/wiki/Log-likelihood>`_
     - ``error``: Binary classification error rate. It is calculated as ``#(wrong cases)/#(all cases)``. For the predictions, the evaluation will regard the instances with prediction value larger than 0.5 as positive instances, and the others as negative instances.
@@ -674,9 +675,9 @@ These are parameters specific to learning to rank task. See :doc:`Learning to Ra
 
   Specify whether do we need to debias input click data.
 
-* ``lambdarank_bias_norm`` [default = 2.0]
+* ``lambdarank_bias_norm`` [default = 1.0]
 
-  :math:`L_p` normalization for position debiasing, default is :math:`L_2`. Only relevant when ``lambdarank_unbiased`` is set to true.
+  :math:`L_p` normalization for position debiasing, default is :math:`L_1`. Only relevant when ``lambdarank_unbiased`` is set to true.
 
 * ``ndcg_exp_gain`` [default = ``true``]
 
