@@ -174,7 +174,7 @@ Maintenance
 
 - Introduce a typed kernel dispatcher with CPU fallback and separate CPU and CUDA kernels for training objectives. (:pr:`12411`, :pr:`12422`, :pr:`12425`, :pr:`12427`, :pr:`12430`, :pr:`12435`, :pr:`12447`)
 - Use the dispatcher for evaluation metrics, prediction, and SHAP computations. (:pr:`12558`, :pr:`12563`, :pr:`12573`, :pr:`12577`, :pr:`12584`, :pr:`12589`, :pr:`12594`, :pr:`12607`, :pr:`12624`, :pr:`12579`, :pr:`12585`, :pr:`12588`, :pr:`12593`, :pr:`12600`, :pr:`12620`, :pr:`12628`)
-- Migrate the existing SYCL implementations of hinge, multiclass, and quantile objectives to the dispatcher. (:pr:`12662`, :pr:`12749`, :pr:`12891`)
+- Migrate the existing SYCL implementations of hinge, multiclass, and quantile objectives to the dispatcher. (:pr:`12662`, :pr:`12749`, :pr:`12891`, :pr:`12982`, :pr:`12988`)
 - Move the prediction cache into ``GBTree`` and remove obsolete predictor code. Resuming training now always honors ``device``, which can increase GPU memory usage. (:pr:`12403`, :pr:`12414`, :pr:`12634`)
 - Simplify learner configuration and separate input parameters from model state. (:pr:`12432`, :pr:`12436`, :pr:`12443`, :pr:`12745`)
 - Share leaf weight and gain calculations across tree methods and centralize the selection of nodes for further splitting. (:pr:`12788`, :pr:`12965`, :pr:`12904`, :pr:`12969`)
