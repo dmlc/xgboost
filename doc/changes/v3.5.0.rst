@@ -76,7 +76,7 @@ Bug Fixes
 - Prevent row offsets from overflowing during GPU in-place prediction on large inputs. (:pr:`12615`)
 - Fix integer overflow for large split thresholds in model dumps and write negative infinity as ``-Infinity`` in JSON dumps. Correct the error message when the feature map and model disagree on a feature's type. (:pr:`12759`, :pr:`12618`, :pr:`12534`)
 - Evaluate ``ndcg``, ``map``, and ``pre`` over the full ranked list when no cutoff is specified. Apply query weights to ``ndcg`` and ``map`` even when a query has no relevant documents. (:pr:`12794`, :pr:`12833`)
-- Fix ``tweedie-nloglik`` at :math:`\rho = 1`. (:pr:`12849`)
+- Fix numerical issues for ``tweedie-nloglik`` at :math:`\rho = 1` and for large slope with the pseudo-Huber error. (:pr:`12849`, :pr:`12987`)
 - Early stopping now maximizes ``ams`` and ``interval-regression-accuracy`` by default. In R, it also correctly minimizes ``mape``. (:pr:`12664`)
 - Reject invalid tree group indices when loading a model. (:pr:`12903`)
 - Preserve the global configuration when an update fails. (:pr:`12817`)
