@@ -8,7 +8,7 @@ XGBoost 3.5 introduces new regression objectives and improves the numerical stab
 Changes to Objective Functions
 ******************************
 
-XGBoost 3.5 introduces two regression objectives and improves numerical stability throughout training, from the initial intercept to each boosting step.
+XGBoost 3.5 introduces two regression objectives and improves numerical stability throughout the training pipeline, from the initial intercept to each boosting step.
 
 - For probabilistic forecasting and uncertainty quantification, the new ``reg:normal`` jointly estimates the conditional mean and log variance of a normally distributed response. Set ``multi_strategy=multi_output_tree`` to use vector leaves. (:pr:`12550`)
 - For squared log loss, ``reg:squaredlog1perror`` replaces the now deprecated ``reg:squaredlogerror``. The new objective uses a ``log1p`` link to make the loss convex in the prediction margin. (:pr:`12986`)
@@ -18,7 +18,7 @@ XGBoost now uses objective-specific methods to estimate the intercept to improve
 - For absolute error and quantile regression, XGBoost now computes exact medians and quantiles, including in distributed training. (:pr:`12437`, :pr:`12557`)
 - XGBoost also computes exact intercepts for hinge loss and squared log error. (:pr:`12554`)
 - The ``scale_pos_weight`` parameter now applies only to logistic objectives, for which XGBoost computes the exact reweighted intercept. (:pr:`12549`)
-- For shift-invariant objectives, including learning to rank and Cox regression, XGBoost now sets the intercept directly to zero on the raw score scale. (:pr:`12553`)
+- For shift-invariant objectives, including learning-to-rank and Cox regression, XGBoost now sets the intercept directly to zero on the raw score scale. (:pr:`12553`)
 - For Tweedie, Poisson, and Cox regression, we bound ``base_score`` away from zero before taking its logarithm to avoid infinite or NaN prediction margins. (:pr:`12848`, :pr:`12864`)
 
 To stabilize the model updates, we tailored the curvature approximation to each objective.
@@ -31,7 +31,7 @@ To stabilize the model updates, we tailored the curvature approximation to each 
 Optimizations
 *************
 
-Optimization was a major focus of XGBoost 3.5. This release speeds up CPU and GPU training for both scalar and vector leaf trees. GPU training can also use significantly less memory, especially with categorical features or deep trees.
+Optimization is one of the major highlights of the 3.5 release. Both CPU and GPU algorithms have been optimized to speed up training. GPU training can also use significantly less memory, especially with categorical features or deep trees.
 
 - On both CPU and GPU, trees with scalar and vector leaves now share more of the code for evaluating splits and are jointly optimized. (:pr:`12784`, :pr:`12908`, :pr:`12921`, :pr:`12925`, :pr:`12933`, :pr:`12893`, :pr:`12945`, :pr:`12809`, :pr:`12920`)
 - XGBoost can now identify terminal nodes earlier and skip unnecessary split evaluations. (:pr:`12741`, :pr:`12743`, :pr:`12770`)
