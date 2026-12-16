@@ -109,8 +109,6 @@ Acc TransformReduce(std::size_t size, std::int32_t n_threads, Acc identity, Tran
     return identity;
   }
 
-  n_threads = static_cast<std::int32_t>(
-      std::min(static_cast<std::size_t>(n_threads), DivRoundUp(size, kBlockSize)));
   MemStackAllocator<Acc, DefaultMaxThreads()> partials(n_threads, identity);
   ParallelFor1d<kBlockSize>(size, n_threads, WithWorker([&](auto const& block, Worker worker) {
                               auto local = identity;

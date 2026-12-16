@@ -139,6 +139,8 @@ inline void VerifyMPHE(DeviceOrd device) {
   std::unique_ptr<xgboost::Metric> metric{xgboost::Metric::Create("mphe", &ctx)};
   metric->Configure({});
   ASSERT_STREQ(metric->Name(), "mphe");
+  // A small nonzero residual should not round to zero loss.
+  EXPECT_NEAR(GetMetricEval(metric.get(), {0.0f}, {1.0e-4f}, {}, {}), 5.0e-9, 1.0e-13);
   EXPECT_NEAR(GetMetricEval(metric.get(), {0, 1}, {0, 1}, {}, {}), 0, 1e-10);
   EXPECT_NEAR(GetMetricEval(metric.get(), {0.1f, 0.9f, 0.1f, 0.9f}, {0, 0, 1, 1}, {}, {}), 0.1751f,
               1e-4);
@@ -170,8 +172,13 @@ inline void VerifyMPHE(DeviceOrd device) {
   // Small residuals relative to the slope must not cancel to zero.
   loaded->Configure({{"huber_slope", "1.0"}});
   EXPECT_NEAR(GetMetricEval(loaded.get(), {0}, {1e-4f}, {}, {}), 5e-9, 1e-11);
+
   loaded->Configure({{"huber_slope", "10000"}});
-  EXPECT_NEAR(GetMetricEval(loaded.get(), {0}, {1}, {}, {}), 0.5, 1e-6);
+  EXPECT_NEAR(GetMetricEval(loaded.get(), {0.0f}, {1.0f}, {}, {}), 0.5, 1.0e-6);
+
+  loaded->Configure({{"huber_slope", "1"}});
+  // The normalized residual squared overflows float32, but the loss is finite.
+  EXPECT_FLOAT_EQ(GetMetricEval(loaded.get(), {0.0f}, {1.0e20f}, {}, {}), 1.0e20f);
 
   loaded->Configure({{"huber_slope", "0"}});
   EXPECT_THROW(GetMetricEval(loaded.get(), {0}, {1}, {}, {}), dmlc::Error);

@@ -6,24 +6,26 @@
 #ifndef XGBOOST_METRIC_PSEUDOHUBER_METRIC_H_
 #define XGBOOST_METRIC_PSEUDOHUBER_METRIC_H_
 
-#include <cmath>  // for sqrt
+#include <math.h>  // NOLINT
 
 #include "../common/math.h"      // for Sqr
 #include "elementwise_metric.h"  // for elementwise kernels
-#include "xgboost/base.h"        // for bst_float
+#include "xgboost/base.h"        // for XGBOOST_DEVICE
 
 namespace xgboost::metric {
 struct EvalRowPseudoHuber {
   float slope;
 
-  XGBOOST_DEVICE bst_float operator()(bst_float label, bst_float pred) const {
-    auto a = label - pred;
-    auto z = common::Sqr(a / slope);
-    if (z < 1.0f) {
-      // Rationalized form, avoids cancellation in sqrt(1 + z) - 1 for small residuals.
-      return common::Sqr(a) / (std::sqrt(1 + z) + 1);
+  XGBOOST_DEVICE float operator()(float label, float pred) const {
+    double const a = static_cast<double>(label) - pred;
+    double const delta = slope;
+    double const root = ::sqrt(1.0 + common::Sqr(a / delta));
+    if (!::isfinite(root) || !::isfinite(delta)) {
+      // Preserve the behavior of the original expression for nonfinite inputs.
+      return static_cast<float>(common::Sqr(delta) * (root - 1.0));
     }
-    return common::Sqr(slope) * (std::sqrt(1 + z) - 1);
+    // Rationalize the difference and keep the intermediate squares in float64.
+    return static_cast<float>(common::Sqr(a) / (root + 1.0));
   }
 };
 
