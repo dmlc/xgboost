@@ -186,7 +186,7 @@ Maintenance
 - Fix compiler warnings and missing headers, and correct MinGW linker flags. (:pr:`12959`, :pr:`12568`, :pr:`12638`, :pr:`12734`)
 - Clean up release scripts, prepare for 3.5.0, and include the 3.4.1 release notes. (:pr:`12469`, :pr:`12407`, :pr:`12410`, :pr:`12470`)
 - Improve Python test isolation and handling of optional dependencies. (:pr:`12398`, :pr:`12450`, :pr:`12491`, :pr:`12498`, :pr:`12597`, :pr:`12755`)
-- Update categorical tests for Polars 2.0 and speed up tests for category recoding, data iterators, and NCCL loading. (:pr:`12663`, :pr:`12776`, :pr:`12684`, :pr:`12698`)
+- Update categorical tests for Polars 2.0 and speed up tests for category recoding, data iterators, and NCCL loading. Fix L1 test tolerance. (:pr:`12663`, :pr:`12776`, :pr:`12684`, :pr:`12698`, :pr:`12999`)
 - Decouple GoogleTest from ``dmlc-core``, fix the row partitioner test, and expand GPU histogram test coverage. (:pr:`12494`, :pr:`12562`, :pr:`12637`, :pr:`12647`)
 - Improve linter integration and update code formatting. (:pr:`12535`, :pr:`12488`, :pr:`12528`, :pr:`12539`)
 
