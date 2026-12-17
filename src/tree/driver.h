@@ -16,13 +16,13 @@
 namespace xgboost::tree {
 template <typename ExpandEntryT>
 bool DepthWise(ExpandEntryT const& lhs, ExpandEntryT const& rhs) {
-  return lhs.GetNodeId() > rhs.GetNodeId();  // favor small depth
+  return lhs.GetQueueOrder() > rhs.GetQueueOrder();  // favor small depth
 }
 
 template <typename ExpandEntryT>
 bool LossGuide(ExpandEntryT const& lhs, ExpandEntryT const& rhs) {
   if (lhs.GetLossChange() == rhs.GetLossChange()) {
-    return lhs.GetNodeId() > rhs.GetNodeId();  // favor small timestamp
+    return lhs.GetQueueOrder() > rhs.GetQueueOrder();  // favor small timestamp
   } else {
     return lhs.GetLossChange() < rhs.GetLossChange();  // favor large loss_chg
   }

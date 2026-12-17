@@ -32,7 +32,8 @@ void TestDriverEmptyPop(MakeEntry make_entry) {
     ASSERT_EQ(batch.size(), batch_size);
     bst_node_t expected_nid = 1;
     for (auto const& entry : batch) {
-      EXPECT_EQ(entry.GetNodeId(), expected_nid++);
+      EXPECT_EQ(entry.GetQueueOrder(),
+                make_entry(expected_nid++, entry.depth, 2.0f).GetQueueOrder());
       EXPECT_EQ(entry.depth, 1);
     }
 
@@ -47,7 +48,8 @@ void TestDriverEmptyPop(MakeEntry make_entry) {
       batch = driver.Pop().accepted;
       ASSERT_EQ(batch.size(), batch_size);
       for (auto const& entry : batch) {
-        EXPECT_EQ(entry.GetNodeId(), expected_nid++);
+        EXPECT_EQ(entry.GetQueueOrder(),
+                  make_entry(expected_nid++, entry.depth, 2.0f).GetQueueOrder());
         EXPECT_EQ(entry.depth, 2);
       }
     }
