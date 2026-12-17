@@ -12,6 +12,7 @@ import socket
 import sys
 import threading
 from contextlib import contextmanager
+from copy import copy
 from io import StringIO
 from platform import system
 from typing import (
@@ -392,46 +393,27 @@ sparse_datasets_strategy = strategies.sampled_from(
 )
 
 
+@strategies.composite
 def make_datasets_with_margin(
-    unweighted_strategy: strategies.SearchStrategy,
-) -> Callable[[], strategies.SearchStrategy[TestDataset]]:
-    """Factory function for creating strategies that generates datasets with weight and
-    base margin.
-
-    """
-
-    @strategies.composite
-    def weight_margin(draw: Callable) -> TestDataset:
-        data: TestDataset = draw(unweighted_strategy)
-        if draw(strategies.booleans()):
-            data.w = draw(
-                arrays(np.float64, (len(data.y)), elements=strategies.floats(0.1, 2.0))
-            )
-        if draw(strategies.booleans()):
-            num_class = 1
-            if data.objective == "multi:softmax":
-                num_class = int(np.max(data.y) + 1)
-            elif data.name.startswith("mtreg"):
-                num_class = data.y.shape[1]
-
-            data.margin = draw(
-                arrays(
-                    np.float64,
-                    (data.y.shape[0] * num_class),
-                    elements=strategies.floats(0.5, 1.0),
-                )
-            )
-            assert data.margin is not None
-            if num_class != 1:
-                data.margin = data.margin.reshape(data.y.shape[0], num_class)
-
-        return data
-
-    return weight_margin
+    draw: strategies.DrawFn, unweighted_strategy: strategies.SearchStrategy[TestDataset]
+) -> TestDataset:
+    """Draw a dataset with optional sample weights and base margins."""
+    # sampled_from reuses objects. Keep weights and margins local to this draw.
+    data = copy(draw(unweighted_strategy))
+    if draw(strategies.booleans()):
+        data.w = draw(
+            arrays(np.float64, len(data.y), elements=strategies.floats(0.1, 2.0))
+        )
+    if draw(strategies.booleans()):
+        shape = data.y.shape
+        if data.objective == "multi:softmax":
+            shape = (len(data.y), int(np.max(data.y)) + 1)
+        data.margin = draw(
+            arrays(np.float64, shape, elements=strategies.floats(0.5, 1.0))
+        )
+    return data
 
 
-# A strategy for drawing from a set of example datasets. May add random weights to the
-# dataset
 def make_dataset_strategy() -> strategies.SearchStrategy[TestDataset]:
     _unweighted_datasets_strategy = strategies.sampled_from(
         [
@@ -452,31 +434,25 @@ def make_dataset_strategy() -> strategies.SearchStrategy[TestDataset]:
             ),
         ]
     )
-    return make_datasets_with_margin(_unweighted_datasets_strategy)()
+    return make_datasets_with_margin(_unweighted_datasets_strategy)
+
+
+def _get_multi_regression() -> Tuple[np.ndarray, np.ndarray]:
+    return datasets.make_regression(
+        n_samples=128, n_features=2, n_targets=3, random_state=1994
+    )
 
 
 _unweighted_multi_datasets_strategy = strategies.sampled_from(
     [
         TestDataset("digits", get_digits, "multi:softmax", "mlogloss"),
-        TestDataset(
-            "mtreg",
-            lambda: datasets.make_regression(n_samples=128, n_features=2, n_targets=3),
-            "reg:squarederror",
-            "rmse",
-        ),
-        TestDataset(
-            "mtreg-l1",
-            lambda: datasets.make_regression(n_samples=128, n_features=2, n_targets=3),
-            "reg:absoluteerror",
-            "mae",
-        ),
+        TestDataset("mtreg", _get_multi_regression, "reg:squarederror", "rmse"),
+        TestDataset("mtreg-l1", _get_multi_regression, "reg:absoluteerror", "mae"),
     ]
 )
 
 # A strategy for drawing from a set of multi-target/multi-class datasets.
-multi_dataset_strategy = make_datasets_with_margin(
-    _unweighted_multi_datasets_strategy
-)()
+multi_dataset_strategy = make_datasets_with_margin(_unweighted_multi_datasets_strategy)
 
 
 M = TypeVar("M", xgb.Booster, xgb.XGBModel)

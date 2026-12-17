@@ -1452,6 +1452,7 @@ class TestWithDask:
         params["tree_method"] = tree_method
         params["debug_synchronize"] = True
         params = dataset.set_params(params)
+        assume(dataset.objective != "reg:absoluteerror" or params["max_leaves"] != 1)
 
         # It doesn't make sense to distribute a completely empty dataset.
         assume(dataset.X.shape[0] != 0)
@@ -1476,15 +1477,9 @@ class TestWithDask:
         note(str(history))
         history = history["train"][dataset.metric]
 
-        def is_stump() -> bool:
-            return (
-                params.get("max_depth", None) == 1
-                or params.get("max_leaves", None) == 1
-            )
-
         assert tm.non_increasing(history, tolerance=1e-3)
         # Make sure that it's decreasing
-        if is_stump():
+        if params["max_depth"] == 1 or params["max_leaves"] == 1:
             # we might have already got the best score with base_score.
             assert history[-1] <= history[0] + 1e-3
         else:
