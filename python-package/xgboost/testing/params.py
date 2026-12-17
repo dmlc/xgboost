@@ -23,9 +23,7 @@ exact_parameter_strategy = strategies.fixed_dictionaries(
 
 _hist_params = {
     "max_depth": strategies.integers(1, 11),
-    # A single leaf can move the smooth L1 prediction away from the median and
-    # increase training MAE. Keep 0 for unlimited leaves.
-    "max_leaves": strategies.integers(0, 1024).filter(lambda n: n != 1),
+    "max_leaves": strategies.integers(0, 1024),
     "max_bin": strategies.integers(2, 512),
     "grow_policy": strategies.sampled_from(["lossguide", "depthwise"]),
     "min_child_weight": strategies.floats(0.5, 2.0),
