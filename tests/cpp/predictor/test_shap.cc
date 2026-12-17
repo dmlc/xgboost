@@ -440,6 +440,37 @@ TEST(Predictor, ShapHandlesZeroCoverParent) {
   CheckShapHandlesZeroCover(&ctx, true);
 }
 
+TEST(Predictor, ApproxContribsHandleZeroCoverSplit) {
+  Context ctx;
+  std::size_t shape[1]{1};
+  linalg::Vector<float> base_score{shape, ctx.Device()};
+  base_score.Data()->HostVector()[0] = 0.0f;
+  LearnerModelState mparam{2, std::move(base_score), 1, 1, MultiStrategy::kOneOutputPerTree};
+  gbm::GBTreeModel model{&mparam, &ctx};
+
+  auto tree = std::make_unique<RegTree>();
+  tree->Expand({{RegTree::kRoot, 0, 0.5f, true}, {0.0f, 4.0f}, {2.0f, 4.0f}, {0.0f, 0.0f}, 1.0f});
+  auto right = (*tree)[RegTree::kRoot].RightChild();
+  tree->Expand({{right, 1, 0.5f, true}, {0.0f, 0.0f}, {4.0f, 0.0f}, {8.0f, 0.0f}, 1.0f});
+  tree->FinalizeLeaves(1.0f);
+  gbm::TreesOneGroup trees;
+  trees.emplace_back(std::move(tree));
+  model.CommitModelGroup(std::move(trees), 0);
+
+  auto dmat = GetDMatrixFromData(std::vector<float>{0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f}, 3, 2);
+  HostDeviceVector<float> margins{std::vector<float>{2.0f, 4.0f, 8.0f}, ctx.Device()};
+  HostDeviceVector<float> out;
+  interpretability::ApproxFeatureImportance(&ctx, dmat.get(), &out, model, 0, nullptr);
+
+  auto const& contribs = out.ConstHostVector();
+  ASSERT_EQ(contribs.size(), 3 * (2 + 1));
+  for (auto v : contribs) {
+    ASSERT_TRUE(std::isfinite(v));
+  }
+  CheckShapAdditivity(3, 2, out, margins);
+  EXPECT_EQ(contribs, (std::vector<float>{0.0f, 0.0f, 2.0f, 4.0f, -2.0f, 2.0f, 4.0f, 2.0f, 2.0f}));
+}
+
 TEST(Predictor, ApproxContribsBasic) {
   Context ctx;
   size_t constexpr kRows = 64;

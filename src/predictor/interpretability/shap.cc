@@ -52,11 +52,17 @@ float FillNodeMeanValues(tree::ScalarTreeView const &tree, bst_node_t nidx,
   if (tree.IsLeaf(nidx)) {
     result = tree.LeafValue(nidx);
   } else {
-    result = FillNodeMeanValues(tree, tree.LeftChild(nidx), mean_values) *
-             tree.Stat(tree.LeftChild(nidx)).sum_hess;
-    result += FillNodeMeanValues(tree, tree.RightChild(nidx), mean_values) *
-              tree.Stat(tree.RightChild(nidx)).sum_hess;
-    result /= tree.Stat(nidx).sum_hess;
+    auto const left = tree.LeftChild(nidx);
+    auto const right = tree.RightChild(nidx);
+    auto const left_mean = FillNodeMeanValues(tree, left, mean_values);
+    auto const right_mean = FillNodeMeanValues(tree, right, mean_values);
+    auto const parent_cover = tree.Stat(nidx).sum_hess;
+    if (parent_cover <= 0.0f) {
+      result = 0.5f * left_mean + 0.5f * right_mean;
+    } else {
+      result = (left_mean * tree.Stat(left).sum_hess + right_mean * tree.Stat(right).sum_hess) /
+               parent_cover;
+    }
   }
   node_mean_values[nidx] = result;
   return result;
