@@ -138,8 +138,23 @@ inline void WeightedSampleMean(Context const*, linalg::MatrixView<float const>,
 namespace sycl_impl {
 void Mean(Context const* ctx, linalg::VectorView<float const> v, linalg::VectorView<float> out);
 
+void SampleMean(Context const* ctx, linalg::MatrixView<float const> v,
+                linalg::VectorView<float> out);
+
+void WeightedSampleMean(Context const* ctx, linalg::MatrixView<float const> v,
+                        common::Span<float const> w, linalg::VectorView<float> out);
+
 #if !defined(XGBOOST_USE_SYCL)
 inline void Mean(Context const*, linalg::VectorView<float const>, linalg::VectorView<float>) {
+  common::AssertSYCLSupport();
+}
+
+inline void SampleMean(Context const*, linalg::MatrixView<float const>, linalg::VectorView<float>) {
+  common::AssertSYCLSupport();
+}
+
+inline void WeightedSampleMean(Context const*, linalg::MatrixView<float const>,
+                               common::Span<float const>, linalg::VectorView<float>) {
   common::AssertSYCLSupport();
 }
 
