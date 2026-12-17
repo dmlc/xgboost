@@ -61,8 +61,6 @@ class TestTreeMethod:
     def test_exact(
         self, param: Dict[str, Any], num_rounds: int, dataset: tm.TestDataset
     ) -> None:
-        if dataset.name.endswith("-l1"):
-            return
         param["tree_method"] = "exact"
         param = dataset.set_params(param)
         result = train_result(param, dataset.get_dmat(), num_rounds)

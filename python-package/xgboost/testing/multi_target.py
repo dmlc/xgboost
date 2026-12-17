@@ -27,6 +27,22 @@ from .updater import ResetStrategy, check_base_weights, train_result
 from .utils import Device, assert_allclose, non_increasing
 
 
+def check_tree_method(
+    params: Dict[str, Any], num_rounds: int, dataset: tm.TestDataset
+) -> None:
+    """Check training loss for a multi-target or multiclass dataset."""
+    params = dataset.set_params(params)
+    result = train_result(params, dataset.get_dmat(), num_rounds)
+    history = result["train"][dataset.metric]
+    if dataset.objective == "reg:absoluteerror":
+        # Smooth L1 updates can increase MAE near convergence. Compare each
+        # round with the first round instead of the preceding one.
+        assert np.isfinite(history).all()
+        assert max(history) <= history[0] + 1e-4, history
+    else:
+        assert non_increasing(history), history
+
+
 def check_categorical_mixed(device: Device) -> None:  # pylint: disable=too-many-locals
     """Test mixed numerical, one-hot, and partition-based splits."""
     pd = pytest.importorskip("pandas")

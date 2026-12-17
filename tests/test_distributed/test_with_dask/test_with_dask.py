@@ -1476,15 +1476,9 @@ class TestWithDask:
         note(str(history))
         history = history["train"][dataset.metric]
 
-        def is_stump() -> bool:
-            return (
-                params.get("max_depth", None) == 1
-                or params.get("max_leaves", None) == 1
-            )
-
         assert tm.non_increasing(history, tolerance=1e-3)
         # Make sure that it's decreasing
-        if is_stump():
+        if params["max_depth"] == 1:
             # we might have already got the best score with base_score.
             assert history[-1] <= history[0] + 1e-3
         else:
