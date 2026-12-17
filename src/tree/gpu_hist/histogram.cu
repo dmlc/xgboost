@@ -7,6 +7,7 @@
 #include <cuda/std/bit>          // for bit_cast
 #include <cuda/std/type_traits>  // for alignment_of_v, true_type, false_type
 #include <memory>                // for unique_ptr
+#include <type_traits>           // for is_same_v, make_unsigned_t
 #include <vector>                // for vector
 
 #include "../../collective/aggregator.h"
@@ -16,6 +17,8 @@
 #include "../../common/device_helpers.cuh"
 #include "../../data/ellpack_page.cuh"
 #include "histogram.cuh"
+#include "low_bit_histogram.cuh"  // for LowBitHistograms
+#include "packed_hist.cuh"        // for Pack, Unpack, SignedBin32
 #include "row_partitioner.cuh"
 #include "xgboost/base.h"
 
@@ -135,11 +138,25 @@ std::size_t HistShmemBytes(std::int32_t device) {
   return std::min({static_cast<std::size_t>(n_bytes_per_block), optin, kMaxShmemBytes});
 }
 namespace {
+// With nonnegative Hessians the row bound prevents carries into the gradient field.
+template <typename Bin>
+XGBOOST_DEV_INLINE void AddWord(Bin* ptr, Bin value) {
+  using Word = std::make_unsigned_t<Bin>;
+  atomicAdd(reinterpret_cast<Word*>(ptr), static_cast<Word>(value));
+}
+
+template <typename Bin>
+XGBOOST_DEV_INLINE void AddFields32(Bin* dest, GradientPairInt64 const& g) {
+  auto fields = reinterpret_cast<unsigned int*>(dest);
+  atomicAdd(fields, static_cast<unsigned int>(g.GetQuantisedHess()));
+  atomicAdd(fields + 1, static_cast<unsigned int>(g.GetQuantisedGrad()));
+}
+
 // Accumulate sub-segment entries [begin, end) for one target.
-template <typename Policy, typename Accessor, typename RidxIterSpan>
+template <typename Policy, typename Accessor, typename RidxIterSpan, typename Bin>
 __device__ void HistKernelSegment(Accessor const& matrix, FeatureGroup const& group,
                                   RidxIterSpan d_ridx_iter, GradientPairInt64 const* gpair,
-                                  SharedHistogram smem_hist, GradientPairInt64* gmem_hist,
+                                  SharedHistogram smem_hist, Bin* shared_bins, Bin* gmem_hist,
                                   bst_idx_t begin, bst_idx_t end) {
   bst_feature_t const feature_stride = Policy::kCompressed ? group.num_features : matrix.row_stride;
 
@@ -172,7 +189,15 @@ __device__ void HistKernelSegment(Accessor const& matrix, FeatureGroup const& gr
     if (!Policy::kDense && bin < 0) {
       return;
     }
-    if constexpr (Policy::kSharedMem) {
+    if constexpr (!std::is_same_v<Bin, GradientPairInt64>) {
+      auto dest = Policy::kSharedMem ? shared_bins + (bin - group.start_bin) : gmem_hist + bin;
+      if constexpr (std::is_same_v<Bin, packed_hist::SignedBin32> ||
+                    (Policy::kSharedMem && sizeof(Bin) == 8)) {
+        AddFields32(dest, g);
+      } else {
+        AddWord(dest, packed_hist::Pack<Bin>(g));
+      }
+    } else if constexpr (Policy::kSharedMem) {
       smem_hist.Add(bin - group.start_bin, g);
     } else {
       // gmem_hist is a subspan for the current target.
@@ -242,14 +267,13 @@ __device__ void HistKernelSegment(Accessor const& matrix, FeatureGroup const& gr
  * All segments use the largest segment's sub-segment count.
  * Blocks starting beyond their segment exit immediately.
  */
-template <typename Policy, typename Accessor, typename RidxIterSpan>
+template <typename Policy, typename Accessor, typename RidxIterSpan, typename Bin>
 __global__ __launch_bounds__(
     HistLaunchBounds::kBlockThreads,
     HistLaunchBounds::kMinBlocks) void HistogramKernel(Accessor const matrix,
                                                        FeatureGroupsAccessor const feature_groups,
                                                        RidxIterSpan const* d_ridx_iters,
-                                                       common::Span<GradientPairInt64> const*
-                                                           node_hists,
+                                                       common::Span<Bin> const* node_hists,
                                                        GradientPairInt64 const* d_gpair,
                                                        bst_idx_t n_samples, bst_target_t n_targets,
                                                        bst_idx_t n_entries_per_subsegment,
@@ -283,8 +307,9 @@ __global__ __launch_bounds__(
 
   extern __align__(std::alignment_of_v<GradientPairInt64>) __shared__ char shmem[];
   // Privatized histogram
-  SharedHistogram smem_hist{reinterpret_cast<std::uint32_t*>(shmem),
-                            Policy::kSharedMem ? group.num_bins : 0};
+  SharedHistogram smem_hist{
+      reinterpret_cast<std::uint32_t*>(shmem),
+      Policy::kSharedMem && std::is_same_v<Bin, GradientPairInt64> ? group.num_bins : 0};
 
   auto d_node_hist = node_hists[nidx_in_set];
   // With a target-major layout.
@@ -294,18 +319,30 @@ __global__ __launch_bounds__(
 
   if constexpr (Policy::kSharedMem) {
     // Zero the full storage with vector stores, independently of the word-plane layout.
-    dh::BlockFill(reinterpret_cast<GradientPairInt64*>(shmem), group.num_bins, GradientPairInt64{});
+    dh::BlockFill(reinterpret_cast<Bin*>(shmem), group.num_bins, Bin{});
     __syncthreads();
   }
   HistKernelSegment<Policy>(matrix, group, d_ridx, d_gpair + n_samples * target_idx, smem_hist,
-                            gmem_hist, begin, end);
+                            reinterpret_cast<Bin*>(shmem), gmem_hist, begin, end);
   if constexpr (Policy::kSharedMem) {
     __syncthreads();
     // Flush this block's histogram. Skip the empty bins, most of them at deep levels.
     for (auto bin_idx : dh::BlockStrideRange(0, group.num_bins)) {
-      auto gpair = smem_hist.Load(bin_idx);
-      if (gpair.GetQuantisedGrad() != 0 || gpair.GetQuantisedHess() != 0) {
-        AtomicAddGpairGlobal(gmem_hist + group.start_bin + bin_idx, gpair);
+      if constexpr (!std::is_same_v<Bin, GradientPairInt64>) {
+        auto word = reinterpret_cast<Bin*>(shmem)[bin_idx];
+        if (word != Bin{}) {
+          auto dest = gmem_hist + group.start_bin + bin_idx;
+          if constexpr (std::is_same_v<Bin, packed_hist::SignedBin32>) {
+            AddFields32(dest, packed_hist::Unpack(static_cast<std::int64_t>(word)));
+          } else {
+            AddWord(dest, word);
+          }
+        }
+      } else {
+        auto gpair = smem_hist.Load(bin_idx);
+        if (gpair.GetQuantisedGrad() != 0 || gpair.GetQuantisedHess() != 0) {
+          AtomicAddGpairGlobal(gmem_hist + group.start_bin + bin_idx, gpair);
+        }
       }
     }
   }
@@ -426,12 +463,12 @@ struct HistKernel {
         max_shared_bytes{dh::MaxSharedMemoryOptin(ctx->Ordinal())},
         force_global{force_global} {}
 
-  template <bool kDense, bool kCompressed, typename Accessor, typename RidxIterSpan>
+  template <bool kDense, bool kCompressed, typename Accessor, typename RidxIterSpan, typename Bin>
   void DispatchHist(Context const* ctx, Accessor const& matrix,
                     FeatureGroups const& h_feature_groups,
                     linalg::MatrixView<GradientPairInt64 const> gpair,
                     std::vector<RidxIterSpan> const& h_ridx_iters,
-                    std::vector<common::Span<GradientPairInt64>> const& h_hists) {
+                    std::vector<common::Span<Bin>> const& h_hists) {
     CHECK(gpair.FContiguous());
     CHECK_EQ(h_ridx_iters.size(), h_hists.size());
     auto feature_groups = h_feature_groups.DeviceAccessor(ctx->Device());
@@ -452,7 +489,7 @@ struct HistKernel {
       return;
     }
 
-    std::size_t shmem_bytes = feature_groups.ShmemSize();
+    std::size_t shmem_bytes = feature_groups.ShmemSize(sizeof(Bin));
     bool use_shared = !force_global && shmem_bytes <= this->max_shared_bytes;
     shmem_bytes = use_shared ? shmem_bytes : 0;
 
@@ -469,7 +506,7 @@ struct HistKernel {
     bst_idx_t max_segment_entries = max_node_rows * max_group_features;
 
     dh::TemporaryArray<RidxIterSpan> ridx_iters(h_ridx_iters.size());
-    dh::TemporaryArray<common::Span<GradientPairInt64>> hists(h_hists.size());
+    dh::TemporaryArray<common::Span<Bin>> hists(h_hists.size());
     auto stream = ctx->CUDACtx()->Stream();
     dh::CopyTo(h_ridx_iters, &ridx_iters, stream);
     dh::CopyTo(h_hists, &hists, stream);
@@ -478,7 +515,7 @@ struct HistKernel {
     auto const symbol_bits = matrix.SymbolBits();
     auto launch = [&](auto policy) {
       using Policy = decltype(policy);
-      auto kernel = HistogramKernel<Policy, Accessor, RidxIterSpan>;
+      auto kernel = HistogramKernel<Policy, Accessor, RidxIterSpan, Bin>;
       auto n_blks_per_mp = this->BlocksPerMp(Policy{}, shmem_bytes, kernel);
       auto n_resident_blks_per_target = std::max<std::size_t>(n_blks_per_mp * n_mps / n_targets, 1);
       auto n_entries_per_subsegment =
@@ -500,7 +537,7 @@ struct HistKernel {
         } else {
           launch(HistPolicy<Arch, kDense, kCompressed, false, /*SingleTarget=*/true>{});
         }
-      } else {
+      } else if constexpr (std::is_same_v<Bin, GradientPairInt64>) {
         if (use_shared) {
           launch(HistPolicy<Arch, kDense, kCompressed, true, /*SingleTarget=*/false>{});
         } else {
@@ -511,12 +548,12 @@ struct HistKernel {
   }
 
   // Dispatch the layout of the matrix and the type of the row index.
-  template <typename Accessor>
+  template <typename Accessor, typename Bin>
   void BuildHistogram(Context const* ctx, Accessor const& matrix,
                       FeatureGroups const& feature_groups,
                       linalg::MatrixView<GradientPairInt64 const> gpair,
                       std::vector<common::Span<cuda_impl::RowIndexT const>> const& ridxs,
-                      std::vector<common::Span<GradientPairInt64>> const& hists) {
+                      std::vector<common::Span<Bin>> const& hists) {
     auto dispatch = [&](auto const& ridx_iters) {
       if (matrix.IsDense()) {
         this->DispatchHist<true, true>(ctx, matrix, feature_groups, gpair, ridx_iters, hists);
@@ -561,11 +598,12 @@ void DeviceHistogramBuilder::BuildHistogram(Context const* ctx, EllpackAccessor 
                        {histogram});
 }
 
+template <typename Bin>
 void DeviceHistogramBuilder::BuildHistogram(
     Context const* ctx, EllpackAccessor const& matrix, FeatureGroups const& feature_groups,
     linalg::MatrixView<GradientPairInt64 const> gpair,
     std::vector<common::Span<cuda_impl::RowIndexT const>> const& ridxs,
-    std::vector<common::Span<GradientPairInt64>> const& hists) {
+    std::vector<common::Span<Bin>> const& hists) {
   this->monitor_.Start(__func__);
   std::visit(
       [&](auto&& matrix) {
@@ -574,6 +612,30 @@ void DeviceHistogramBuilder::BuildHistogram(
       matrix);
   this->monitor_.Stop(__func__);
 }
+
+template void DeviceHistogramBuilder::BuildHistogram<std::int32_t>(
+    Context const*, EllpackAccessor const&, FeatureGroups const&,
+    linalg::MatrixView<GradientPairInt64 const>,
+    std::vector<common::Span<cuda_impl::RowIndexT const>> const&,
+    std::vector<common::Span<std::int32_t>> const&);
+
+template void DeviceHistogramBuilder::BuildHistogram<std::int64_t>(
+    Context const*, EllpackAccessor const&, FeatureGroups const&,
+    linalg::MatrixView<GradientPairInt64 const>,
+    std::vector<common::Span<cuda_impl::RowIndexT const>> const&,
+    std::vector<common::Span<std::int64_t>> const&);
+
+template void DeviceHistogramBuilder::BuildHistogram<packed_hist::SignedBin32>(
+    Context const*, EllpackAccessor const&, FeatureGroups const&,
+    linalg::MatrixView<GradientPairInt64 const>,
+    std::vector<common::Span<cuda_impl::RowIndexT const>> const&,
+    std::vector<common::Span<packed_hist::SignedBin32>> const&);
+
+template void DeviceHistogramBuilder::BuildHistogram<GradientPairInt64>(
+    Context const*, EllpackAccessor const&, FeatureGroups const&,
+    linalg::MatrixView<GradientPairInt64 const>,
+    std::vector<common::Span<cuda_impl::RowIndexT const>> const&,
+    std::vector<common::Span<GradientPairInt64>> const&);
 
 void DeviceHistogramBuilder::AllReduceHist(Context const* ctx, bst_node_t nidx,
                                            std::size_t num_histograms) {
@@ -613,14 +675,14 @@ void DeviceHistogramStorage::AllocateChildren(Context const* ctx,
 
 namespace {
 struct SubtractionHists {
-  GradientPairInt64 const* built;
-  GradientPairInt64* sibling;
+  packed_hist::HistogramView parent, built, sibling;
 };
 }  // anonymous namespace
 
 std::vector<bst_node_t> DeviceHistogramBuilder::SubtractHist(
     Context const* ctx, common::Span<bst_node_t const> parents,
-    common::Span<bst_node_t const> build, common::Span<bst_node_t const> siblings) {
+    common::Span<bst_node_t const> build, common::Span<bst_node_t const> siblings,
+    LowBitHistograms* packed) {
   this->monitor_.Start(__func__);
   CHECK_EQ(parents.size(), build.size());
   CHECK_EQ(parents.size(), siblings.size());
@@ -628,11 +690,15 @@ std::vector<bst_node_t> DeviceHistogramBuilder::SubtractHist(
   std::vector<SubtractionHists> h_nodes;
   h_nodes.reserve(parents.size());
   for (std::size_t i = 0; i < parents.size(); ++i) {
-    auto sibling = hist_.ReuseParent(parents[i], siblings[i]);
-    if (sibling.empty()) {
+    using View = packed_hist::HistogramView;
+    auto parent = packed ? packed->TakeParent(parents[i])
+                         : View::Expanded(hist_.ReuseParent(parents[i], siblings[i]));
+    if (!parent.words) {
       need_build.push_back(siblings[i]);
     } else {
-      h_nodes.push_back({hist_.GetNodeHistogram(build[i]).data(), sibling.data()});
+      auto child =
+          packed ? packed->Get(build[i]) : View::Expanded(hist_.GetNodeHistogram(build[i]));
+      h_nodes.push_back({parent, child, packed ? packed->Get(siblings[i]) : parent});
     }
   }
   if (h_nodes.empty()) {
@@ -650,7 +716,7 @@ std::vector<bst_node_t> DeviceHistogramBuilder::SubtractHist(
   dh::LaunchN(n_bins * h_nodes.size(), stream, [=] __device__(std::size_t idx) {
     auto const& node = d_nodes[idx / n_bins];
     auto i = idx % n_bins;
-    node.sibling[i] -= LoadGpair(node.built + i);
+    node.sibling.Store(i, node.parent.Load(i) - node.built.Load(i));
   });
   this->monitor_.Stop(__func__);
   return need_build;

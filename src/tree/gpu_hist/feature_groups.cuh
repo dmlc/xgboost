@@ -7,6 +7,8 @@
 #include <xgboost/host_device_vector.h>
 #include <xgboost/span.h>
 
+#include <cstddef>  // for size_t
+
 namespace xgboost {
 
 // Forward declarations.
@@ -60,8 +62,8 @@ struct FeatureGroupsAccessor {
     return {p_fs[i], p_fs[i + 1] - p_fs[i], bin_segments[i], bin_segments[i + 1] - bin_segments[i]};
   }
   /** @brief The needed shared memory size for the largest group. */
-  [[nodiscard]] std::size_t ShmemSize() const {
-    return sizeof(GradientPairInt64) * this->max_group_bins;
+  [[nodiscard]] std::size_t ShmemSize(std::size_t bin_bytes) const {
+    return bin_bytes * this->max_group_bins;
   }
 };
 
@@ -102,7 +104,8 @@ struct FeatureGroups {
    * @param shm_size Available size of shared memory per thread block (in bytes) used to
    *  compute feature groups.
    */
-  FeatureGroups(common::HistogramCuts const& cuts, bool is_dense, size_t shm_size);
+  FeatureGroups(common::HistogramCuts const& cuts, bool is_dense, size_t shm_size,
+                std::size_t bin_bytes = sizeof(GradientPairInt64));
 
   /**
    * @brief Creates a single feature group containing all features and bins.

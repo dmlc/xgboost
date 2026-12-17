@@ -25,6 +25,7 @@
 #include "gpu_hist/feature_groups.cuh"       // for FeatureGroups
 #include "gpu_hist/histogram.cuh"            // for DeviceHistogramBuilder
 #include "gpu_hist/leaf_sum.cuh"             // for LeafGradSum
+#include "gpu_hist/low_bit_histogram.cuh"
 #include "gpu_hist/row_partitioner.cuh"      // for RowPartitioner
 #include "gpu_hist/sampler.cuh"              // for GradientBasedSampler
 #include "hist/hist_param.h"                 // for HistMakerTrainParam
@@ -87,11 +88,9 @@ struct GoLeftOp {
 
 /** @brief Encode sampling information in the position. */
 struct EncodeOp {
-  linalg::MatrixView<GradientPairInt64 const> d_gpair;
+  SamplingInfo sampling;
   [[nodiscard]] __device__ bst_node_t operator()(RowIndexT ridx, bst_node_t nidx) const {
-    // Scalar tree sampling has one target.
-    bool is_sampled = d_gpair(ridx, 0).GetQuantisedHess() != 0;
-    return SamplePosition::Encode(nidx, is_sampled);
+    return SamplePosition::Encode(nidx, sampling.IsSampled(ridx));
   }
 };
 
@@ -150,10 +149,11 @@ inline void CalcRootSum(Context const* ctx, linalg::MatrixView<GradientPairInt64
 inline void EvaluateSplits(Context const* ctx, DMatrix const* p_fmat,
                            common::HistogramCuts const& cuts,
                            GradientQuantiserGroup const& quantiser, TrainParam const& param,
-                           common::ColumnSampler* column_sampler,
-                           DeviceHistogramBuilder* histogram, GPUHistEvaluator* evaluator,
-                           RegTree const& tree, std::vector<GPUExpandEntry> const& candidates,
-                           common::Span<GPUExpandEntry> h_out) {
+                           common::ColumnSampler* column_sampler, DeviceHistogramBuilder* histogram,
+                           GPUHistEvaluator* evaluator, RegTree const& tree,
+                           std::vector<GPUExpandEntry> const& candidates,
+                           common::Span<GPUExpandEntry> h_out,
+                           LowBitHistograms* low_bit = nullptr) {
   auto stream = ctx->CUDACtx()->Stream();
   if (h_out.empty()) {
     CHECK(candidates.empty());
@@ -170,8 +170,10 @@ inline void EvaluateSplits(Context const* ctx, DMatrix const* p_fmat,
     feature_sets.back()->SetDevice(ctx->Device());
     auto feature_set = feature_sets.back()->ConstDeviceSpan();
     // The node sum is calculated in the last apply tree split.
-    h_inputs.push_back({nidx, depth, parent, evaluator->GetNodeSum(nidx), feature_set,
-                        histogram->GetNodeHistogram(nidx)});
+    h_inputs.push_back(
+        {nidx, depth, parent, evaluator->GetNodeSum(nidx), feature_set,
+         low_bit ? common::Span<GradientPairInt64>{} : histogram->GetNodeHistogram(nidx),
+         low_bit ? low_bit->Get(nidx) : packed_hist::HistogramView{}});
   };
   if (candidates.empty()) {
     push(RegTree::kRoot, 0, RegTree::kInvalidNodeId);
@@ -535,9 +537,7 @@ class MultiTargetHistMaker {
       auto base_rowid = batch_ptr_[k];
       auto n_samples = batch_ptr_.at(k + 1) - base_rowid;
       part->FinalisePosition(ctx_, d_out_position.subspan(base_rowid, n_samples), base_rowid,
-                             [=] XGBOOST_DEVICE(RowIndexT ridx, bst_node_t nidx) -> bst_node_t {
-                               return SamplePosition::Encode(nidx, sampling.IsSampled(ridx));
-                             });
+                             EncodeOp{sampling});
     }
   }
 

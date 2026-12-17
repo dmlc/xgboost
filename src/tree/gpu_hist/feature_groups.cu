@@ -9,9 +9,11 @@
 
 #include "../../common/hist_util.h"  // for HistogramCuts
 #include "feature_groups.cuh"
+#include "xgboost/logging.h"  // for CHECK
 
 namespace xgboost::tree {
-FeatureGroups::FeatureGroups(common::HistogramCuts const& cuts, bool is_dense, size_t shm_size)
+FeatureGroups::FeatureGroups(common::HistogramCuts const& cuts, bool is_dense, size_t shm_size,
+                             std::size_t bin_bytes)
     : max_group_bins{0} {
   // Only use a single feature group for sparse matrices.
   bool single_group = !is_dense;
@@ -27,7 +29,8 @@ FeatureGroups::FeatureGroups(common::HistogramCuts const& cuts, bool is_dense, s
 
   std::vector<std::uint32_t> const& cut_ptrs = cuts.Ptrs();
   // Maximum number of bins that can be placed into shared memory (single target).
-  std::size_t max_shmem_bins = shm_size / sizeof(GradientPairInt64);
+  CHECK_GT(bin_bytes, 0);
+  std::size_t max_shmem_bins = shm_size / bin_bytes;
 
   for (size_t i = 2; i < cut_ptrs.size(); ++i) {
     int last_start = bin_segments_h.back();

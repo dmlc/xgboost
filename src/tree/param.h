@@ -79,6 +79,17 @@ struct TrainParam : public XGBoostParameter<TrainParam> {
 
   double sparse_threshold{DftSparseThreshold()};
 
+  // ------ Low-bit gradient quantization (LightGBM-style) -------.
+  // When enabled, gradients/hessians are coarsened to num_grad_quant_bins levels
+  // before histogram construction (GPU hist). Optional leaf renew refits leaf
+  // weights from the original full-precision gradients after tree structure
+  // is chosen.
+  bool use_quantized_grad{false};
+  int num_grad_quant_bins{4};
+  bool stochastic_rounding{true};
+  bool quant_train_renew_leaf{false};
+  int force_packed_hist_bits;
+
   // declare the parameters
   DMLC_DECLARE_PARAMETER(TrainParam) {
     DMLC_DECLARE_FIELD(learning_rate)
@@ -180,6 +191,30 @@ struct TrainParam : public XGBoostParameter<TrainParam> {
         .set_range(0, 1.0)
         .set_default(DftSparseThreshold())
         .describe("percentage threshold for treating a feature as sparse");
+
+    // ------ Low-bit gradient quantization -------.
+    DMLC_DECLARE_FIELD(use_quantized_grad)
+        .set_default(false)
+        .describe(
+            "Whether to discretize gradients and hessians into num_grad_quant_bins "
+            "levels before histogram construction (GPU hist).");
+    DMLC_DECLARE_FIELD(num_grad_quant_bins)
+        .set_range(2, 127)
+        .set_default(4)
+        .describe(
+            "Number of bins used when use_quantized_grad is enabled. More bins "
+            "are closer to full-precision training.");
+    DMLC_DECLARE_FIELD(force_packed_hist_bits)
+        .set_default(0)
+        .describe("Single-GPU histogram field width: 0 for adaptive, or force 16 or 32 when safe.");
+    DMLC_DECLARE_FIELD(stochastic_rounding)
+        .set_default(true)
+        .describe("Whether to use stochastic rounding when use_quantized_grad is enabled.");
+    DMLC_DECLARE_FIELD(quant_train_renew_leaf)
+        .set_default(false)
+        .describe(
+            "When use_quantized_grad is enabled, refit leaf weights from original "
+            "full-precision gradients after the tree structure is grown.");
 
     // add alias of parameters
     DMLC_DECLARE_ALIAS(reg_lambda, lambda);

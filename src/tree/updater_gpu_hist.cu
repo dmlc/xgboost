@@ -31,6 +31,7 @@
 #include "gpu_hist/expand_entry.cuh"
 #include "gpu_hist/feature_groups.cuh"  // for FeatureGroups
 #include "gpu_hist/histogram.cuh"
+#include "gpu_hist/low_bit_histogram.cuh"  // for LowBitHistograms
 #include "gpu_hist/quantiser.cuh"        // for GradientQuantiser
 #include "gpu_hist/row_partitioner.cuh"  // for RowPartitioner
 #include "gpu_hist/sampler.cuh"          // for GradientBasedSampler
@@ -74,6 +75,11 @@ struct GPUHistMakerDevice {
   RowPartitionerBatches partitioners_;
 
   DeviceHistogramBuilder histogram_;
+  LowBitHistograms low_bit_hist_;
+  std::unique_ptr<FeatureGroups> feature_groups_16_;
+  std::unique_ptr<FeatureGroups> feature_groups_32_;
+  // Thrust maps seeds 0 and 1 to the same initial state.
+  std::uint32_t rounding_seed_{1};
   std::vector<bst_idx_t> const batch_ptr_;
   HistMakerTrainParam const* hist_param_;
   std::shared_ptr<common::HistogramCuts const> const cuts_;
@@ -108,6 +114,13 @@ struct GPUHistMakerDevice {
         param{std::move(_param)},
         sampler{std::make_unique<cuda_impl::Sampler>(info.num_row_, param.subsample,
                                                      param.sampling_method)} {
+    if (param.use_quantized_grad) {
+      auto budget = HistShmemBytes(ctx_->Ordinal());
+      feature_groups_16_ =
+          std::make_unique<FeatureGroups>(*cuts_, dense_compressed, budget, sizeof(std::int32_t));
+      feature_groups_32_ =
+          std::make_unique<FeatureGroups>(*cuts_, dense_compressed, budget, sizeof(std::int64_t));
+    }
     CHECK(column_sampler_);
     monitor.Init(std::string("GPUHistMakerDevice") + ctx_->Device().Name());
   }
@@ -121,11 +134,20 @@ struct GPUHistMakerDevice {
 
     auto const& info = p_fmat->Info();
 
-    this->quantiser = std::make_unique<GradientQuantiserGroup>(
-        ctx_, linalg::MakeVec(this->ctx_->Device(), dh_gpair->ConstDeviceSpan()));
-    auto gpair =
-        linalg::MakeTensorView(this->ctx_, dh_gpair->ConstDeviceSpan(), dh_gpair->Size(), 1);
-    CalcQuantizedGpairs(this->ctx_, gpair, this->quantiser->DeviceSpan(), &this->d_gpair);
+    auto gpair = linalg::MakeTensorView(ctx_, dh_gpair->ConstDeviceSpan(), dh_gpair->Size(), 1);
+    if (param.use_quantized_grad) {
+      CHECK(!collective::IsDistributed()) << "Low-bit GPU hist requires a single GPU.";
+      quantiser = std::make_unique<GradientQuantiserGroup>(ctx_, gpair, param.num_grad_quant_bins);
+      CHECK(param.force_packed_hist_bits != 16 || !quantiser->HasNegativeHessian())
+          << "Negative Hessians require at least 32-bit histogram fields.";
+      low_bit_hist_.Reset(cuts_->TotalBins(),
+                          hist_param_->MaxCachedHistNodes(ctx_->Device(), cuts_->TotalBins()));
+      CalcLowBitGpairs(ctx_, gpair, (*quantiser)[0], param.stochastic_rounding, rounding_seed_++,
+                       &d_gpair);
+    } else {
+      quantiser = std::make_unique<GradientQuantiserGroup>(ctx_, gpair);
+      CalcQuantizedGpairs(this->ctx_, gpair, this->quantiser->DeviceSpan(), &this->d_gpair);
+    }
 
     /**
      * Sampling
@@ -162,32 +184,69 @@ struct GPUHistMakerDevice {
                       common::Span<GPUExpandEntry> h_out) {
     cuda_impl::EvaluateSplits(this->ctx_, p_fmat, *this->cuts_, *this->quantiser, this->param,
                               this->column_sampler_.get(), &this->histogram_,
-                              this->evaluator_.get(), tree, candidates, h_out);
+                              this->evaluator_.get(), tree, candidates, h_out,
+                              param.use_quantized_grad ? &low_bit_hist_ : nullptr);
+    low_bit_hist_.Trim();
+  }
+
+  [[nodiscard]] std::uint8_t BitsForRows(bst_idx_t rows) const {
+    // Gradient-based sampling reweights retained rows and can exceed the original row bound.
+    if (param.subsample < 1 && param.sampling_method == TrainParam::kGradientBased) {
+      return 64;
+    }
+    auto bits = packed_hist::HistBitsForLeaf(rows, param.num_grad_quant_bins);
+    if (quantiser->HasNegativeHessian()) {
+      bits = std::max<std::uint8_t>(32, bits);
+    }
+    if (param.force_packed_hist_bits != 0) {
+      CHECK(param.force_packed_hist_bits == 16 || param.force_packed_hist_bits == 32)
+          << "force_packed_hist_bits must be 0, 16, or 32.";
+      CHECK_GE(param.force_packed_hist_bits, bits) << "Forced histogram width would risk overflow.";
+      return param.force_packed_hist_bits;
+    }
+    return bits;
+  }
+
+  // Each batch contains only nodes with the same histogram field width.
+  template <typename Bin>
+  void BuildBatch(EllpackAccessor const& acc, std::int32_t page,
+                  std::vector<bst_node_t> const& nodes, FeatureGroups const& groups) {
+    std::vector<common::Span<cuda_impl::RowIndexT const>> rows;
+    std::vector<common::Span<Bin>> hists;
+    for (auto nidx : nodes) {
+      auto view = param.use_quantized_grad
+                      ? low_bit_hist_.Get(nidx)
+                      : packed_hist::HistogramView::Expanded(histogram_.GetNodeHistogram(nidx));
+      // Each bin stores two equally wide fields: gradient and Hessian.
+      if (view.bits != sizeof(Bin) * 8 / 2) {
+        continue;
+      }
+      auto indices = partitioners_.At(page)->GetRows(nidx);
+      if (!indices.empty()) {
+        rows.push_back(indices);
+        hists.emplace_back(reinterpret_cast<Bin*>(view.words), cuts_->TotalBins());
+      }
+    }
+    if (!rows.empty()) {
+      auto gpairs = d_gpair.View(ctx_->Device());
+      histogram_.BuildHistogram(ctx_, acc, groups, gpairs, rows, hists);
+    }
   }
 
   // Build histograms for all the nodes in one kernel launch.
   void BuildHist(EllpackPage const& page, std::int32_t k,
                  std::vector<bst_node_t> const& build_nidx) {
     monitor.Start(__func__);
-    std::vector<common::Span<GradientPairInt64>> h_hists;
-    std::vector<common::Span<cuda_impl::RowIndexT const>> h_ridxs;
-    for (auto nidx : build_nidx) {
-      auto d_ridx = partitioners_.At(k)->GetRows(nidx);
-      if (d_ridx.empty()) {
-        // An external memory page or a row-split worker can have no rows for a node.
-        continue;
+    auto acc = page.Impl()->GetDeviceEllpack(ctx_, {});
+    if (param.use_quantized_grad) {
+      if (quantiser->HasNegativeHessian()) {
+        this->BuildBatch<packed_hist::SignedBin32>(acc, k, build_nidx, *feature_groups_32_);
+      } else {
+        this->BuildBatch<std::int32_t>(acc, k, build_nidx, *feature_groups_16_);
+        this->BuildBatch<std::int64_t>(acc, k, build_nidx, *feature_groups_32_);
       }
-      h_ridxs.push_back(d_ridx);
-      h_hists.push_back(histogram_.GetNodeHistogram(nidx));
     }
-    if (h_ridxs.empty()) {
-      monitor.Stop(__func__);
-      return;
-    }
-
-    auto acc = page.Impl()->GetDeviceEllpack(this->ctx_, {});
-    auto gpair = this->d_gpair.View(this->ctx_->Device());
-    this->histogram_.BuildHistogram(ctx_, acc, *feature_groups_, gpair, h_ridxs, h_hists);
+    this->BuildBatch<GradientPairInt64>(acc, k, build_nidx, *feature_groups_);
     monitor.Stop(__func__);
   }
 
@@ -199,10 +258,13 @@ struct GPUHistMakerDevice {
 
     // Reduce all in one go
     // This gives much better latency in a distributed setting when processing a large batch
-    this->histogram_.AllReduceHist(ctx_, nodes.build.front(), nodes.build.size());
+    if (!param.use_quantized_grad) {
+      this->histogram_.AllReduceHist(ctx_, nodes.build.front(), nodes.build.size());
+    }
     // Perform subtraction for sibling nodes
     auto need_build =
-        this->histogram_.SubtractHist(ctx_, nodes.parents, nodes.build, nodes.siblings);
+        this->histogram_.SubtractHist(ctx_, nodes.parents, nodes.build, nodes.siblings,
+                                      param.use_quantized_grad ? &low_bit_hist_ : nullptr);
     if (need_build.empty()) {
       this->monitor.Stop(__func__);
       return;
@@ -214,8 +276,10 @@ struct GPUHistMakerDevice {
       this->BuildHist(page, k, need_build);
       ++k;
     }
-    for (auto nidx : need_build) {
-      this->histogram_.AllReduceHist(ctx_, nidx, 1);
+    if (!param.use_quantized_grad) {
+      for (auto nidx : need_build) {
+        this->histogram_.AllReduceHist(ctx_, nidx, 1);
+      }
     }
     this->monitor.Stop(__func__);
   }
@@ -259,8 +323,10 @@ struct GPUHistMakerDevice {
     auto hist_nodes = cuda_impl::AssignNodes(*p_tree, candidates);
     auto prefetch_copy = !hist_nodes.build.empty() && this->NeedCopy(p_fmat, candidates);
 
-    this->histogram_.AllocateChildren(ctx_, hist_nodes.parents, hist_nodes.build,
-                                      hist_nodes.siblings);
+    if (!param.use_quantized_grad) {
+      this->histogram_.AllocateChildren(ctx_, hist_nodes.parents, hist_nodes.build,
+                                        hist_nodes.siblings);
+    }
 
     monitor.Start("Partition-BuildHist");
 
@@ -276,6 +342,24 @@ struct GPUHistMakerDevice {
         partitioners_.At(k)->UpdatePositionBatch(ctx_, *p_tree, partitions, go_left);
         monitor.Stop("UpdatePositionBatch");
 
+        if (param.use_quantized_grad && k == 0) {
+          // Multi-page construction starts before later pages have been partitioned.
+          // The dataset row count is a safe upper bound across all pages.
+          auto bits_for_node = [&](bst_node_t nidx) {
+            auto rows = partitioners_.Size() == 1 ? partitioners_.At(k)->GetRows(nidx).size()
+                                                  : p_fmat->Info().num_row_;
+            return this->BitsForRows(rows);
+          };
+          std::vector<LowBitHistograms::Allocation> batch;
+          batch.reserve(2 * hist_nodes.parents.size());
+          for (std::size_t i = 0; i < hist_nodes.parents.size(); ++i) {
+            auto built = hist_nodes.build[i];
+            auto sibling = hist_nodes.siblings[i];
+            batch.push_back({built, bits_for_node(built)});
+            batch.push_back({sibling, bits_for_node(sibling), hist_nodes.parents[i]});
+          }
+          low_bit_hist_.Allocate(ctx_, batch);
+        }
         // Build histograms.
         this->BuildHist(page, k, hist_nodes.build);
       });
@@ -323,7 +407,7 @@ struct GPUHistMakerDevice {
     p_out_position->Resize(p_fmat->Info().num_row_);
     auto d_out_position = p_out_position->DeviceSpan();
 
-    auto gpair = this->d_gpair.View(this->ctx_->Device());
+    auto encode = cuda_impl::EncodeOp{sampler->GetSamplingInfo()};
 
     if (!p_fmat->SingleColBlock()) {
       for (std::size_t k = 0; k < partitioners_.Size(); ++k) {
@@ -332,7 +416,7 @@ struct GPUHistMakerDevice {
         auto base_ridx = batch_ptr_[k];
         auto n_samples = batch_ptr_.at(k + 1) - base_ridx;
         part->FinalisePosition(ctx_, d_out_position.subspan(base_ridx, n_samples), base_ridx,
-                               cuda_impl::EncodeOp{gpair});
+                               encode);
       }
       return;
     }
@@ -355,7 +439,7 @@ struct GPUHistMakerDevice {
                                                                     dh::ToSpan(segments),
                                                                     dh::ToSpan(categories),
                                                                     {d_matrix},
-                                                                    cuda_impl::EncodeOp{gpair}});
+                                                                    encode});
       });
     }
   }
@@ -400,14 +484,20 @@ struct GPUHistMakerDevice {
     this->evaluator_->AllocNodeSum(kRootNIdx);
     cuda_impl::CalcRootSum(ctx_, this->d_gpair.View(ctx_->Device()),
                            this->evaluator_->GetNodeSum(kRootNIdx));
-    histogram_.AllocateHistograms(ctx_, {kRootNIdx});
+    if (param.use_quantized_grad) {
+      low_bit_hist_.Allocate(ctx_, {{kRootNIdx, this->BitsForRows(p_fmat->Info().num_row_)}});
+    } else {
+      histogram_.AllocateHistograms(ctx_, {kRootNIdx});
+    }
     std::int32_t k = 0;
     CHECK_EQ(p_fmat->NumBatches(), this->partitioners_.Size());
     for (auto const& page : p_fmat->GetBatches<EllpackPage>(ctx_, StaticBatch(true))) {
       this->BuildHist(page, k, {kRootNIdx});
       ++k;
     }
-    this->histogram_.AllReduceHist(ctx_, kRootNIdx, 1);
+    if (!param.use_quantized_grad) {
+      this->histogram_.AllReduceHist(ctx_, kRootNIdx, 1);
+    }
 
     // Generate first split
     auto entry = this->pinned.GetSpan<GPUExpandEntry>(1);
@@ -417,6 +507,46 @@ struct GPUHistMakerDevice {
 
     this->monitor.Stop(__func__);
     return entry[0];
+  }
+
+  void RenewTreeLeaf(RegTree* p_tree, HostDeviceVector<GradientPair> const& original,
+                     HostDeviceVector<bst_node_t> const& position) {
+    this->monitor.Start(__func__);
+    original.SetDevice(this->ctx_->Device());
+    position.SetDevice(this->ctx_->Device());
+
+    auto n_nodes = static_cast<std::size_t>(p_tree->NumNodes());
+    auto stream = this->ctx_->CUDACtx()->Stream();
+    dh::DeviceUVector<GradientPairPrecise> d_sums(n_nodes, GradientPairPrecise{}, stream);
+    auto d_leaf_sums = dh::ToSpan(d_sums);
+    auto d_gpair = original.ConstDeviceSpan();
+    auto d_pos = position.ConstDeviceSpan();
+    CHECK_EQ(d_gpair.size(), d_pos.size());
+
+    dh::LaunchN(d_pos.size(), stream, [=] __device__(std::size_t i) {
+      auto encoded = d_pos[i];
+      if (!SamplePosition::IsValid(encoded)) {
+        return;
+      }
+      auto nidx = SamplePosition::Decode(encoded);
+      auto g = d_gpair[i];
+      dh::AtomicAddGpair(&d_leaf_sums[nidx], GradientPairPrecise{g.GetGrad(), g.GetHess()});
+    });
+
+    std::vector<GradientPairPrecise> h_sums;
+    dh::CopyTo(d_leaf_sums, &h_sums, stream);
+    stream.Sync();
+
+    auto tree = p_tree->HostScView();
+    for (bst_node_t nidx = 0; nidx < static_cast<bst_node_t>(n_nodes); ++nidx) {
+      if (!tree.IsLeaf(nidx)) {
+        continue;
+      }
+      auto weight = CalcWeight(this->param, h_sums[nidx]);
+      p_tree->Stat(nidx).sum_hess = static_cast<float>(h_sums[nidx].GetHess());
+      p_tree->Stat(nidx).base_weight = weight;
+    }
+    this->monitor.Stop(__func__);
   }
 
   void UpdateTree(HostDeviceVector<GradientPair>* gpair_all, DMatrix* p_fmat, RegTree* p_tree,
@@ -448,6 +578,9 @@ struct GPUHistMakerDevice {
       CHECK_GE(p_tree->NumNodes(), this->partitioners_.Front()->GetNumNodes());
     }
     this->FinalisePosition(p_fmat, p_tree, p_out_position);
+    if (param.use_quantized_grad && param.quant_train_renew_leaf) {
+      this->RenewTreeLeaf(p_tree, *gpair_all, *p_out_position);
+    }
     p_tree->FinalizeLeaves(param.learning_rate);
   }
 };
@@ -509,6 +642,7 @@ class GPUHistMaker : public TreeUpdater {
       }
       this->InitData(param, p_fmat);
       if (p_tree->IsMultiTarget()) {
+        CHECK(!param->use_quantized_grad) << "Low-bit GPU hist requires scalar leaves.";
         p_mtimpl_->UpdateTree(in_gpair, p_fmat, p_tree, &out_position[t_idx]);
       } else {
         CHECK_EQ(in_gpair->gpair.Shape(1), 1);
@@ -604,6 +738,7 @@ class GPUGlobalApproxMaker : public TreeUpdater {
     monitor_.Start(__func__);
 
     this->InitDataOnce();
+    CHECK(!param->use_quantized_grad) << "Low-bit training requires tree_method=hist.";
     auto gpair = in_gpair->Grad();
     // build tree
     hess_.resize(gpair->Size());
