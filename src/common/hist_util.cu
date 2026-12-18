@@ -6,20 +6,18 @@
 #include <thrust/execution_policy.h>
 #include <thrust/iterator/discard_iterator.h>
 #include <thrust/iterator/transform_iterator.h>
-#include <thrust/iterator/transform_output_iterator.h>
+#include <thrust/scan.h>  // for inclusive_scan_by_key
 #include <thrust/sort.h>
 #include <xgboost/logging.h>
 
 #include <algorithm>
-#include <cstddef>            // for size_t
-#include <cstdint>            // for int64_t
-#include <cub/util_type.cuh>  // for KeyValuePair
-#include <cuda/std/tuple>     // for get, tuple
-#include <iterator>           // for iterator_traits
+#include <cstddef>         // for size_t
+#include <cstdint>         // for int64_t
+#include <cuda/std/tuple>  // for get, tuple
 #include <utility>
 #include <vector>
 
-#include "algorithm.cuh"  // for InclusiveScan, SegmentedSum
+#include "algorithm.cuh"  // for SegmentedSum
 #include "categorical.h"
 #include "cuda_compat.cuh"    // for CUDA compatibility
 #include "cuda_context.cuh"   // for CUDAContext
@@ -37,6 +35,18 @@ size_t RequiredSampleCutsPerColumn(int max_bins, size_t num_rows) {
   size_t num_cuts = WQuantileSketch::LimitSizeLevel(num_rows, eps);
   return std::min(num_cuts, num_rows);
 }
+
+// Thrust requires a copy-assignable output iterator, so use a named functor.
+template <typename KeyIt>
+struct WriteWeight {
+  KeyIt keys;
+  FloatQuantiser const* quantisers;
+  Span<float> weights;
+
+  XGBOOST_DEVICE void operator()(std::size_t i, std::int64_t sum) const {
+    weights[i] = quantisers[keys[i]].ToFloatingPoint(sum);
+  }
+};
 
 /**
  * @brief Compute in-place inclusive weight sums with a fixed-point scale per key.
@@ -64,23 +74,11 @@ void QuantisedInclusiveSumByKey(Context const* ctx, KeyIt keys, Span<std::size_t
     d_quant[k] = FloatQuantiser{d_totals[k], offsets[k + 1] - offsets[k]};
   });
 
-  // Carry the key through the scan so the output can recover its scale without
-  // materialising a separate array of fixed-point weights.
-  using Pair = cub::KeyValuePair<typename std::iterator_traits<KeyIt>::value_type, std::int64_t>;
-  auto in = dh::MakeIndexTransformIter([=] XGBOOST_DEVICE(std::size_t i) {
-    auto k = keys[i];
-    return Pair{k, d_quant[k].ToFixedPoint(weights[i])};
-  });
-  auto out = thrust::make_transform_output_iterator(weights.data(), [=] XGBOOST_DEVICE(Pair v) {
-    return d_quant[v.key].ToFloatingPoint(v.value);
-  });
-  auto sum = [] XGBOOST_DEVICE(Pair l, Pair r) {
-    if (l.key == r.key) {
-      r.value += l.value;
-    }
-    return r;
-  };
-  InclusiveScan(ctx, in, out, sum, weights.size());
+  // Convert on read and write so the fixed-point sums need no separate weight buffer.
+  auto in = dh::MakeIndexTransformIter(
+      [=] XGBOOST_DEVICE(std::size_t i) { return d_quant[keys[i]].ToFixedPoint(weights[i]); });
+  auto out = dh::make_tabulate_output_iterator(WriteWeight<KeyIt>{keys, d_quant, weights});
+  thrust::inclusive_scan_by_key(ctx->CUDACtx()->CTP(), keys, keys + weights.size(), in, out);
 }
 
 void SortByWeight(Context const* ctx, Span<std::size_t const> columns_ptr,
