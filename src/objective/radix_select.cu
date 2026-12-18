@@ -95,9 +95,10 @@ void RadixSelectCuda(Context const* ctx, linalg::Matrix<float> const& values,
       auto bin = (key >> shift) & (kRadixBins - 1);
       auto w = d_weights[row];
       auto mass = static_cast<std::uint64_t>(quantiser.ToFixedPoint(w));
-      // Preserve the support of positive weights for the minimum and maximum quantiles.
+      // Preserve tiny positive weights at the endpoints without biasing interior quantiles.
       if (w > 0.0f && mass == 0) {
-        mass = 1;
+        auto alpha = d_alphas[output % n_alphas];
+        mass = (alpha == 0.0f || alpha == 1.0f) ? 1 : 0;
       }
       atomicAdd(&d_histogram(output * kRadixBins + bin), mass);
     });
