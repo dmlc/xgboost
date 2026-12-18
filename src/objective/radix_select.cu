@@ -6,7 +6,7 @@
 #include <dmlc/registry.h>  // for DMLC_REGISTRY_FILE_TAG
 
 #include <array>    // std::array
-#include <cmath>    // frexpf, ldexpf
+#include <cmath>    // std::ceil
 #include <cstddef>  // std::size_t
 #include <cstdint>  // std::uint32_t
 
@@ -27,23 +27,18 @@ constexpr std::size_t kRadixBins{std::size_t{1} << kRadixBits};
 constexpr std::size_t kRadixPasses{sizeof(float) * 8 / kRadixBits};
 
 // Return the one-based rank ceil(alpha * total), with rank zero reserved for empty input.
-// A double cannot represent all fixed-point totals. Split alpha into a 64-bit fraction
-// and a power of two so rounding never moves a quantile across an exact bin boundary.
 __device__ std::uint64_t QuantileRank(float alpha, std::uint64_t total) {
   if (total == 0 || alpha == 1.0f) {
     return total;
   }
-  // Since total < 2^64, alpha <= 2^-64 always selects the first rank.
-  // same as `std::ldexp(1.0f, -std::numeric_limits<std::uint64_t>::digits)`
-  constexpr float kFirstRankThreshold{0x1p-64f};
-  if (alpha <= kFirstRankThreshold) {
+  if (alpha == 0.0f) {
     return 1;
   }
-  int exponent;
-  auto fraction = static_cast<std::uint64_t>(ldexpf(frexpf(alpha, &exponent), 64));
-  // Round up the high half of the product, then divide by 2^(-exponent), rounding up.
-  auto rank = __umul64hi(total, fraction) + (total * fraction != 0);
-  return ((rank - 1) >> -exponent) + 1;
+  // Keep median ties exact even when the fixed-point total cannot fit in a double.
+  if (alpha == 0.5f) {
+    return total / 2 + total % 2;
+  }
+  return static_cast<std::uint64_t>(std::ceil(alpha * static_cast<double>(total)));
 }
 
 void RadixSelectCuda(Context const* ctx, linalg::Matrix<float> const& values,
