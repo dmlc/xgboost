@@ -1,5 +1,6 @@
-from typing import Type
+from typing import Tuple, Type
 
+import numpy as np
 import pytest
 
 import xgboost as xgb
@@ -16,8 +17,9 @@ from xgboost.testing.monotone_constraints import (
 
 
 class TestMonotoneConstraints:
-    def test_monotone_constraints_tuple(self) -> None:
-        params_for_constrained = {"monotone_constraints": (1, -1)}
+    @pytest.mark.parametrize("constraints", [(1, -1), (np.int64(1), np.int64(-1))])
+    def test_monotone_constraints_tuple(self, constraints: Tuple[int, int]) -> None:
+        params_for_constrained = {"monotone_constraints": constraints}
         constrained = xgb.train(params_for_constrained, training_dset)
         assert is_correctly_constrained(constrained)
 
