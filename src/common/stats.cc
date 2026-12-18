@@ -3,49 +3,19 @@
  */
 #include "stats.h"
 
-#include <cstddef>  // std::size_t
-#include <numeric>  // std::accumulate
+#include <algorithm>  // std::max
+#include <cstddef>    // std::size_t
+#include <cstdint>    // std::int64_t
+#include <numeric>    // std::accumulate
 
 #include "../collective/aggregator.h"    // for GlobalSum
-#include "linalg_op.h"                   // for Matrix
 #include "numeric.h"                     // for TransformReduce
-#include "optional_weight.h"             // OptionalWeights
-#include "transform_iterator.h"          // MakeIndexTransformIter
 #include "xgboost/context.h"             // Context
 #include "xgboost/host_device_vector.h"  // HostDeviceVector
-#include "xgboost/linalg.h"              // Tensor, UnravelIndex, Apply
+#include "xgboost/linalg.h"              // Matrix, Vector, Zeros
 #include "xgboost/logging.h"             // CHECK_EQ
 
 namespace xgboost::common {
-void Median(Context const* ctx, linalg::Matrix<float> const& t,
-            HostDeviceVector<float> const& weights, linalg::Tensor<float, 1>* out) {
-  if (ctx->IsCUDA()) {
-    weights.SetDevice(ctx->Device());
-    auto opt_weights = OptionalWeights(weights.ConstDeviceSpan());
-    auto t_v = t.View(ctx->Device());
-    cuda_impl::Median(ctx, t_v, opt_weights, out);
-    return;
-  }
-
-  auto opt_weights = OptionalWeights(weights.ConstHostSpan());
-  auto t_v = t.HostView();
-  out->Reshape(t.Shape(1));
-  auto h_out = out->HostView();
-  for (std::size_t i{0}; i < t.Shape(1); ++i) {
-    auto ti_v = t_v.Slice(linalg::All(), i);
-    auto iter = linalg::cbegin(ti_v);
-    float q{0};
-    if (opt_weights.Empty()) {
-      q = common::Quantile(ctx, 0.5, iter, iter + ti_v.Size());
-    } else {
-      CHECK_NE(t_v.Shape(1), 0);
-      auto w_it = common::MakeIndexTransformIter([&](std::size_t i) { return opt_weights[i]; });
-      q = common::WeightedQuantile(ctx, 0.5, iter, iter + ti_v.Size(), w_it);
-    }
-    h_out(i) = q;
-  }
-}
-
 void Mean(Context const* ctx, linalg::VectorView<float const> v, linalg::Vector<float>* out) {
   out->SetDevice(ctx->Device());
   out->Reshape(1);
