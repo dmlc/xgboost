@@ -252,7 +252,10 @@ void ProcessWeightedBatch(Context const* ctx, const SparsePage& page, MetaInfo c
     }
   }
 
-  // sketch with hessian as weight
+  // Custom objectives can supply negative Hessians. Clip them before computing
+  // sketch weights so the fixed-point scale bounds every prefix sum.
+  auto clipped = dh::MakeTransformIterator<float>(
+      hessian.data(), [] XGBOOST_DEVICE(float h) { return std::max(h, 0.0f); });
   p_out_weight->Resize(info.num_row_);
   auto d_weight_out = p_out_weight->DeviceSpan();
   if (!info.weights_.Empty()) {
@@ -267,7 +270,7 @@ void ProcessWeightedBatch(Context const* ctx, const SparsePage& page, MetaInfo c
           << "Weight size should equal to number of groups.";
       thrust::for_each_n(cuctx->CTP(), dh::make_counting_iterator(0ul), hessian.size(),
                          [=] XGBOOST_DEVICE(std::size_t i) {
-                           d_weight_out[i] = d_weight[dh::SegmentId(d_group_ptr, i)] * hessian(i);
+                           d_weight_out[i] = d_weight[dh::SegmentId(d_group_ptr, i)] * clipped[i];
                          });
     } else {
       CHECK_EQ(hessian.size(), info.num_row_);
@@ -275,13 +278,11 @@ void ProcessWeightedBatch(Context const* ctx, const SparsePage& page, MetaInfo c
       CHECK_EQ(hessian.size(), d_weight_out.size());
       thrust::for_each_n(
           cuctx->CTP(), dh::make_counting_iterator(0ul), hessian.size(),
-          [=] XGBOOST_DEVICE(std::size_t i) { d_weight_out[i] = d_weight[i] * hessian(i); });
+          [=] XGBOOST_DEVICE(std::size_t i) { d_weight_out[i] = d_weight[i] * clipped[i]; });
     }
   } else {
-    // copy hessian as weight
     CHECK_EQ(d_weight_out.size(), hessian.size());
-    dh::safe_cuda(cudaMemcpyAsync(d_weight_out.data(), hessian.data(), hessian.size_bytes(),
-                                  cudaMemcpyDefault));
+    thrust::copy_n(cuctx->CTP(), clipped, hessian.size(), d_weight_out.data());
   }
   return d_weight_out;
 }
