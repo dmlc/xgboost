@@ -6,19 +6,24 @@
 #include <thrust/execution_policy.h>
 #include <thrust/iterator/discard_iterator.h>
 #include <thrust/iterator/transform_iterator.h>
-#include <thrust/reduce.h>
+#include <thrust/iterator/transform_output_iterator.h>
 #include <thrust/sort.h>
 #include <xgboost/logging.h>
 
 #include <algorithm>
-#include <cstddef>         // for size_t
-#include <cuda/std/tuple>  // for get, tuple
+#include <cstddef>            // for size_t
+#include <cstdint>            // for int64_t
+#include <cub/util_type.cuh>  // for KeyValuePair
+#include <cuda/std/tuple>     // for get, tuple
+#include <iterator>           // for iterator_traits
 #include <utility>
 #include <vector>
 
+#include "algorithm.cuh"  // for InclusiveScan, SegmentedSum
 #include "categorical.h"
-#include "cuda_compat.cuh"   // for CUDA compatibility
-#include "cuda_context.cuh"  // for CUDAContext
+#include "cuda_compat.cuh"    // for CUDA compatibility
+#include "cuda_context.cuh"   // for CUDAContext
+#include "deterministic.cuh"  // for FloatQuantiser
 #include "device_helpers.cuh"
 #include "hist_util.cuh"
 #include "hist_util.h"
@@ -33,19 +38,60 @@ size_t RequiredSampleCutsPerColumn(int max_bins, size_t num_rows) {
   return std::min(num_cuts, num_rows);
 }
 
-void SortByWeight(Context const* ctx, dh::device_vector<float>* weights,
-                  dh::device_vector<Entry>* sorted_entries) {
-  // Sort both entries and wegihts.
-  auto cuctx = ctx->CUDACtx();
-  CHECK_EQ(weights->size(), sorted_entries->size());
-  thrust::sort_by_key(cuctx->TP(), sorted_entries->begin(), sorted_entries->end(), weights->begin(),
-                      detail::EntryCompareOp());
+/**
+ * @brief Compute in-place inclusive weight sums with a fixed-point scale per key.
+ *
+ * Keys must be grouped so that [offsets[k], offsets[k + 1]) contains all entries for
+ * key k. Empty segments are allowed.
+ */
+template <typename KeyIt>
+void QuantisedInclusiveSumByKey(Context const* ctx, KeyIt keys, Span<std::size_t const> offsets,
+                                Span<float> weights) {
+  if (weights.empty()) {
+    return;
+  }
 
-  // Scan weights
-  thrust::inclusive_scan_by_key(
-      cuctx->CTP(), sorted_entries->begin(), sorted_entries->end(), weights->begin(),
-      weights->begin(),
-      [=] __device__(const Entry& a, const Entry& b) { return a.index == b.index; });
+  // Sparse columns can have very different totals. A single scale could round all
+  // weights in a light column to zero.
+  auto stream = ctx->CUDACtx()->Stream();
+  auto n_keys = offsets.size() - 1;
+  dh::CachingDeviceUVector<double> totals(n_keys);
+  SegmentedSum(stream, weights.data(), totals.data(), n_keys, offsets.data(), offsets.data() + 1);
+  dh::CachingDeviceUVector<FloatQuantiser> quantisers(n_keys);
+  auto d_quant = quantisers.data();
+  auto d_totals = totals.data();
+  dh::LaunchN(n_keys, stream, [=] __device__(std::size_t k) {
+    d_quant[k] = FloatQuantiser{d_totals[k], offsets[k + 1] - offsets[k]};
+  });
+
+  // Carry the key through the scan so the output can recover its scale without
+  // materialising a separate array of fixed-point weights.
+  using Pair = cub::KeyValuePair<typename std::iterator_traits<KeyIt>::value_type, std::int64_t>;
+  auto in = dh::MakeIndexTransformIter([=] XGBOOST_DEVICE(std::size_t i) {
+    auto k = keys[i];
+    return Pair{k, d_quant[k].ToFixedPoint(weights[i])};
+  });
+  auto out = thrust::make_transform_output_iterator(weights.data(), [=] XGBOOST_DEVICE(Pair v) {
+    return d_quant[v.key].ToFloatingPoint(v.value);
+  });
+  auto sum = [] XGBOOST_DEVICE(Pair l, Pair r) {
+    if (l.key == r.key) {
+      r.value += l.value;
+    }
+    return r;
+  };
+  InclusiveScan(ctx, in, out, sum, weights.size());
+}
+
+void SortByWeight(Context const* ctx, Span<std::size_t const> columns_ptr,
+                  dh::device_vector<float>* weights, dh::device_vector<Entry>* sorted_entries) {
+  CHECK_EQ(weights->size(), sorted_entries->size());
+  thrust::sort_by_key(ctx->CUDACtx()->TP(), sorted_entries->begin(), sorted_entries->end(),
+                      weights->begin(), detail::EntryCompareOp());
+
+  auto columns = dh::MakeTransformIterator<bst_feature_t>(
+      sorted_entries->data().get(), [] XGBOOST_DEVICE(Entry const& e) { return e.index; });
+  QuantisedInclusiveSumByKey(ctx, columns, columns_ptr, dh::ToSpan(*weights));
 }
 
 void RemoveDuplicatedCategories(Context const* ctx, MetaInfo const& info,
@@ -132,6 +178,16 @@ void ProcessWeightedBatch(Context const* ctx, const SparsePage& page, MetaInfo c
     sorted_entries = dh::device_vector<Entry>(h_data.begin() + begin, h_data.begin() + end);
   }
 
+  dh::caching_device_vector<size_t> column_sizes_scan;
+  data::IsValidFunctor dummy_is_valid(std::numeric_limits<float>::quiet_NaN());
+  auto batch_it = dh::MakeTransformIterator<data::COOTuple>(
+      sorted_entries.data().get(), [] __device__(Entry const& e) -> data::COOTuple {
+        return {0, e.index, e.fvalue};  // row_idx is not needed for scanning column size.
+      });
+  detail::GetColumnSizesScan(ctx->CUDACtx(), ctx->Device(), info.num_col_,
+                             IterSpan{batch_it, sorted_entries.size()}, dummy_is_valid,
+                             &column_sizes_scan);
+
   bst_idx_t base_rowid = page.base_rowid;
 
   dh::device_vector<float> entry_weight;
@@ -149,21 +205,12 @@ void ProcessWeightedBatch(Context const* ctx, const SparsePage& page, MetaInfo c
                          std::size_t ridx = dh::SegmentId(row_ptrs, element_idx);
                          d_temp_weight[idx] = sample_weight[ridx + base_rowid];
                        });
-    detail::SortByWeight(ctx, &entry_weight, &sorted_entries);
+    detail::SortByWeight(ctx, dh::ToSpan(column_sizes_scan), &entry_weight, &sorted_entries);
   } else {
     thrust::sort(cuctx->TP(), sorted_entries.begin(), sorted_entries.end(),
                  detail::EntryCompareOp());
   }
 
-  dh::caching_device_vector<size_t> column_sizes_scan;
-  data::IsValidFunctor dummy_is_valid(std::numeric_limits<float>::quiet_NaN());
-  auto batch_it = dh::MakeTransformIterator<data::COOTuple>(
-      sorted_entries.data().get(), [] __device__(Entry const& e) -> data::COOTuple {
-        return {0, e.index, e.fvalue};  // row_idx is not needed for scaning column size.
-      });
-  detail::GetColumnSizesScan(ctx->CUDACtx(), ctx->Device(), info.num_col_,
-                             IterSpan{batch_it, sorted_entries.size()}, dummy_is_valid,
-                             &column_sizes_scan);
   if (sketch_container->HasCategorical()) {
     auto p_weight = entry_weight.empty() ? nullptr : &entry_weight;
     detail::RemoveDuplicatedCategories(ctx, info, &sorted_entries, p_weight, &column_sizes_scan);
