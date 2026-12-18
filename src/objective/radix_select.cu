@@ -22,10 +22,6 @@ namespace xgboost::obj {
 DMLC_REGISTRY_FILE_TAG(radix_select_kernel_cuda);
 
 namespace {
-constexpr std::size_t kRadixBits{8};
-constexpr std::size_t kRadixBins{std::size_t{1} << kRadixBits};
-constexpr std::size_t kRadixPasses{sizeof(float) * 8 / kRadixBits};
-
 // Return the one-based rank ceil(alpha * total), with rank zero reserved for empty input.
 __device__ std::uint64_t QuantileRank(float alpha, std::uint64_t total) {
   if (total == 0 || alpha == 1.0f) {
@@ -77,18 +73,15 @@ void RadixSelectCuda(Context const* ctx, linalg::Matrix<float> const& values,
   for (std::size_t pass{0}; pass < kRadixPasses; ++pass) {
     dh::LaunchN(d_histogram.Size(), stream,
                 [=] __device__(std::size_t i) mutable { d_histogram(i) = 0; });
-    auto shift = 32 - (pass + 1) * kRadixBits;
-    auto prefix_mask = pass == 0 ? 0U : 0xffffffffU << (shift + 8);
+    auto shift = (kRadixPasses - pass - 1) * kRadixBits;
+    auto prefix_mask = pass == 0 ? 0U : 0xffffffffU << (shift + kRadixBits);
     // Histogram the next byte of the order-preserving float key for matching prefixes. Atomic
     // updates replace the per-thread histograms used by the CPU implementation.
     dh::LaunchN(n_rows * n_outputs, stream, [=] __device__(std::size_t i) mutable {
       auto output = i / n_rows;
       auto row = i % n_rows;
       auto column = output / n_alphas;
-      auto bits = __float_as_uint(d_values(row, column));
-      // Complement negatives and flip the sign bit of non-negatives so unsigned key order agrees
-      // with numeric float order. This is the device equivalent of ToOrderedKey in the CPU file.
-      auto key = bits ^ (bits & 0x80000000U ? 0xffffffffU : 0x80000000U);
+      auto key = detail::ToOrderedKey(d_values(row, column));
       if ((key & prefix_mask) != d_prefixes(output)) {
         return;
       }
@@ -133,9 +126,7 @@ void RadixSelectCuda(Context const* ctx, linalg::Matrix<float> const& values,
   // Reverse the ordered-key transform after all four prefix bytes have been selected.
   auto d_out = out->View(device);
   dh::LaunchN(n_outputs, stream, [=] __device__(std::size_t output) mutable {
-    auto key = d_prefixes(output);
-    auto bits = key ^ (key & 0x80000000U ? 0x80000000U : 0xffffffffU);
-    d_out(output) = d_ranks(output) == 0 ? 0.0f : __uint_as_float(bits);
+    d_out(output) = d_ranks(output) == 0 ? 0.0f : detail::FromOrderedKey(d_prefixes(output));
   });
 }
 
