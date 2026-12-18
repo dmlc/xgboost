@@ -21,7 +21,7 @@ struct CPUExpandEntry {
   SplitEntryContainer<std::vector<GradientPairPrecise>> split;
 
   [[nodiscard]] float GetLossChange() const { return split.loss_chg; }
-  [[nodiscard]] bst_node_t GetNodeId() const { return nid; }
+  [[nodiscard]] bst_node_t GetQueueOrder() const { return nid; }
 
   [[nodiscard]] std::pair<double, double> ChildHessians() const {
     double left{0.0}, right{0.0};
