@@ -123,7 +123,9 @@ class ExpectileRegression : public FitIntercept {
   bst_target_t Targets(MetaInfo const& info) const override {
     auto const& alpha = param_.expectile_alpha.Get();
     CHECK_EQ(alpha.size(), alpha_.Size()) << "The objective is not yet configured.";
-    CHECK_EQ(info.labels.Shape(1), 1) << "Multi-target is not yet supported by the expectile loss.";
+    CHECK(info.labels.Shape(1) == 1 ||
+          (info.num_row_ == 0 && info.labels.Shape(0) == 0 && info.labels.Shape(1) == 0))
+        << "Multi-target is not yet supported by the expectile loss.";
     CHECK(!alpha.empty());
     return alpha_.Size();
   }
