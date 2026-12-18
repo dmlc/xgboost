@@ -1,7 +1,9 @@
 /**
  * Copyright 2023-2026, XGBoost Contributors
  */
-#include <thrust/shuffle.h>  // for shuffle
+#include <thrust/sequence.h>  // for sequence
+#include <thrust/shuffle.h>   // for shuffle
+#include <thrust/sort.h>      // for sort
 
 #include <memory>  // for shared_ptr
 
