@@ -43,7 +43,7 @@
 #'   and `group_train`, which should hold the `group` to assign through [setinfo.xgb.DMatrix()] to
 #'   the resulting DMatrices.
 #' @param train_folds List specifying which indices to use for training. If `NULL`
-#'   (the default) all indices not specified in `folds` will be used for training.
+#'   (the default), each training fold contains all rows outside the corresponding test fold.
 #'
 #'   This is not supported when `data` has `group` field.
 #' @param callbacks A list of callback functions to perform various task during boosting.
@@ -200,15 +200,19 @@ xgb.cv <- function(params = xgb.params(), data, nrounds, nfold,
   }
 
   # create the booster-folds
-  # train_folds
   dall <- data
+  if (is.null(train_folds)) {
+    # Preserve fold order for complete partitions and include rows outside all test folds.
+    row_order <- union(unlist(folds, use.names = FALSE), seq_len(nrow(dall)))
+  }
   bst_folds <- lapply(seq_along(folds), function(k) {
     dtest <- xgb.slice.DMatrix(dall, folds[[k]], allow_groups = TRUE)
-    # code originally contributed by @RolandASc on stackoverflow
-    if (is.null(train_folds))
-       dtrain <- xgb.slice.DMatrix(dall, unlist(folds[-k]), allow_groups = TRUE)
-    else
-       dtrain <- xgb.slice.DMatrix(dall, train_folds[[k]], allow_groups = TRUE)
+    train_idx <- if (is.null(train_folds)) {
+      setdiff(row_order, folds[[k]])
+    } else {
+      train_folds[[k]]
+    }
+    dtrain <- xgb.slice.DMatrix(dall, train_idx, allow_groups = TRUE)
     if (!is.null(attributes(folds[[k]])$group_test)) {
       setinfo(dtest, "group", attributes(folds[[k]])$group_test)
       setinfo(dtrain, "group", attributes(folds[[k]])$group_train)
