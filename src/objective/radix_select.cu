@@ -5,12 +5,14 @@
  */
 #include <dmlc/registry.h>  // for DMLC_REGISTRY_FILE_TAG
 
-#include <cmath>    // fmax, fmin
+#include <array>    // std::array
+#include <cmath>    // std::ceil
 #include <cstddef>  // std::size_t
 #include <cstdint>  // std::uint32_t
 
 #include "../collective/aggregator.h"    // for GlobalSum
 #include "../common/cuda_context.cuh"    // for CUDAContext
+#include "../common/deterministic.cuh"   // for FloatQuantiser
 #include "../common/device_helpers.cuh"  // for LaunchN
 #include "../common/kernel.h"            // for KernelRegistration
 #include "../common/optional_weight.h"   // for OptionalWeights
@@ -23,6 +25,21 @@ namespace {
 constexpr std::size_t kRadixBits{8};
 constexpr std::size_t kRadixBins{std::size_t{1} << kRadixBits};
 constexpr std::size_t kRadixPasses{sizeof(float) * 8 / kRadixBits};
+
+// Return the one-based rank ceil(alpha * total), with rank zero reserved for empty input.
+__device__ std::uint64_t QuantileRank(float alpha, std::uint64_t total) {
+  if (total == 0 || alpha == 1.0f) {
+    return total;
+  }
+  if (alpha == 0.0f) {
+    return 1;
+  }
+  // Keep median ties exact even when the fixed-point total cannot fit in a double.
+  if (alpha == 0.5f) {
+    return total / 2 + total % 2;
+  }
+  return static_cast<std::uint64_t>(std::ceil(alpha * static_cast<double>(total)));
+}
 
 void RadixSelectCuda(Context const* ctx, linalg::Matrix<float> const& values,
                      HostDeviceVector<float> const& weights, HostDeviceVector<float> const& alphas,
@@ -43,9 +60,15 @@ void RadixSelectCuda(Context const* ctx, linalg::Matrix<float> const& values,
     return;
   }
 
+  // Even empty workers must participate so all histograms use the same fixed-point scale.
+  std::array<double, 2> stats{common::SumOptionalWeights(ctx, d_weights, n_rows),
+                              static_cast<double>(n_rows)};
+  collective::SafeColl(collective::GlobalSum(ctx, linalg::MakeVec(stats.data(), stats.size())));
+  common::FloatQuantiser quantiser{stats[0], static_cast<bst_idx_t>(stats[1])};
+
   linalg::Vector<std::uint32_t> prefixes = linalg::Zeros<std::uint32_t>(ctx, n_outputs);
-  linalg::Vector<double> ranks = linalg::Zeros<double>(ctx, n_outputs);
-  linalg::Vector<double> histogram = linalg::Zeros<double>(ctx, n_outputs * kRadixBins);
+  auto ranks = linalg::Zeros<std::uint64_t>(ctx, n_outputs);
+  auto histogram = linalg::Zeros<std::uint64_t>(ctx, n_outputs * kRadixBins);
   auto d_prefixes = prefixes.View(device);
   auto d_ranks = ranks.View(device);
   auto d_histogram = histogram.View(device);
@@ -53,7 +76,7 @@ void RadixSelectCuda(Context const* ctx, linalg::Matrix<float> const& values,
 
   for (std::size_t pass{0}; pass < kRadixPasses; ++pass) {
     dh::LaunchN(d_histogram.Size(), stream,
-                [=] __device__(std::size_t i) mutable { d_histogram(i) = 0.0; });
+                [=] __device__(std::size_t i) mutable { d_histogram(i) = 0; });
     auto shift = 32 - (pass + 1) * kRadixBits;
     auto prefix_mask = pass == 0 ? 0U : 0xffffffffU << (shift + 8);
     // Histogram the next byte of the order-preserving float key for matching prefixes. Atomic
@@ -70,66 +93,40 @@ void RadixSelectCuda(Context const* ctx, linalg::Matrix<float> const& values,
         return;
       }
       auto bin = (key >> shift) & (kRadixBins - 1);
-      atomicAdd(&d_histogram(output * kRadixBins + bin), static_cast<double>(d_weights[row]));
+      auto w = d_weights[row];
+      auto mass = static_cast<std::uint64_t>(quantiser.ToFixedPoint(w));
+      // Preserve tiny positive weights at the endpoints without biasing interior quantiles.
+      if (w > 0.0f && mass == 0) {
+        auto alpha = d_alphas[output % n_alphas];
+        mass = (alpha == 0.0f || alpha == 1.0f) ? 1 : 0;
+      }
+      atomicAdd(&d_histogram(output * kRadixBins + bin), mass);
     });
     // All workers must choose the same prefix, so select from the globally summed histogram.
     collective::SafeColl(collective::GlobalSum(ctx, d_histogram));
 
     dh::LaunchN(n_outputs, stream, [=] __device__(std::size_t output) mutable {
-      auto alpha = d_alphas[output % n_alphas];
+      auto bins = d_histogram.Slice(linalg::Range(output * kRadixBins, (output + 1) * kRadixBins));
       if (pass == 0) {
-        double total{0.0};
+        std::uint64_t total{0};
         for (std::size_t bin{0}; bin < kRadixBins; ++bin) {
-          total += d_histogram(output * kRadixBins + bin);
+          total += bins(bin);
         }
-        if (total == 0.0) {
-          d_ranks(output) = -1.0;
-          return;
-        }
-        d_ranks(output) = alpha * total;
-      } else if (d_ranks(output) < 0.0) {
+        d_ranks(output) = QuantileRank(d_alphas[output % n_alphas], total);
+      }
+      auto rank = d_ranks(output);
+      if (rank == 0) {
         return;
       }
-
-      std::size_t selected{0};
-      double before{0.0};
-      if (alpha == 0.0f) {
-        for (std::size_t bin{0}; bin < kRadixBins; ++bin) {
-          if (d_histogram(output * kRadixBins + bin) > 0.0) {
-            selected = bin;
-            break;
-          }
+      // The rank is relative to the current prefix. Skip the mass of preceding bins.
+      for (std::size_t bin{0}; bin < kRadixBins; ++bin) {
+        if (rank <= bins(bin)) {
+          d_ranks(output) = rank;
+          d_prefixes(output) |= static_cast<std::uint32_t>(bin) << shift;
+          break;
         }
-      } else if (alpha == 1.0f) {
-        for (std::size_t bin = kRadixBins; bin-- > 0;) {
-          if (d_histogram(output * kRadixBins + bin) > 0.0) {
-            selected = bin;
-            break;
-          }
-        }
-        for (std::size_t bin{0}; bin < selected; ++bin) {
-          before += d_histogram(output * kRadixBins + bin);
-        }
-      } else {
-        double cumulative{0.0};
-        for (std::size_t bin{0}; bin < kRadixBins; ++bin) {
-          auto weight = d_histogram(output * kRadixBins + bin);
-          cumulative += weight;
-          // Keep the last non-empty bin as a fallback in case rounding leaves the remaining rank
-          // just above the accumulated weight.
-          if (weight > 0.0) {
-            selected = bin;
-            before = cumulative - weight;
-          }
-          if (weight > 0.0 && cumulative >= d_ranks(output)) {
-            break;
-          }
-        }
+        rank -= bins(bin);
       }
-      // Retain the rank within the selected bin and append that bin as the next prefix byte.
-      auto selected_weight = d_histogram(output * kRadixBins + selected);
-      d_ranks(output) = fmin(fmax(d_ranks(output) - before, 0.0), selected_weight);
-      d_prefixes(output) |= static_cast<std::uint32_t>(selected) << shift;
     });
   }
 
@@ -138,7 +135,7 @@ void RadixSelectCuda(Context const* ctx, linalg::Matrix<float> const& values,
   dh::LaunchN(n_outputs, stream, [=] __device__(std::size_t output) mutable {
     auto key = d_prefixes(output);
     auto bits = key ^ (key & 0x80000000U ? 0x80000000U : 0xffffffffU);
-    d_out(output) = d_ranks(output) < 0.0 ? 0.0f : __uint_as_float(bits);
+    d_out(output) = d_ranks(output) == 0 ? 0.0f : __uint_as_float(bits);
   });
 }
 

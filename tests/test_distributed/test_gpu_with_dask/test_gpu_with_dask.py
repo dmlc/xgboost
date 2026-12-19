@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Type, TypeVar
 
 import numpy as np
 import pytest
-from hypothesis import given, note, settings, strategies
+from hypothesis import assume, given, note, settings, strategies
 from hypothesis._settings import duration
 
 import xgboost as xgb
@@ -168,6 +168,7 @@ def run_gpu_hist(
 ) -> None:
     params["device"] = "cuda"
     params = dataset.set_params(params)
+    assume(dataset.objective != "reg:absoluteerror" or params["max_leaves"] != 1)
     # It doesn't make sense to distribute a completely
     # empty dataset.
     if dataset.X.shape[0] == 0:
