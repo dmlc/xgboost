@@ -13,6 +13,8 @@
 #include <cub/block/block_discontinuity.cuh>
 #include <cub/block/block_radix_sort.cuh>
 #include <cub/block/block_scan.cuh>
+#include <cub/util_type.cuh>  // for Traits
+#include <cuda/std/bit>       // for bit_cast
 #include <limits>
 #include <type_traits>
 #include <utility>
@@ -43,13 +45,18 @@ XGBOOST_DEVICE constexpr NextStep StepFor(std::size_t count) {
   return count > kWarp * kItems ? kFinishBlock : kFinishWarp;
 }
 
-__device__ Key OrderedKey(float value) {
-  auto bits = __float_as_uint(value == 0.0f ? 0.0f : value);
-  return bits ^ (bits & 0x80000000U ? ~0U : 0x80000000U);
+// fixme: reuse it with radix select
+template <typename T>
+__device__ auto ToOrderedKey(T value) {
+  using Traits = cub::Traits<T>;
+  using Bits = typename Traits::UnsignedBits;
+  auto bits = cuda::std::bit_cast<Bits>(value == T{0.0} ? T{0.0} : value);
+  return Traits::TwiddleIn(bits);
 }
 
-__device__ float FromKey(Key key) {
-  return __uint_as_float(key ^ (key & 0x80000000U ? 0x80000000U : ~0U));
+template <typename T>
+__device__ auto FromOrderedKey(typename cub::Traits<T>::UnsignedBits key) {
+  return cuda::std::bit_cast<T>(cub::Traits<T>::TwiddleOut(key));
 }
 
 // Interior ranks span the full mass, including both endpoint runs.
@@ -94,10 +101,10 @@ struct Column {
 
   __device__ SketchEntry Entry(Mass lower, Mass upper, Key key) const {
     if (zero_weight) {
-      return {0, 0, 0, FromKey(key)};
+      return {0, 0, 0, FromOrderedKey<float>(key)};
     }
     return SketchEntry(quantiser.ToFloatingPoint(lower), quantiser.ToFloatingPoint(upper),
-                       quantiser.ToFloatingPoint(upper - lower), FromKey(key));
+                       quantiser.ToFloatingPoint(upper - lower), FromOrderedKey<float>(key));
   }
 };
 
@@ -132,7 +139,8 @@ struct Window {
   }
 
   // A sliding window can start and finish partway through a row.
-  __device__ bool Read(std::size_t row, std::size_t col, float* value, float* weight) const {
+  [[nodiscard]] __device__ bool Read(std::size_t row, std::size_t col, float* value,
+                                     float* weight) const {
     col = Feature(col);
     row += begin / cols + (col < begin % cols);
     if (row * cols + col >= end) {
@@ -226,7 +234,7 @@ __global__ void MakeDirectory(Window<Batch> input, std::size_t first, int cells,
     for (auto i : dh::BlockStrideRange(std::size_t{0}, samples)) {
       float value, weight;
       if (input.Read(i * input.rows / samples, first + blockIdx.x, &value, &weight)) {
-        atomicAdd(counts + (OrderedKey(value) >> (32 - kBits)), 1U);
+        atomicAdd(counts + (ToOrderedKey(value) >> (32 - kBits)), 1U);
       }
     }
   }
@@ -597,7 +605,7 @@ __global__ void Finish(Input input, Workspace<weighted> ws, int max_bin, double 
     } else {
       float value;
       keys[i] =
-          row < input.rows && input.Read(row, col, &value, &weights[i]) ? OrderedKey(value) : ~0U;
+          row < input.rows && input.Read(row, col, &value, &weights[i]) ? ToOrderedKey(value) : ~0U;
     }
   }
   SelectBlock<kBlockThreads, weighted>(state, keys, weights, out.Size(col), out.Data(col), max_bin,
@@ -639,7 +647,7 @@ void Gather(curt::StreamRef stream, Window<Batch> input, std::size_t first, std:
   }
   Visit(stream, input, first, width, input.rows,
         [=] __device__(std::size_t col, float value, float weight) {
-          auto key = OrderedKey(value);
+          auto key = ToOrderedKey(value);
           unsigned* cursor;
           if (map) {
             if (!ws.columns[col].remaining) {
@@ -682,7 +690,7 @@ std::pair<NextStep, bool> RefineTile(Context const* ctx, Window<Batch> input, st
     dh::safe_cuda(cudaMemsetAsync(ws.directory, 0, (width << ws.bits) * sizeof(Prefix), stream));
     Visit(stream, input, first, width, std::min(input.rows, std::size_t{16384}),
           [=] __device__(std::size_t col, float value, float) {
-            auto key = OrderedKey(value) >> (32 - ws.bits);
+            auto key = ToOrderedKey(value) >> (32 - ws.bits);
             atomicAdd(&ws.directory[(col << ws.bits) + key].width, 1U);
           });
   }
@@ -713,7 +721,7 @@ std::pair<NextStep, bool> RefineTile(Context const* ctx, Window<Batch> input, st
             if (!ws.columns[col].remaining) {
               return;
             }
-            auto key = OrderedKey(value);
+            auto key = ToOrderedKey(value);
             auto cell = ws.Lookup(col, key, initial);
             if (!cell) {
               return;
