@@ -4,6 +4,8 @@
 #include <gtest/gtest.h>
 #include <thrust/fill.h>
 
+#include <algorithm>
+
 #include "../../../src/collective/allreduce.h"
 #include "../../../src/common/hist_util.cuh"
 #include "../../../src/common/quantile.cuh"
@@ -290,6 +292,60 @@ TEST(GPUQuantile, WeightedMultiSelect) {
     // The second column has only three values. Keep the single zero-weight 1.
     EXPECT_EQ(h.data[slots + 1].value, 1);
     EXPECT_EQ(h.data[slots + 1].wmin, 0);
+  }
+}
+
+TEST(GPUQuantile, MultiSelectDuplicateRanks) {
+  auto ctx = MakeCUDACtx(0);
+  constexpr int kBins = 8;
+  for (int rows : {128, 1024, 8192}) {
+    SCOPED_TRACE(rows);
+    // Every value occurs twice. Several ranks land on the same pair of signed zeros.
+    MetaInfo info;
+    std::vector<float> data(rows);
+    auto& weights = info.weights_.HostVector();
+    weights.resize(rows);
+    std::vector<std::pair<float, float>> sorted;
+    for (int i = 0; i < rows; ++i) {
+      float value = i % (rows / 2) - rows / 4;
+      if (value == 0 && i >= rows / 2) {
+        value = -0.0f;
+      }
+      data[i] = value;
+      weights[i] = value == 0 ? rows : 1 + i % 3;
+      sorted.emplace_back(value, weights[i]);
+    }
+    thrust::device_vector<float> x(data);
+    auto adapter = AdapterFromData(x, rows, 1);
+    SketchContainer sketch{HostDeviceVector<FeatureType>{}, kBins, 1, ctx.Device()};
+    AdapterDeviceSketch(&ctx, adapter.Value(), kBins, info, NAN, &sketch);
+    auto result = CopySketchToHost(sketch.Data(), sketch.ColumnsPtr());
+
+    // Query a full sorted summary, keeping each selected run only once.
+    std::sort(sorted.begin(), sorted.end());
+    auto summary = MakeHostSummary(sorted);
+    auto entries = summary.Entries();
+    auto slots = SketchSummaryBudget(kBins, rows);
+    std::vector<SketchEntry> expected{entries.front()};
+    for (std::size_t j = 1; j + 1 < slots; ++j) {
+      double rank = j * static_cast<double>(entries.back().rmax) / (slots - 1);
+      auto it = std::find_if(entries.begin(), entries.end(),
+                             [=](auto const& e) { return e.rmax > rank; });
+      ASSERT_NE(it, entries.end());
+      if (it->value != expected.back().value) {
+        expected.push_back(*it);
+      }
+    }
+    if (expected.back().value != entries.back().value) {
+      expected.push_back(entries.back());
+    }
+    ASSERT_EQ(result.data.size(), expected.size());
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+      EXPECT_EQ(result.data[i].value, expected[i].value);
+      EXPECT_EQ(result.data[i].rmin, expected[i].rmin);
+      EXPECT_EQ(result.data[i].rmax, expected[i].rmax);
+      EXPECT_EQ(result.data[i].wmin, expected[i].wmin);
+    }
   }
 }
 

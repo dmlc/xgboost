@@ -34,15 +34,14 @@ constexpr int kThreads = 256;
 constexpr int kWarp = 32;
 constexpr int kItems = 4;
 
-// Take the maximum over a tile so all its columns can use the same kernel.
-enum NextStep : int { kDone, kFinishWarp, kFinishBlock, kRefine };
+enum ColumnClass : int { kWarpSort, kBlockSort, kRadixSelect };
 
-// A whole column and a refined interval have the same local storage limits.
-XGBOOST_DEVICE constexpr NextStep StepFor(std::size_t count) {
+// Classify whole columns by the number of elements that fit in local storage.
+constexpr ColumnClass Classify(std::size_t count) {
   if (count > kThreads * kItems) {
-    return kRefine;
+    return kRadixSelect;
   }
-  return count > kWarp * kItems ? kFinishBlock : kFinishWarp;
+  return count > kWarp * kItems ? kBlockSort : kWarpSort;
 }
 
 // fixme: reuse it with radix select
@@ -59,41 +58,63 @@ __device__ auto FromOrderedKey(typename cub::Traits<T>::UnsignedBits key) {
   return cuda::std::bit_cast<T>(cub::Traits<T>::TwiddleOut(key));
 }
 
-// Interior ranks span the full mass, including both endpoint runs.
-// Compute floor(j * total / d) without overflowing the product.
-__device__ Mass Target(Mass total, int j, int d) { return j * (total / d) + j * (total % d) / d; }
+// The rank grid can be replaced independently of either selection kernel.
+// Interior queries must be nondecreasing zero-based ranks in [0, total).
+struct UniformRanks {
+  Mass total;
+  unsigned slots;
 
-struct Prefix {
-  unsigned offset, width;
+  __device__ Mass operator()(unsigned j) const {
+    // Compute floor(j * total / d) without overflowing the product.
+    auto d = slots - 1;
+    return j * (total / d) + j * (total % d) / d;
+  }
 };
 
-// Without weights, counts are also the ranks. Store no separate mass or weight.
-struct Counts {
-  Key lo, hi;
-  unsigned count, occupied;
-  __device__ Mass GetMass() const { return count; }
+// Apply the same selection rule to a radix prefix or a run of sorted values.
+// One match suffices even when many queries fall in the same rank interval.
+template <typename Grid>
+struct SummaryQueries {
+  Grid ranks;
+  unsigned occupied;
+  bool keep_all;
+
+  __device__ bool Select(unsigned ordinal, Mass lower, Mass upper) const {
+    if (keep_all || ordinal == 0 || ordinal + 1 == occupied) {
+      return true;  // Preserve the observed endpoints even with zero weight.
+    }
+    if (lower == upper) {
+      return false;
+    }
+    // Find the first interior rank >= lower and check whether it is in [lower, upper).
+    unsigned first = 1, end = ranks.slots - 1;
+    while (first < end) {
+      auto mid = first + (end - first) / 2;
+      if (ranks(mid) < lower) {
+        first = mid + 1;
+      } else {
+        end = mid;
+      }
+    }
+    return first < ranks.slots - 1 && ranks(first) < upper;
+  }
 };
 
-struct WeightedCounts : Counts {
-  Mass mass;
-  __device__ Mass GetMass() const { return mass; }
-};
+struct SummaryPolicy {
+  unsigned max_bin;
 
-template <bool weighted>
-using Cell = std::conditional_t<weighted, WeightedCounts, Counts>;
+  __device__ bool KeepAll(unsigned rows, unsigned distinct, unsigned slots) const {
+    return rows <= slots || distinct <= max_bin;
+  }
 
-// One slot per query, sorted by key. Only the first query in an interval owns its rows.
-struct Interval {
-  Mass lower, upper;
-  Key lo, hi;
-  unsigned count, offset, width, cell;
+  __device__ auto Queries(Mass total, unsigned slots, unsigned occupied, bool keep_all) const {
+    return SummaryQueries<UniformRanks>{{total, slots}, occupied, keep_all};
+  }
 };
 
 struct Column {
   FloatQuantiser quantiser;
-  Mass total;
-  unsigned remaining;
-  bool keep_all, zero_weight;
+  bool zero_weight;
 
   // A nonempty zero-weight column has no weighted quantiles. Choose its support
   // by row count, but never introduce artificial mass when merging windows.
@@ -113,7 +134,7 @@ __device__ Column MakeColumn(double total, std::size_t rows, bool weighted) {
   if (!weighted) {
     quantiser.to_floating_point = 1.0;
   }
-  return {quantiser, 0, 1, true, total == 0};
+  return {quantiser, total == 0};
 }
 
 // Row offsets are page-relative. Only the entries in [begin, end) need to be
@@ -158,11 +179,10 @@ struct Window {
 // Search once per sorted row and feature tile. Assign a warp to wide rows and
 // a single thread to short ones. Empty rows and absent features generate no work.
 template <typename Fn>
-void Visit(curt::StreamRef stream, Window<Csr> input, std::size_t first, std::size_t width,
-           std::size_t samples, Fn fn) {
+void Visit(curt::StreamRef stream, Window<Csr> input, std::size_t first, std::size_t width, Fn fn) {
   auto lanes = width >= kWarp && input.batch.entries.size() >= 16 * input.rows ? kWarp : 1;
-  dh::LaunchN<1>(samples * lanes, stream, [=] __device__(std::size_t i) {
-    auto row = (i / lanes) * input.rows / samples;
+  dh::LaunchN<1>(input.rows * lanes, stream, [=] __device__(std::size_t i) {
+    auto row = i / lanes;
     auto lane = i % lanes;
     auto const& page = input.batch;
     auto start = max(page.offsets[row], static_cast<bst_idx_t>(input.begin)) - input.begin;
@@ -200,12 +220,11 @@ void Visit(curt::StreamRef stream, Window<Csr> input, std::size_t first, std::si
 
 template <typename Batch, typename Fn>
 void Visit(curt::StreamRef stream, Window<Batch> input, std::size_t first, std::size_t width,
-           std::size_t samples, Fn fn) {
-  CHECK_EQ(samples, input.rows);
-  dh::LaunchN(width * samples, stream, [=] __device__(std::size_t i) {
+           Fn fn) {
+  dh::LaunchN(width * input.rows, stream, [=] __device__(std::size_t i) {
     constexpr bool kRowMajor = std::is_same_v<Batch, data::CupyAdapterBatch>;
-    auto col = kRowMajor ? i % width : i / samples;
-    auto row = kRowMajor ? i / width : i % samples;
+    auto col = kRowMajor ? i % width : i / input.rows;
+    auto row = kRowMajor ? i / width : i % input.rows;
     float value, weight;
     if (input.Read(row, first + col, &value, &weight)) {
       fn(col, value, weight);
@@ -213,243 +232,225 @@ void Visit(curt::StreamRef stream, Window<Batch> input, std::size_t first, std::
   });
 }
 
-// Stratified sampling determines only how many cells to give each high-bit prefix.
-// Even unseen prefixes get a cell, so every input key has a destination.
-template <int kBits, typename Batch>
-__global__ void MakeDirectory(Window<Batch> input, std::size_t first, int cells,
-                              Prefix* directory) {
-  constexpr int kPrefixes = 1 << kBits;
-  __shared__ unsigned counts[kPrefixes];
-  using Scan = cub::BlockScan<unsigned, kThreads>;
-  __shared__ typename Scan::TempStorage temp;
-  if constexpr (std::is_same_v<Batch, Csr>) {
-    // The first pass used the directory as temporary prefix counts.
-    for (auto i : dh::BlockStrideRange(0, kPrefixes)) {
-      counts[i] = directory[blockIdx.x * kPrefixes + i].width;
+// Prefix sums in execution order. A CSR column has one candidate per entry
+// but needs at most the window's summary budget in output slots.
+struct ColumnOffset {
+  unsigned rows, slots;
+};
+
+struct Output {
+  SketchEntry* entries;
+  ColumnOffset const* offsets;
+  bst_idx_t* sizes;
+  Span<bst_feature_t const> features;
+  unsigned stride;  // Dense columns have a uniform summary budget.
+
+  __device__ SketchEntry* Data(std::size_t col) const {
+    return entries + (offsets ? offsets[col].slots : col * stride);
+  }
+  __device__ void SetSize(unsigned col, unsigned size) const {
+    sizes[features.empty() ? col : features[col]] = size;
+  }
+  __device__ unsigned Size(std::size_t col) const {
+    return offsets ? offsets[col + 1].slots - offsets[col].slots : stride;
+  }
+  Output Slice(std::size_t first) const {
+    auto result = *this;
+    if (offsets) {
+      result.offsets += first;
+    } else {
+      result.entries += first * stride;
     }
-  } else {
-    dh::BlockFill(counts, kPrefixes, 0U);
-    __syncthreads();
-    auto samples = min(input.rows, std::size_t{16384});
-    for (auto i : dh::BlockStrideRange(std::size_t{0}, samples)) {
-      float value, weight;
-      if (input.Read(i * input.rows / samples, first + blockIdx.x, &value, &weight)) {
-        atomicAdd(counts + (ToOrderedKey(value) >> (32 - kBits)), 1U);
-      }
+    if (features.empty()) {
+      result.sizes += first;
+    } else {
+      result.features = features.subspan(first);
     }
+    return result;
   }
-  __syncthreads();
-  constexpr int kItems = kPrefixes / kThreads;
-  unsigned sizes[kItems], offsets[kItems], total;
-  for (int i = 0; i < kItems; ++i) {
-    sizes[i] = counts[threadIdx.x * kItems + i];
-  }
-  Scan(temp).ExclusiveSum(sizes, offsets, total);
-  __syncthreads();
-  for (auto& n : sizes) {
-    n = total ? 1 + static_cast<std::size_t>(cells - kPrefixes) * n / total : cells / kPrefixes;
-  }
-  Scan(temp).ExclusiveSum(sizes, offsets);
-  for (int i = 0; i < kItems; ++i) {
-    directory[blockIdx.x * kPrefixes + threadIdx.x * kItems + i] = {offsets[i], sizes[i]};
-  }
-}
+};
+
+// Process one byte at the root, then four bits per active prefix. The smaller
+// radix bounds the histogram to 16 cells per summary slot, even in the last pass.
+constexpr int kRootShift = 24;
+constexpr int kDigitBits = 4;
+static_assert(kThreads == 1 << (32 - kRootShift));
+constexpr unsigned kRadix = 1U << kDigitBits;
+
+// All queries in a prefix share its global rank offset. Each level stores the
+// selected prefixes in key order, so we can look up a row without moving it.
+struct Prefix {
+  Mass lower;
+  Key key;
+};
+
+struct Frontier {
+  Mass total;
+  unsigned size, rows;
+  bool keep_all;
+};
+
+struct Counts {
+  unsigned count;
+  __device__ Mass GetMass() const { return count; }
+};
+
+struct WeightedCounts : Counts {
+  Mass mass;
+  __device__ Mass GetMass() const { return mass; }
+};
+
+template <bool weighted>
+using Cell = std::conditional_t<weighted, WeightedCounts, Counts>;
 
 template <bool weighted>
 struct Workspace {
-  int slots, cells, bits;
+  unsigned slots, cells;
   Column* columns;
-  Prefix* directory;
+  Frontier* frontier;
   Cell<weighted>* hist;
-  Interval* intervals;  // Null when the whole column is the implicit interval.
+  Prefix* current;
+  Prefix* next;
 
-  __device__ int FirstCell(int col, Key key) const {
-    auto p = directory[(col << bits) + (key >> (32 - bits))];
-    return p.offset + __umulhi(key << bits, p.width);
-  }
-
-  __device__ Interval const* Find(int col, Key key) const {
-    auto ranges = intervals + col * slots;
-    auto it =
-        dh::MakeTransformIterator<Key>(ranges, [] __device__(Interval const& a) { return a.hi; });
-    auto j = thrust::lower_bound(thrust::seq, it, it + slots, key) - it;
-    if (j == slots || key < ranges[j].lo || ranges[j].lo == ranges[j].hi) {
-      return nullptr;
-    }
-    return ranges + j;
-  }
-
-  __device__ int SelectedCell(int col, Key key) const {
-    auto interval = Find(col, key);
-    return interval ? static_cast<int>(interval->cell) : -1;
-  }
-
-  __device__ Cell<weighted>* Lookup(int col, Key key, bool initial) const {
+  __device__ Cell<weighted>* Lookup(unsigned col, Key key, int shift) const {
     auto bins = hist + col * cells;
-    if (initial) {
-      return bins + FirstCell(col, key);
+    if (shift == kRootShift) {
+      return bins + (key >> shift);
     }
-    auto interval = Find(col, key);
-    if (!interval) {
+    auto parents = current + col * slots;
+    auto n = frontier[col].size;
+    auto prefix = key >> (shift + kDigitBits);
+    auto keys = dh::MakeTransformIterator<Key>(parents, [] __device__(Prefix p) { return p.key; });
+    auto i = thrust::lower_bound(thrust::seq, keys, keys + n, prefix) - keys;
+    if (i == n || parents[i].key != prefix) {
       return nullptr;
     }
-    auto a = *interval;
-    auto span = a.hi - a.lo + 1;
-    return bins + a.offset + static_cast<Mass>(key - a.lo) * a.width / span;
+    return bins + i * kRadix + ((key >> shift) & (kRadix - 1));
   }
 };
 
-// Retain the original bucket fields alongside cumulative mass and occupied-cell count.
-struct Accumulate {
-  template <typename T>
-  XGBOOST_DEVICE T operator()(T const& left, T right) const {
-    if constexpr (std::is_same_v<T, WeightedCounts>) {
-      right.mass += left.mass;
-    }
-    right.count += left.count;
-    right.occupied += left.occupied;
-    return right;
-  }
-};
-
+// One block per column. Children of a parent are consecutive, with each group
+// of 16 wholly inside a warp. A block scan packs surviving children in order.
 template <bool weighted>
-__device__ void Select(Workspace<weighted> ws, int col, int j, bool initial, int max_bin) {
+__global__ void SelectPrefixes(Workspace<weighted> ws, int shift, SummaryPolicy policy,
+                               Output out) {
+  auto col = blockIdx.x;
   auto bins = ws.hist + col * ws.cells;
-  auto total = bins[ws.cells - 1];
-  auto& state = ws.columns[col];
-  if (!initial && !state.remaining) {
-    return;
+  auto parents = ws.current + col * ws.slots;
+  auto children = ws.next + col * ws.slots;
+  auto slots = out.Size(col);
+  bool root = shift == kRootShift;
+  auto state = ws.frontier[col];
+  auto n = root ? kThreads : state.size * kRadix;
+  if (n == 0) {
+    return;  // An empty root already recorded a size of zero.
   }
-  if (!total.occupied) {
-    ws.intervals[col * ws.slots + j] = {};
-    return;
-  }
-  auto keep_all = state.keep_all && (total.occupied <= static_cast<unsigned>(max_bin) ||
-                                     total.count <= static_cast<unsigned>(ws.slots));
-  int index;
-  if (keep_all || j == 0 || j == ws.slots - 1) {
-    // Select the observed endpoints even when they have zero mass. Pad unused
-    // support slots with the last value for Compact.
-    auto ordinal =
-        keep_all || j == 0 ? min(static_cast<unsigned>(j), total.occupied - 1) : total.occupied - 1;
-    auto it = dh::MakeTransformIterator<unsigned>(
-        bins, [] __device__(Cell<weighted> const& c) { return c.occupied; });
-    index = thrust::upper_bound(thrust::seq, it, it + ws.cells, ordinal) - it;
-  } else {
-    auto rank = Target(total.GetMass(), j, ws.slots - 1);
-    auto it = dh::MakeTransformIterator<Mass>(
-        bins, [] __device__(Cell<weighted> const& c) { return c.GetMass(); });
-    index = thrust::upper_bound(thrust::seq, it, it + ws.cells, rank) - it;
-  }
-  auto cell = bins[index];
-  auto lower = index == 0 ? 0 : bins[index - 1].GetMass();
-  auto count = cell.count - (index == 0 ? 0 : bins[index - 1].count);
-  ws.intervals[col * ws.slots + j] = {
-      lower, cell.GetMass(), cell.lo, cell.hi, count, 0, 0, static_cast<unsigned>(index)};
-}
-
-// Allocate children proportionally to the number of rows still unresolved. Reserve
-// one gap and at least two children per query, so even adversarial samples make progress.
-template <bool weighted>
-__global__ void Allocate(Workspace<weighted> ws, int max_bin, int* pending) {
-  int col = blockIdx.x;
-  auto& state = ws.columns[col];
-  if (!state.remaining) {
-    return;
-  }
-  auto ranges = ws.intervals + col * ws.slots;
   using Scan = cub::BlockScan<unsigned, kThreads>;
-  __shared__ typename Scan::TempStorage temp;
-  unsigned sum = 0;
-  unsigned largest = 0;
-  for (int i = 0; i < ws.slots; i += kThreads) {
-    int j = i + threadIdx.x;
-    unsigned n = 0;
-    if (j < ws.slots && ranges[j].lo != ranges[j].hi &&
-        (j == 0 || ranges[j].lo != ranges[j - 1].lo)) {
-      n = ranges[j].count;
-      largest = max(largest, n);
-    }
-    unsigned offset, block_sum;
-    Scan(temp).ExclusiveSum(n, offset, block_sum);
+  using MassScan = cub::BlockScan<Mass, kThreads>;
+  __shared__ union {
+    typename Scan::TempStorage scan;
+    typename MassScan::TempStorage mass;
+  } temp;
+
+  // Occupancy is independent of weight. It determines whether we can still
+  // keep every value, and identifies the two endpoints even at zero weight.
+  unsigned occupied = 0;
+  for (unsigned begin = 0; begin < n; begin += kThreads) {
+    auto i = begin + threadIdx.x;
+    occupied += __syncthreads_count(i < n && bins[i].count != 0);
+  }
+
+  // After dropping prefixes we cannot switch back to keeping all values.
+  if (!root) {
+    state.keep_all &= policy.KeepAll(state.rows, occupied, slots);
+  }
+  unsigned seen = 0, selected = 0;
+  for (unsigned begin = 0; begin < n; begin += kThreads) {
+    auto i = begin + threadIdx.x;
+    auto bin = i < n ? bins[i] : Cell<weighted>{};
+    unsigned ordinal, count;
+    Scan(temp.scan).ExclusiveSum(static_cast<unsigned>(bin.count != 0), ordinal, count);
     __syncthreads();
-    if (j < ws.slots) {
-      ranges[j].offset = sum + offset;
+    ordinal += seen;
+    seen += count;
+
+    Mass lower;
+    Key key;
+    if (root) {
+      unsigned offset;
+      Scan(temp.scan).ExclusiveSum(bin.count, offset, state.rows);
+      __syncthreads();
+      MassScan(temp.mass).ExclusiveSum(bin.GetMass(), lower, state.total);
+      __syncthreads();
+      state.keep_all = policy.KeepAll(state.rows, occupied, slots);
+      key = i;
+    } else {
+      // Scan only siblings. Adding the parent's lower rank accounts for all
+      // mass discarded on earlier passes, including gaps between parents.
+      Mass sum = bin.GetMass();
+      for (unsigned stride = 1; stride < kRadix; stride *= 2) {
+        auto v = __shfl_up_sync(0xffffffffU, sum, stride, kRadix);
+        if (threadIdx.x % kRadix >= stride) {
+          sum += v;
+        }
+      }
+      auto parent = i < n ? parents[i / kRadix] : Prefix{};
+      lower = parent.lower + sum - bin.GetMass();
+      key = (parent.key << kDigitBits) | (i % kRadix);
     }
-    sum += block_sum;
+
+    auto upper = lower + bin.GetMass();
+    auto queries = policy.Queries(state.total, slots, occupied, state.keep_all);
+    unsigned keep = bin.count && queries.Select(ordinal, lower, upper);
+    unsigned offset, kept;
+    Scan(temp.scan).ExclusiveSum(keep, offset, kept);
+    __syncthreads();
+    if (keep) {
+      if (shift == 0) {
+        out.Data(col)[selected + offset] = ws.columns[col].Entry(lower, upper, key);
+      } else {
+        children[selected + offset] = {lower, key};
+      }
+    }
+    selected += kept;
   }
-  auto step = StepFor(largest);
-  auto need_block = __syncthreads_or(step == kFinishBlock);
-  auto refine = __syncthreads_or(step == kRefine);
   if (threadIdx.x == 0) {
-    auto total = ws.hist[(col + 1) * ws.cells - 1];
-    state.keep_all &= total.occupied <= static_cast<unsigned>(max_bin) ||
-                      total.count <= static_cast<unsigned>(ws.slots);
-    state.total = total.GetMass();
-    state.remaining = sum;
-    if (sum) {
-      // Keep refining possible low-cardinality columns until support is known.
-      bool gather = !refine && !state.keep_all && sum <= 2U * ws.cells;
-      atomicMax(pending, gather ? (need_block ? kFinishBlock : kFinishWarp) : kRefine);
+    state.size = selected;
+    ws.frontier[col] = state;
+    if (shift == 0 || selected == 0) {
+      out.SetSize(col, selected);
     }
   }
 }
 
-template <bool weighted>
-__device__ void Refine(Workspace<weighted> ws, int col, int j) {
-  auto total = ws.columns[col].remaining;
-  if (!total) {
-    return;
-  }
-  auto ranges = ws.intervals + col * ws.slots;
-  auto& a = ranges[j];
-  if (j > 0 && a.lo == ranges[j - 1].lo) {
-    return;
-  }
-  auto extra = static_cast<Mass>(ws.cells - 3 * ws.slots);
-  auto offset = 3 * j + extra * a.offset / total;
-  auto bins = ws.hist + col * ws.cells;
-  // Restore the mass of all discarded keys between successive selected intervals.
-  // No grid target lies in this gap and it has no support of its own.
-  auto gap = a.lower - (j == 0 ? 0 : ranges[j - 1].upper);
-  if constexpr (weighted) {
-    bins[offset].mass = gap;
-  } else {
-    bins[offset].count = gap;
-  }
-  a.offset = offset + 1;
-  if (a.lo == a.hi) {
-    auto& bin = bins[a.offset];
-    bin.lo = a.lo;
-    bin.hi = a.hi;
-    bin.count = a.count;
-    bin.occupied = 1;
-    if constexpr (weighted) {
-      bin.mass = a.upper - a.lower;
-    }
-  } else {
-    a.width = 2 + extra * a.count / total;
+template <bool weighted, typename Batch>
+void RadixSelect(curt::StreamRef stream, Window<Batch> input, std::size_t first, unsigned width,
+                 SummaryPolicy policy, double const* totals, Workspace<weighted> ws, Output out) {
+  dh::LaunchN(width, stream, [=] __device__(std::size_t col) {
+    ws.columns[col] = MakeColumn(weighted ? totals[col] : 1.0, input.rows, weighted);
+    ws.frontier[col] = {};
+  });
+  auto launch = dh::LaunchKernel{width, kThreads, 0, stream};
+  for (int shift = kRootShift; shift >= 0; shift -= kDigitBits) {
+    dh::safe_cuda(cudaMemsetAsync(ws.hist, 0, width * ws.cells * sizeof(Cell<weighted>), stream));
+    Visit(stream, input, first, width, [=] __device__(std::size_t col, float value, float weight) {
+      if (auto bin = ws.Lookup(col, ToOrderedKey(value), shift)) {
+        atomicAdd(&bin->count, 1U);
+        if constexpr (weighted) {
+          atomicAdd(&bin->mass, ws.columns[col].Encode(weight));
+        }
+      }
+    });
+    launch(SelectPrefixes<weighted>, ws, shift, policy, out);
+    std::swap(ws.current, ws.next);
   }
 }
 
-struct Pair {
-  Key key;
-  float weight;
-};
-
-struct Destination {
-  unsigned cursor;
-  bool active;
-};
-
-template <bool weighted>
-using Candidate = std::conditional_t<weighted, Pair, Key>;
-
-// A short column is one interval covering all queries. After histogram refinement,
-// a block covers only the consecutive queries assigned to its gathered interval.
+// A short column fits in one block. Sort it once and query the complete runs
+// of equal keys using exactly the same rank policy as the radix path.
 template <int kBlockThreads, bool weighted>
-__device__ void SelectBlock(Column state, Key (&keys)[kItems], float (&weights)[kItems], int slots,
-                            SketchEntry* out, int max_bin, Interval const* ranges, int first) {
+__device__ unsigned SelectBlock(Column state, Key (&keys)[kItems], float (&weights)[kItems],
+                                unsigned slots, SketchEntry* out, SummaryPolicy policy) {
   using Sort = cub::BlockRadixSort<Key, kBlockThreads, kItems,
                                    std::conditional_t<weighted, float, cub::NullType>>;
   using Scan = cub::BlockScan<Mass, kBlockThreads>;
@@ -485,329 +486,83 @@ __device__ void SelectBlock(Column state, Key (&keys)[kItems], float (&weights)[
     tails[i] &= keys[i] != ~0U;
   }
   Offsets(temp.offsets).ExclusiveSum(tails, offsets, distinct);
-  bool exceeds_slots = false;
+  unsigned rows = 0;
   for (int i = 0; i < kItems; ++i) {
+    rows += __syncthreads_count(keys[i] != ~0U);
     if (tails[i]) {
       sorted[offsets[i]] = keys[i];
       prefix[offsets[i]] = sums[i];
-      exceeds_slots |= threadIdx.x * kItems + i >= static_cast<unsigned>(slots);
     }
   }
-  // Only a complete column can decide to preserve all values locally. Gathered
-  // intervals already have their ranks assigned by the column histogram.
-  auto fits = !__syncthreads_or(exceeds_slots);
-  bool keep_all = !ranges && (fits || distinct <= static_cast<unsigned>(max_bin));
-  auto base = ranges ? ranges[first].lower : 0;
-  for (int j = first + threadIdx.x; j < slots; j += kBlockThreads) {
-    if (ranges && ranges[j].lo != ranges[first].lo) {
-      break;
-    }
-    if (!distinct) {
-      out[j] = SketchEntry{0, 0, 0, std::numeric_limits<float>::quiet_NaN()};
-      continue;
-    }
-    unsigned pos = j == 0 ? 0 : distinct - 1;
-    if (keep_all) {
-      pos = min(static_cast<unsigned>(j), distinct - 1);
-    } else if (j != 0 && j != slots - 1) {
-      auto total = ranges ? state.total : prefix[distinct - 1];
-      auto rank = Target(total, j, slots - 1) - base;
-      pos = thrust::upper_bound(thrust::seq, prefix, prefix + distinct, rank) - prefix;
-    }
-    out[j] = state.Entry(base + (pos == 0 ? 0 : prefix[pos - 1]), base + prefix[pos], sorted[pos]);
+  __syncthreads();
+  if (!distinct) {
+    return 0;
   }
+  auto queries =
+      policy.Queries(prefix[distinct - 1], slots, distinct, policy.KeepAll(rows, distinct, slots));
+  unsigned selected = 0;
+  for (unsigned begin = 0; begin < distinct; begin += kBlockThreads) {
+    auto i = begin + threadIdx.x;
+    auto lower = i > 0 && i < distinct ? prefix[i - 1] : 0;
+    auto upper = i < distinct ? prefix[i] : 0;
+    unsigned keep = i < distinct && queries.Select(i, lower, upper);
+    unsigned offset, count;
+    Offsets(temp.offsets).ExclusiveSum(keep, offset, count);
+    __syncthreads();
+    if (keep) {
+      out[selected + offset] = state.Entry(lower, upper, sorted[i]);
+    }
+    selected += count;
+  }
+  return selected;
 }
 
-// Prefix sums in execution order. A CSR column has one candidate per entry
-// but needs at most the window's summary budget in output slots.
-struct ColumnOffset {
-  unsigned rows, slots;
+struct Pair {
+  Key key;
+  float weight;
 };
 
-struct Output {
-  SketchEntry* entries;
-  ColumnOffset const* offsets;
-  int stride;  // Dense columns have a uniform summary budget.
-
-  __device__ SketchEntry* Data(std::size_t col) const {
-    return entries + (offsets ? offsets[col].slots : col * stride);
-  }
-  __device__ int Size(std::size_t col) const {
-    return offsets ? static_cast<int>(offsets[col + 1].slots - offsets[col].slots) : stride;
-  }
-  Output Slice(std::size_t first) const {
-    return offsets ? Output{entries, offsets + first, stride}
-                   : Output{entries + first * stride, nullptr, stride};
-  }
-};
-
-// Whole CSR columns share a packed buffer. Refined intervals reuse the
-// histogram with a fixed stride and store their own offsets and counts.
 template <bool weighted>
-struct Gathered {
-  Candidate<weighted>* data;
-  ColumnOffset const* offsets;
-  std::size_t stride;
+using Candidate = std::conditional_t<weighted, Pair, Key>;
 
-  __device__ std::size_t Rows(std::size_t col) const {
-    return offsets[col + 1].rows - offsets[col].rows;
-  }
-  __device__ Candidate<weighted>* Data(std::size_t col) const {
-    return data + (offsets ? offsets[col].rows - offsets[0].rows : col * stride);
-  }
-  __device__ Key Load(std::size_t col, unsigned row, Interval const* range, float* weight) const {
-    if (row >= (range ? range->count : Rows(col))) {
-      return ~0U;
-    }
-    auto item = Data(col)[(range ? range->offset : 0) + row];
-    if constexpr (weighted) {
-      *weight = item.weight;
-      return item.key;
-    } else {
-      return item;
-    }
-  }
-};
-
-// One block per column initially, or per distinct unresolved interval after refinement.
-template <int kBlockThreads, bool weighted, typename Input>
-__global__ void Finish(Input input, Workspace<weighted> ws, int max_bin, double const* totals,
-                       Output out) {
-  constexpr bool kGathered = std::is_same_v<Input, Gathered<weighted>>;
+// CSR columns must first be packed by feature. Dense columns can load directly.
+template <int kBlockThreads, bool weighted, typename Batch>
+__global__ void SortColumns(Window<Batch> input, unsigned first, Candidate<weighted> const* packed,
+                            double const* totals, SummaryPolicy policy, Output out) {
   auto col = blockIdx.x;
-  int first = 0;
-  Interval const* ranges = nullptr;
-  if constexpr (kGathered) {
-    if (ws.intervals) {
-      col = blockIdx.x / ws.slots;
-      first = blockIdx.x % ws.slots;
-      ranges = ws.intervals + col * ws.slots;
-      auto a = ranges[first];
-      if (a.lo == a.hi || (first > 0 && ranges[first - 1].lo == a.lo)) {
-        return;
-      }
-    }
+  auto rows = input.rows;
+  if constexpr (std::is_same_v<Batch, Csr>) {
+    rows = out.offsets[col + 1].rows - out.offsets[col].rows;
+    packed += out.offsets[col].rows - out.offsets[0].rows;
   }
-  auto state = [&] {
-    if constexpr (kGathered) {
-      return ranges ? ws.columns[col]
-                    : MakeColumn(weighted ? totals[col] : 1.0, input.Rows(col), weighted);
-    } else {
-      return MakeColumn(weighted ? totals[col] : 1.0, input.rows, weighted);
-    }
-  }();
+  auto state = MakeColumn(weighted ? totals[col] : 1.0, rows, weighted);
   Key keys[kItems];
   float weights[kItems]{};
   for (int i = 0; i < kItems; ++i) {
     auto row = i * kBlockThreads + threadIdx.x;
-    if constexpr (kGathered) {
-      keys[i] = input.Load(col, row, ranges ? ranges + first : nullptr, &weights[i]);
-    } else {
-      float value;
-      keys[i] =
-          row < input.rows && input.Read(row, col, &value, &weights[i]) ? ToOrderedKey(value) : ~0U;
-    }
-  }
-  SelectBlock<kBlockThreads, weighted>(state, keys, weights, out.Size(col), out.Data(col), max_bin,
-                                       ranges, first);
-}
-
-template <bool weighted, typename Input>
-void LaunchFinish(curt::StreamRef stream, NextStep step, std::size_t width, Input input,
-                  Workspace<weighted> ws, int max_bin, double const* totals, Output out) {
-  auto blocks = static_cast<unsigned>(ws.intervals ? width * ws.slots : width);
-  if (step == kFinishWarp) {
-    auto launch = dh::LaunchKernel{blocks, kWarp, 0, stream};
-    launch(Finish<kWarp, weighted, Input>, input, ws, max_bin, totals, out);
-  } else {
-    auto launch = dh::LaunchKernel{blocks, kThreads, 0, stream};
-    launch(Finish<kThreads, weighted, Input>, input, ws, max_bin, totals, out);
-  }
-}
-
-template <bool weighted, typename Batch>
-void Gather(curt::StreamRef stream, Window<Batch> input, std::size_t first, std::size_t width,
-            Workspace<weighted> ws, bool use_directory, Gathered<weighted> candidates,
-            unsigned* cursors) {
-  Destination* map = nullptr;
-  if (ws.intervals) {
-    // Allocate checked both the total candidate count and each interval's size.
-    static_assert(sizeof(Destination) + 2 * sizeof(Candidate<weighted>) <= sizeof(Cell<weighted>));
-    auto cells = width * ws.cells;
-    map = reinterpret_cast<Destination*>(candidates.data + 2 * cells);
-    dh::safe_cuda(cudaMemsetAsync(map, 0, sizeof(Destination) * cells, stream));
-    dh::LaunchN(width * ws.slots, stream, [=] __device__(std::size_t i) {
-      auto a = ws.intervals[i];
-      if (a.lo != a.hi && (i % ws.slots == 0 || ws.intervals[i - 1].lo != a.lo)) {
-        map[(i / ws.slots) * ws.cells + a.cell] = {a.offset, true};
+    keys[i] = ~0U;
+    if (row < rows) {
+      if constexpr (std::is_same_v<Batch, Csr>) {
+        if constexpr (weighted) {
+          keys[i] = packed[row].key;
+          weights[i] = packed[row].weight;
+        } else {
+          keys[i] = packed[row];
+        }
+      } else {
+        float value;
+        if (input.Read(row, first + col, &value, &weights[i])) {
+          keys[i] = ToOrderedKey(value);
+        }
       }
-    });
-  } else {
-    dh::safe_cuda(cudaMemsetAsync(cursors, 0, width * sizeof(unsigned), stream));
-  }
-  Visit(stream, input, first, width, input.rows,
-        [=] __device__(std::size_t col, float value, float weight) {
-          auto key = ToOrderedKey(value);
-          unsigned* cursor;
-          if (map) {
-            if (!ws.columns[col].remaining) {
-              return;
-            }
-            auto index = use_directory ? ws.FirstCell(col, key) : ws.SelectedCell(col, key);
-            if (index < 0 || !map[col * ws.cells + index].active) {
-              return;
-            }
-            cursor = &map[col * ws.cells + index].cursor;
-          } else {
-            cursor = &cursors[col];
-          }
-          // Integer prefix sums make the scatter order of equal keys immaterial.
-          auto pos = atomicAdd(cursor, 1U);
-          auto& item = candidates.Data(col)[pos];
-          if constexpr (weighted) {
-            item = {key, weight};
-          } else {
-            item = key;
-          }
-        });
-}
-
-// Return the tile's finishing step and whether the first-pass directory is
-// still the mapping from input values to selected cells.
-template <bool weighted, typename Batch>
-std::pair<NextStep, bool> RefineTile(Context const* ctx, Window<Batch> input, std::size_t first,
-                                     int width, int max_bin, double const* totals,
-                                     Workspace<weighted> ws, Output out) {
-  auto cuctx = ctx->CUDACtx();
-  auto stream = cuctx->Stream();
-  auto n_cells = width * ws.cells;
-  auto n_slots = width * ws.slots;
-  dh::LaunchN(width, stream, [=] __device__(std::size_t col) {
-    ws.columns[col] = MakeColumn(weighted ? totals[col] : 1.0, input.rows, weighted);
-  });
-  auto launch = dh::LaunchKernel{static_cast<unsigned>(width), kThreads, 0, stream};
-  if constexpr (std::is_same_v<Batch, Csr>) {
-    dh::safe_cuda(cudaMemsetAsync(ws.directory, 0, (width << ws.bits) * sizeof(Prefix), stream));
-    Visit(stream, input, first, width, std::min(input.rows, std::size_t{16384}),
-          [=] __device__(std::size_t col, float value, float) {
-            auto key = ToOrderedKey(value) >> (32 - ws.bits);
-            atomicAdd(&ws.directory[(col << ws.bits) + key].width, 1U);
-          });
-  }
-  if (ws.bits == 10) {
-    launch(MakeDirectory<10, Batch>, input, first, ws.cells, ws.directory);
-  } else {
-    launch(MakeDirectory<8, Batch>, input, first, ws.cells, ws.directory);
-  }
-  dh::CachingDeviceUVector<int> pending(1);
-  auto keys =
-      dh::MakeIndexTransformIter([=] XGBOOST_DEVICE(std::size_t i) { return i / ws.cells; });
-  // The directory resolves the high bits on the first pass. Every
-  // refinement halves the observed key span or shrinks it further.
-  int round = 0, step;
-  for (;; ++round) {
-    CHECK_LE(round, 32 - ws.bits);
-    bool initial = round == 0;
-    dh::LaunchN(n_cells, stream, [=] __device__(std::size_t i) {
-      ws.hist[i] = {};
-      ws.hist[i].lo = ~0U;
-    });
-    if (!initial) {
-      dh::LaunchN(n_slots, stream,
-                  [=] __device__(std::size_t i) { Refine(ws, i / ws.slots, i % ws.slots); });
-    }
-    Visit(stream, input, first, width, input.rows,
-          [=] __device__(std::size_t col, float value, float weight) {
-            if (!ws.columns[col].remaining) {
-              return;
-            }
-            auto key = ToOrderedKey(value);
-            auto cell = ws.Lookup(col, key, initial);
-            if (!cell) {
-              return;
-            }
-            atomicMin(&cell->lo, key);
-            atomicMax(&cell->hi, key);
-            if constexpr (weighted) {
-              atomicAdd(&cell->mass, ws.columns[col].Encode(weight));
-            }
-            if (atomicAdd(&cell->count, 1U) == 0) {
-              cell->occupied = 1;
-            }
-          });
-    thrust::inclusive_scan_by_key(cuctx->CTP(), keys, keys + n_cells, ws.hist, ws.hist,
-                                  cuda::std::equal_to<std::size_t>{}, Accumulate{});
-    dh::LaunchN(n_slots, stream, [=] __device__(std::size_t i) {
-      Select(ws, i / ws.slots, i % ws.slots, initial, max_bin);
-    });
-    dh::safe_cuda(cudaMemsetAsync(pending.data(), 0, sizeof(int), stream));
-    launch(Allocate<weighted>, ws, max_bin, pending.data());
-    dh::safe_cuda(
-        cudaMemcpyAsync(&step, pending.data(), sizeof(int), cudaMemcpyDeviceToHost, stream));
-    stream.Sync();
-    if (step != kRefine) {
-      break;
     }
   }
-  dh::LaunchN(n_slots, stream, [=] __device__(std::size_t i) {
-    auto a = ws.intervals[i];
-    auto col = i / ws.slots;
-    auto j = static_cast<int>(i % ws.slots);
-    // Columns shorter than the shared rank grid resolve all keys as
-    // singletons. Omit their trailing copies of the last key.
-    if (a.lo == a.hi && j < out.Size(col)) {
-      out.Data(col)[j] = a.count ? ws.columns[col].Entry(a.lower, a.upper, a.lo)
-                                 : SketchEntry{0, 0, 0, std::numeric_limits<float>::quiet_NaN()};
-    }
-  });
-  return {static_cast<NextStep>(step), round == 0};
-}
-
-// Compact each feature independently in its own slots before packing the window.
-// An all-missing column contains only NaN padding and contributes no entries.
-__global__ void Compact(Output output, Span<bst_feature_t const> features, bst_idx_t* sizes) {
-  auto col = blockIdx.x;
-  auto data = output.Data(col);
-  auto slots = output.Size(col);
-  using Scan = cub::BlockScan<unsigned, kThreads>;
-  __shared__ typename Scan::TempStorage temp;
-  unsigned count = 0;
-  for (int i = 0; i < slots; i += kThreads) {
-    int j = i + threadIdx.x;
-    auto e = j < slots ? data[j] : SketchEntry{};
-    unsigned keep = j < slots && !CheckNAN(e.value) && (j == 0 || e.value != data[j - 1].value);
-    unsigned offset, n;
-    Scan(temp).ExclusiveSum(keep, offset, n);
-    __syncthreads();
-    if (keep) {
-      data[count + offset] = e;
-    }
-    count += n;
-    __syncthreads();
-  }
+  auto n = SelectBlock<kBlockThreads, weighted>(state, keys, weights, out.Size(col), out.Data(col),
+                                                policy);
   if (threadIdx.x == 0) {
-    sizes[features.empty() ? col : features[col]] = count;
+    out.SetSize(col, n);
   }
 }
-
-// The expected number of gathered pairs is roughly rows * slots / cells. Size for
-// two pairs per cell with extra space for sampling variation. Reserve at least
-// three cells per rank for refinement.
-struct Layout {
-  std::size_t slots, cells;
-  int bits;
-
-  Layout(std::size_t rows, std::size_t budget) : slots{std::min(budget, rows)} {
-    auto target = static_cast<std::size_t>(std::ceil(1.25 * std::sqrt(rows * (slots - 1) / 2.0)));
-    cells = std::max({std::size_t{256}, 3 * slots, std::min(12 * (slots - 1), target)});
-    bits = cells >= 2048 ? 10 : 8;
-  }
-  template <bool weighted>
-  std::size_t Bytes() const {
-    return cells * sizeof(Cell<weighted>) + slots * sizeof(Interval) +
-           (1 << bits) * sizeof(Prefix) + sizeof(Column);
-  }
-};
 
 template <typename Batch>
 void WeightTotals(Context const* ctx, Window<Batch> input, std::size_t cols, double* totals) {
@@ -839,7 +594,8 @@ void CheckTotals(Context const* ctx, double const* totals, std::size_t cols) {
 
 template <bool weighted, typename Batch>
 void Numerical(Context const* ctx, Window<Batch> input, std::size_t cols, std::size_t capacity,
-               bst_bin_t max_bin, Layout layout, Span<ColumnOffset const> offsets, Output output) {
+               SummaryPolicy policy, std::size_t budget, Span<ColumnOffset const> offsets,
+               Output output) {
   auto stream = ctx->CUDACtx()->Stream();
   dh::CachingDeviceUVector<double> totals(weighted ? cols : 0);
   if constexpr (weighted) {
@@ -852,64 +608,70 @@ void Numerical(Context const* ctx, Window<Batch> input, std::size_t cols, std::s
       CheckTotals(ctx, totals.data(), cols);
     }
   }
-  // The initial interval is implicit. Dense columns can finish directly,
-  // while CSR needs only the candidates and one cursor per column.
-  constexpr bool kSparse = std::is_same_v<Batch, Csr>;
-  auto start = StepFor(capacity);
-  bool refine = start == kRefine;
-  // A large max_bin can push one column over the tile budget. Always allow one.
-  auto width =
-      refine ? std::clamp(kWorkspace / layout.Bytes<weighted>(), std::size_t{1}, cols) : cols;
-  auto n_refine = refine ? width : 0;
-  std::size_t n_candidates = 0;
-  unsigned* cursors = nullptr;
-  if constexpr (kSparse) {
-    if (!refine) {
-      auto nnz = offsets.back().rows - offsets.front().rows;
-      n_candidates = std::min<std::size_t>(nnz, kWorkspace / sizeof(Candidate<weighted>));
-      cursors = input.batch.cursors;
+  if (Classify(capacity) == kRadixSelect) {
+    auto slots = std::min(capacity, budget);
+    auto cells = std::max<std::size_t>(kThreads, slots * kRadix);
+    auto bytes = slots * 2 * sizeof(Prefix) + cells * sizeof(Cell<weighted>) + sizeof(Column) +
+                 sizeof(Frontier);
+    // A single feature can exceed the tile budget for large max_bin.
+    auto width = std::clamp(kWorkspace / bytes, std::size_t{1}, cols);
+    dh::CachingDeviceUVector<Column> columns(width);
+    dh::CachingDeviceUVector<Frontier> frontier(width);
+    dh::CachingDeviceUVector<Cell<weighted>> hist(width * cells);
+    dh::CachingDeviceUVector<Prefix> prefixes(2 * width * slots);
+    Workspace<weighted> ws{static_cast<unsigned>(slots),
+                           static_cast<unsigned>(cells),
+                           columns.data(),
+                           frontier.data(),
+                           hist.data(),
+                           prefixes.data(),
+                           prefixes.data() + width * slots};
+    for (std::size_t first = 0; first < cols; first += width) {
+      RadixSelect(stream, input, first, std::min(width, cols - first), policy,
+                  weighted ? totals.data() + first : nullptr, ws, output.Slice(first));
     }
+    return;
   }
-  dh::CachingDeviceUVector<Column> states(n_refine);
-  dh::CachingDeviceUVector<Prefix> directory(n_refine << layout.bits);
-  dh::CachingDeviceUVector<Cell<weighted>> hist(n_refine * layout.cells);
-  dh::CachingDeviceUVector<Interval> intervals(n_refine * layout.slots);
+
+  std::size_t n_candidates = 0;
+  if constexpr (std::is_same_v<Batch, Csr>) {
+    auto nnz = offsets.back().rows - offsets.front().rows;
+    n_candidates = std::min<std::size_t>(nnz, kWorkspace / sizeof(Candidate<weighted>));
+  }
   dh::CachingDeviceUVector<Candidate<weighted>> buffer(n_candidates);
-  Workspace<weighted> ws{static_cast<int>(layout.slots),
-                         static_cast<int>(layout.cells),
-                         layout.bits,
-                         states.data(),
-                         directory.data(),
-                         hist.data(),
-                         intervals.data()};
+  auto packed = buffer.data();
   for (std::size_t first = 0, end = 0; first < cols; first = end) {
-    end = std::min(first + width, cols);
-    if (n_candidates && offsets[end].rows - offsets[first].rows > n_candidates) {
+    end = cols;
+    auto out = output.Slice(first);
+    if constexpr (std::is_same_v<Batch, Csr>) {
       auto limit = offsets[first].rows + n_candidates;
       auto last = std::upper_bound(offsets.begin() + first, offsets.end(), limit,
                                    [](std::size_t n, ColumnOffset ptr) { return n < ptr.rows; });
       end = last - offsets.begin() - 1;
+      auto cursors = input.batch.cursors;
+      dh::safe_cuda(cudaMemsetAsync(cursors, 0, (end - first) * sizeof(unsigned), stream));
+      Visit(stream, input, first, end - first,
+            [=] __device__(std::size_t col, float value, float weight) {
+              auto pos = out.offsets[col].rows - out.offsets[0].rows + atomicAdd(cursors + col, 1U);
+              auto& item = packed[pos];
+              if constexpr (weighted) {
+                item = {ToOrderedKey(value), weight};
+              } else {
+                item = ToOrderedKey(value);
+              }
+            });
     }
-    auto n = end - first;
+    auto n = static_cast<unsigned>(end - first);
     auto tile_totals = weighted ? totals.data() + first : nullptr;
-    auto out = output.Slice(first);
-    auto [step, use_directory] =
-        refine ? RefineTile(ctx, input, first, n, max_bin, tile_totals, ws, out)
-               : std::pair{start, false};
-    if (step == kDone) {
-      continue;
+    if (Classify(capacity) == kWarpSort) {
+      auto launch = dh::LaunchKernel{n, kWarp, 0, stream};
+      launch(SortColumns<kWarp, weighted, Batch>, input, static_cast<unsigned>(first), packed,
+             tile_totals, policy, out);
+    } else {
+      auto launch = dh::LaunchKernel{n, kThreads, 0, stream};
+      launch(SortColumns<kThreads, weighted, Batch>, input, static_cast<unsigned>(first), packed,
+             tile_totals, policy, out);
     }
-    if constexpr (!kSparse) {
-      if (!refine) {
-        LaunchFinish(stream, step, n, input, ws, max_bin, tile_totals, out);
-        continue;
-      }
-    }
-    Gathered<weighted> candidates{
-        refine ? reinterpret_cast<Candidate<weighted>*>(ws.hist) : buffer.data(),
-        refine ? nullptr : out.offsets, 2 * layout.cells};
-    Gather(stream, input, first, n, ws, use_directory, candidates, cursors);
-    LaunchFinish(stream, step, n, candidates, ws, max_bin, tile_totals, out);
   }
 }
 
@@ -967,7 +729,7 @@ class Categories {
     }
     dh::safe_cuda(cudaMemsetAsync(bits.data(), 0, bits.size_bytes(), stream));
     auto features = input_.features.subspan(tile.begin(), tile.Size());
-    Visit(stream, input_, tile.begin(), tile.Size(), input_.rows,
+    Visit(stream, input_, tile.begin(), tile.Size(),
           [=] __device__(std::size_t col, float value, float) {
             auto id = AsCat(value);
             auto mask = 1U << (id % 32);
@@ -985,13 +747,12 @@ class Categories {
     }
     dh::caching_device_vector<unsigned> maxima(cols, 0);
     auto max_words = dh::ToSpan(maxima);
-    Visit(stream, input_, 0, cols, input_.rows,
-          [=] __device__(std::size_t col, float value, float) {
-            unsigned n = InvalidCat(value) || value != floorf(value)
-                             ? ~0U
-                             : static_cast<unsigned>(AsCat(value) / 32 + 1);
-            atomicMax(&max_words[col], n);
-          });
+    Visit(stream, input_, 0, cols, [=] __device__(std::size_t col, float value, float) {
+      unsigned n = InvalidCat(value) || value != floorf(value)
+                       ? ~0U
+                       : static_cast<unsigned>(AsCat(value) / 32 + 1);
+      atomicMax(&max_words[col], n);
+    });
     std::vector<unsigned> lengths(cols);
     dh::CopyDeviceSpanToVector(&lengths, max_words);
     stream.Sync();
@@ -1035,6 +796,7 @@ void Summarize(Context const* ctx, Window<Batch> input, bst_bin_t max_bin, Sketc
   auto stream = ctx->CUDACtx()->Stream();
   auto types = sketch->FeatureTypes().ConstHostSpan();
   auto budget = SketchSummaryBudget(max_bin, input.rows);
+  SummaryPolicy policy{static_cast<unsigned>(max_bin)};
   std::vector<bst_feature_t> numerical, categorical, index;
   std::vector<ColumnOffset> offsets;
   constexpr bool kSparse = std::is_same_v<Batch, Csr>;
@@ -1042,15 +804,15 @@ void Summarize(Context const* ctx, Window<Batch> input, bst_bin_t max_bin, Sketc
   struct Columns {
     std::size_t width{0}, max_rows{0};
   };
-  std::array<Columns, kRefine + 1> classes{};
+  std::array<Columns, kRadixSelect + 1> classes{};
   if constexpr (kSparse) {
     index.resize(input.cols);
     offsets.push_back({});
-    for (auto step : {kFinishWarp, kFinishBlock, kRefine}) {
-      auto& columns = classes[step];
+    for (auto kind : {kWarpSort, kBlockSort, kRadixSelect}) {
+      auto& columns = classes[kind];
       for (bst_feature_t col = 0; col < input.cols; ++col) {
         auto n = counts[col];
-        if (!n || StepFor(n) != step || IsCat(types, col)) {
+        if (!n || Classify(n) != kind || IsCat(types, col)) {
           continue;
         }
         index[col] = columns.width++;
@@ -1078,7 +840,7 @@ void Summarize(Context const* ctx, Window<Batch> input, bst_bin_t max_bin, Sketc
   }
   auto cols = kSparse || sketch->HasCategorical() ? numerical.size() : input.cols;
   if constexpr (!kSparse) {
-    classes[StepFor(input.rows)] = {cols, input.rows};
+    classes[Classify(input.rows)] = {cols, input.rows};
   }
   dh::caching_device_vector<bst_idx_t> cuts_ptr(input.cols + 1, 0);
   auto ptr = dh::ToSpan(cuts_ptr);
@@ -1095,28 +857,26 @@ void Summarize(Context const* ctx, Window<Batch> input, bst_bin_t max_bin, Sketc
     categories.Count(stream, ptr.data());
     auto n_slots = kSparse ? offsets.back().slots : cols * budget;
     dh::CachingDeviceUVector<SketchEntry> entries(n_slots);
-    Output output{entries.data(), kSparse ? d_offsets.data().get() : nullptr,
-                  static_cast<int>(budget)};
     auto ids = dh::ToSpan(num_ids);
+    Output output{entries.data(), kSparse ? d_offsets.data().get() : nullptr, ptr.data(), ids,
+                  static_cast<unsigned>(budget)};
     std::size_t first = 0;
     for (auto [n, max_rows] : classes) {
       if (!n) {
         continue;
       }
       input.features = ids.empty() ? Span<bst_feature_t const>{} : ids.subspan(first, n);
-      auto layout = Layout{max_rows, budget};
       auto rows = kSparse ? Span<ColumnOffset const>{offsets}.subspan(first, n + 1)
                           : Span<ColumnOffset const>{};
       auto out = output.Slice(first);
       if (input.weights.empty()) {
-        Numerical<false>(ctx, input, n, max_rows, max_bin, layout, rows, out);
+        Numerical<false>(ctx, input, n, max_rows, policy, budget, rows, out);
       } else {
-        Numerical<true>(ctx, input, n, max_rows, max_bin, layout, rows, out);
+        Numerical<true>(ctx, input, n, max_rows, policy, budget, rows, out);
       }
       first += n;
     }
     auto launch = dh::LaunchKernel{static_cast<unsigned>(cols), kThreads, 0, stream};
-    launch(Compact, output, ids, ptr.data());
     thrust::exclusive_scan(ctx->CUDACtx()->CTP(), cuts_ptr.begin(), cuts_ptr.end(),
                            cuts_ptr.begin(), bst_idx_t{0});
     summary.resize(cuts_ptr.back());
@@ -1165,7 +925,7 @@ void SparseStatistics(Context const* ctx, Window<Csr> input, Span<unsigned> coun
   auto cols = input.cols;
   dh::caching_device_vector<unsigned> maxima(totals ? cols : 0, 0);
   auto max_weight = dh::ToSpan(maxima);
-  Visit(stream, input, 0, cols, input.rows, [=] __device__(std::size_t col, float, float w) {
+  Visit(stream, input, 0, cols, [=] __device__(std::size_t col, float, float w) {
     atomicAdd(&counts[col], 1U);
     if (totals && !IsCat(types, col)) {
       atomicMax(&max_weight[col], __float_as_uint(fabsf(w)));
@@ -1182,7 +942,7 @@ void SparseStatistics(Context const* ctx, Window<Csr> input, Span<unsigned> coun
     auto bound = static_cast<double>(__uint_as_float(max_weight[col])) * counts[col];
     quantisers[col] = FloatQuantiser{bound, counts[col]};
   });
-  Visit(stream, input, 0, cols, input.rows, [=] __device__(std::size_t col, float, float w) {
+  Visit(stream, input, 0, cols, [=] __device__(std::size_t col, float, float w) {
     if (!IsCat(types, col)) {
       atomicAdd(&accumulated[col], static_cast<Mass>(quantisers[col].ToFixedPoint(w)));
     }
