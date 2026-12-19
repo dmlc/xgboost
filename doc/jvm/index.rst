@@ -26,6 +26,13 @@ Installation
 Checkout the :doc:`Installation Guide </install>` for how to install the jvm package, or
 :doc:`Building from Source </build>` on how to build it from the sources.
 
+XGBoost4J extracts its bundled native library into the JVM temporary directory by default.
+To use a different directory, set the system property when starting Java, for example
+``java -Dxgboostruntime.tmpdir=/var/tmp/xgboost -jar app.jar``. The directory must already
+exist, be writable, and allow native libraries to be loaded. This leaves ``java.io.tmpdir``
+unchanged for applications sharing the JVM. You can also use ``xgboostruntime.native.xgboost4j``
+to select the library resource inside the JAR.
+
 ********
 Contents
 ********
