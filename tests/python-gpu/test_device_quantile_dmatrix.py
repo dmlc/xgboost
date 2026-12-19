@@ -98,6 +98,9 @@ class TestQuantileDMatrix:
             # max_bin changed.
             xgb.QuantileDMatrix(X[0], y[0], weight=w[0], max_bin=max_bin - 1, ref=Xy)
 
+        # Keep all observations in both intermediate summaries so independently
+        # trained CPU and GPU models use identical cuts.
+        max_bin = n_samples // 2
         Xy = xgb.DMatrix(X[0], y[0], weight=w[0])
         booster0 = xgb.train(
             {
@@ -147,8 +150,10 @@ class TestQuantileDMatrix:
         y[0] = cp.array(y[0])
         w[0] = cp.array(w[0])
 
-        # from GPU
-        Xy = xgb.QuantileDMatrix(X[0], y[0], weight=w[0], max_bin=max_bin)
+        # Share cuts when the intermediate summaries require pruning. CPU and
+        # GPU sketches can select different ranks in that case.
+        ref = Xy if n_samples > 2 * max_bin else None
+        Xy = xgb.QuantileDMatrix(X[0], y[0], weight=w[0], max_bin=max_bin, ref=ref)
         booster_1 = xgb.train(
             {"device": device, "max_bin": max_bin}, Xy, num_boost_round=4
         )

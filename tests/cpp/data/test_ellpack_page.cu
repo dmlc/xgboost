@@ -488,8 +488,6 @@ namespace {
 class SparseEllpack : public testing::TestWithParam<float> {
  protected:
   void TestFromGHistIndex(float sparsity) const {
-    // Only testing with small sample size as the cuts might be different between host and
-    // device.
     size_t n_samples{128}, n_features{13};
     Context ctx;
     Context gpu_ctx{MakeCUDACtx(0)};
@@ -501,18 +499,22 @@ class SparseEllpack : public testing::TestWithParam<float> {
       from_ghist.reset(new EllpackPageImpl{&gpu_ctx, page, {}});
     }
 
-    for (auto const& page : Xy->GetBatches<EllpackPage>(
-             &gpu_ctx, BatchParam{17, tree::TrainParam::DftSparseThreshold()})) {
-      auto from_sparse_page = page.Impl();
-      ASSERT_EQ(from_sparse_page->is_dense, from_ghist->is_dense);
-      ASSERT_EQ(from_sparse_page->base_rowid, 0);
-      ASSERT_EQ(from_sparse_page->base_rowid, from_ghist->base_rowid);
-      ASSERT_EQ(from_sparse_page->n_rows, from_ghist->n_rows);
-      ASSERT_EQ(from_sparse_page->gidx_buffer.size(), from_ghist->gidx_buffer.size());
-      ASSERT_EQ(from_sparse_page->NumSymbols(), from_ghist->NumSymbols());
+    // Compare both encodings with identical cuts. Independent CPU and GPU
+    // sketches can choose different quantiles for the same data.
+    auto stride = GetRowStride(Xy.get());
+    for (auto const& page : Xy->GetBatches<SparsePage>()) {
+      EllpackPageImpl from_sparse_page{
+          &gpu_ctx, from_ghist->CutsShared(), page, Xy->IsDense(), stride, {}};
+      ASSERT_EQ(from_sparse_page.is_dense, from_ghist->is_dense);
+      ASSERT_EQ(from_sparse_page.base_rowid, 0);
+      ASSERT_EQ(from_sparse_page.base_rowid, from_ghist->base_rowid);
+      ASSERT_EQ(from_sparse_page.n_rows, from_ghist->n_rows);
+      ASSERT_EQ(from_sparse_page.info.row_stride, from_ghist->info.row_stride);
+      ASSERT_EQ(from_sparse_page.gidx_buffer.size(), from_ghist->gidx_buffer.size());
+      ASSERT_EQ(from_sparse_page.NumSymbols(), from_ghist->NumSymbols());
       std::vector<common::CompressedByteT> h_gidx_from_sparse, h_gidx_from_ghist;
       auto from_ghist_acc = from_ghist->GetHostEllpack(&gpu_ctx, &h_gidx_from_ghist);
-      auto from_sparse_acc = from_sparse_page->GetHostEllpack(&gpu_ctx, &h_gidx_from_sparse);
+      auto from_sparse_acc = from_sparse_page.GetHostEllpack(&gpu_ctx, &h_gidx_from_sparse);
       std::visit(
           [&](auto&& from_ghist_acc, auto&& from_sparse_acc) {
             auto row_stride = from_ghist->info.row_stride;
