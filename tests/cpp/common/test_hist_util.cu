@@ -18,8 +18,8 @@
 #include "../../../src/common/cuda_compat.cuh"  // for CUDA compatibility
 #include "../../../src/common/cuda_context.cuh"
 #include "../../../src/common/device_helpers.cuh"
-#include "../../../src/common/hist_util.cuh"
 #include "../../../src/common/hist_util.h"
+#include "../../../src/common/quantile_select.cuh"
 #include "../data/test_array_interface.h"
 #include "../filesystem.h"  // for TemporaryDirectory
 #include "../helpers.h"

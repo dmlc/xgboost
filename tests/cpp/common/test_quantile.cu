@@ -7,8 +7,8 @@
 #include <algorithm>
 
 #include "../../../src/collective/allreduce.h"
-#include "../../../src/common/hist_util.cuh"
 #include "../../../src/common/quantile.cuh"
+#include "../../../src/common/quantile_select.cuh"
 #include "../collective/test_worker.h"  // for TestDistributedGlobal
 #include "../helpers.h"
 #include "test_hist_util.h"

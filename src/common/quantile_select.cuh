@@ -3,11 +3,10 @@
  *
  * @brief GPU sketch construction over sliding windows of adapter or CSR data.
  */
-#ifndef COMMON_HIST_UTIL_CUH_
-#define COMMON_HIST_UTIL_CUH_
+#ifndef XGBOOST_COMMON_QUANTILE_SELECT_CUH_
+#define XGBOOST_COMMON_QUANTILE_SELECT_CUH_
 
 #include <algorithm>
-#include <cstddef>
 
 #include "hist_util.h"
 #include "quantile.cuh"
@@ -16,6 +15,16 @@
 namespace xgboost::common {
 namespace detail {
 constexpr bst_idx_t kSketchBatchNumElements = bst_idx_t{1} << 26;
+
+// Keep the window boundaries independent of feature tiling.
+template <typename Fn>
+void ForEachSketchWindow(bst_idx_t size, Fn&& fn) {
+  for (bst_idx_t begin = 0; begin < size;) {
+    auto end = begin + std::min(size - begin, kSketchBatchNumElements);
+    fn(Range1d{begin, end});
+    begin = end;
+  }
+}
 
 // Summarize one window, including partial rows at either end.
 template <typename Batch>
@@ -54,14 +63,12 @@ inline HistogramCuts DeviceSketch(Context const* ctx, DMatrix* p_fmat, bst_bin_t
   return DeviceSketchWithHessian(ctx, p_fmat, max_bin, {});
 }
 
-// Keep the window boundaries independent of feature tiling.
 template <typename Batch>
 void AdapterDeviceSketch(Context const* ctx, Batch batch, bst_bin_t max_bin, MetaInfo const& info,
                          float missing, SketchContainer* sketch) {
-  for (bst_idx_t begin = 0; begin < batch.Size(); begin += detail::kSketchBatchNumElements) {
-    auto end = std::min<bst_idx_t>(batch.Size(), begin + detail::kSketchBatchNumElements);
-    detail::MultiSelect(ctx, batch, {begin, end}, missing, info, max_bin, sketch);
-  }
+  detail::ForEachSketchWindow(batch.Size(), [&](Range1d window) {
+    detail::MultiSelect(ctx, batch, window, missing, info, max_bin, sketch);
+  });
 }
 }  // namespace xgboost::common
-#endif  // COMMON_HIST_UTIL_CUH_
+#endif  // XGBOOST_COMMON_QUANTILE_SELECT_CUH_

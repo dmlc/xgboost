@@ -18,7 +18,8 @@
 #include "../common/cuda_context.cuh"       // for CUDAContext
 #include "../common/cuda_rt_utils.h"        // for SetDevice
 #include "../common/cuda_stream.h"          // for StreamRef
-#include "../common/hist_util.cuh"          // for HistogramCuts
+#include "../common/hist_util.h"            // for HistogramCuts
+#include "../common/quantile_select.cuh"    // for DeviceSketch, DeviceSketchWithHessian
 #include "../common/ref_resource_view.cuh"  // for MakeFixedVecWithCudaMalloc
 #include "../common/transform_iterator.h"   // for MakeIndexTransformIter
 #include "device_adapter.cuh"               // for NoInfInData

@@ -1,5 +1,5 @@
 /**
- * Copyright 2026, XGBoost contributors
+ * Copyright 2018-2026, XGBoost contributors
  * @brief Multiselection for GPU adapter and CSR windows.
  */
 #include <thrust/binary_search.h>
@@ -19,10 +19,12 @@
 
 #include "../data/device_adapter.cuh"
 #include "algorithm.cuh"
+#include "cuda_rt_utils.h"
 #include "deterministic.cuh"
-#include "hist_util.cuh"
+#include "quantile_select.cuh"
 
-namespace xgboost::common::detail {
+namespace xgboost::common {
+namespace detail {
 namespace {
 using Key = std::uint32_t;
 using Mass = std::uint64_t;
@@ -928,4 +930,26 @@ XGBOOST_INSTANTIATE_MULTI_SELECT(data::CupyAdapterBatch);
 XGBOOST_INSTANTIATE_MULTI_SELECT(data::CudfAdapterBatch);
 XGBOOST_INSTANTIATE_MULTI_SELECT(data::EncCudfAdapterBatch);
 #undef XGBOOST_INSTANTIATE_MULTI_SELECT
-}  // namespace xgboost::common::detail
+}  // namespace detail
+
+HistogramCuts DeviceSketchWithHessian(Context const* ctx, DMatrix* p_fmat, bst_bin_t max_bin,
+                                      Span<float const> hessian) {
+  curt::SetDevice(ctx->Ordinal());
+  auto const& info = p_fmat->Info();
+  // The external-memory ELLPACK builder reads these device spans after sketching.
+  info.feature_types.SetDevice(ctx->Device());
+  if (!hessian.empty()) {
+    CHECK_EQ(hessian.size(), info.num_row_);
+  }
+  if (!info.IsRanking() && !info.weights_.Empty()) {
+    CHECK_EQ(info.weights_.Size(), info.num_row_);
+  }
+  SketchContainer sketch(info.feature_types, max_bin, info.num_col_, ctx->Device());
+  for (auto const& page : p_fmat->GetBatches<SparsePage>()) {
+    detail::ForEachSketchWindow(page.data.Size(), [&](Range1d window) {
+      detail::MultiSelectSparse(ctx, page, window, info, hessian, max_bin, &sketch);
+    });
+  }
+  return sketch.MakeCuts(ctx);
+}
+}  // namespace xgboost::common

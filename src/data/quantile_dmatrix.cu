@@ -6,19 +6,19 @@
 #include <numeric>    // for partial_sum
 #include <vector>     // for vector
 
-#include "../collective/allreduce.h"    // for Allreduce
-#include "../common/cuda_context.cuh"   // for CUDAContext
-#include "../common/cuda_rt_utils.h"    // for AllVisibleGPUs
-#include "../common/device_vector.cuh"  // for XGBCachingDeviceAllocator
-#include "../common/error_msg.h"        // for InconsistentCategories
-#include "../common/hist_util.cuh"      // for AdapterDeviceSketch
-#include "../common/nvtx_utils.h"       // for xgboost_NVTX_FN_RANGE
-#include "../common/quantile.cuh"       // for SketchContainer
-#include "cat_container.h"              // for CatContainer
-#include "ellpack_page.cuh"             // for EllpackPage
-#include "proxy_dmatrix.cuh"            // for DispatchAny
-#include "proxy_dmatrix.h"              // for DataIterProxy
-#include "quantile_dmatrix.h"           // for GetCutsFromRef
+#include "../collective/allreduce.h"      // for Allreduce
+#include "../common/cuda_context.cuh"     // for CUDAContext
+#include "../common/cuda_rt_utils.h"      // for AllVisibleGPUs
+#include "../common/device_vector.cuh"    // for XGBCachingDeviceAllocator
+#include "../common/error_msg.h"          // for InconsistentCategories
+#include "../common/nvtx_utils.h"         // for xgboost_NVTX_FN_RANGE
+#include "../common/quantile.cuh"         // for SketchContainer
+#include "../common/quantile_select.cuh"  // for AdapterDeviceSketch
+#include "cat_container.h"                // for CatContainer
+#include "ellpack_page.cuh"               // for EllpackPage
+#include "proxy_dmatrix.cuh"              // for DispatchAny
+#include "proxy_dmatrix.h"                // for DataIterProxy
+#include "quantile_dmatrix.h"             // for GetCutsFromRef
 
 namespace xgboost::data {
 void GetCutsFromEllpack(EllpackPage const& page, common::HistogramCuts* cuts) {
