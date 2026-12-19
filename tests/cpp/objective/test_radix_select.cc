@@ -3,7 +3,7 @@
  */
 #include <gtest/gtest.h>
 
-#include <algorithm>  // std::max, std::min
+#include <algorithm>  // std::fill, std::max, std::min
 #include <memory>     // std::unique_ptr
 #include <thread>     // std::thread
 #include <vector>     // std::vector
@@ -20,35 +20,54 @@
 
 namespace xgboost::obj {
 namespace {
+void CheckSelection(Context const* ctx, linalg::Matrix<float> const& values,
+                    HostDeviceVector<float> const& weights, HostDeviceVector<float> const& alphas,
+                    std::vector<float> const& expected) {
+  linalg::Vector<float> out;
+  RadixSelect(ctx, values, weights, alphas, expected.size(), &out);
+  EXPECT_EQ(out.Data()->ConstHostVector(), expected) << ctx->DeviceName();
+}
+
 void TestRadixSelect(Context const* ctx) {
   linalg::Matrix<float> values{
       {-100.0f, 9.0f, 3.0f, -4.0f, 2.0f, 0.0f, 1.0f, 2.0f, 1.0e20f, 1.0f}, {5, 2}, ctx->Device()};
-  HostDeviceVector<float> alphas{{0.0f, 0.5f, 1.0f}};
-  linalg::Vector<float> out;
+  HostDeviceVector<float> endpoints{0.0f, 0.5f, 1.0f};
+  HostDeviceVector<float> quartiles{0.25f, 0.5f, 0.75f};
 
-  HostDeviceVector<float> weights;
-  RadixSelect(ctx, values, weights, alphas, 6, &out);
-  auto h_out = out.HostView();
-  std::vector<float> expected{-100.0f, 2.0f, 1.0e20f, -4.0f, 1.0f, 9.0f};
-  ASSERT_EQ(h_out.Size(), expected.size());
-  for (std::size_t i{0}; i < expected.size(); ++i) {
-    ASSERT_EQ(h_out(i), expected[i]);
-  }
+  // Results are grouped by column, with alpha varying fastest.
+  CheckSelection(ctx, values, HostDeviceVector<float>{}, endpoints,
+                 {-100.0f, 2.0f, 1.0e20f, -4.0f, 1.0f, 9.0f});
+  CheckSelection(ctx, values, {0.0f, 1.0f, 2.0f, 4.0f, 8.0f}, quartiles,
+                 {1.0f, 1.0e20f, 1.0e20f, 1.0f, 1.0f, 2.0f});
 
-  weights.HostVector() = {0.0f, 1.0f, 2.0f, 4.0f, 8.0f};
-  alphas.HostVector() = {0.25f, 0.5f, 0.75f};
-  RadixSelect(ctx, values, weights, alphas, 6, &out);
-  h_out = out.HostView();
-  expected = {1.0f, 1.0e20f, 1.0e20f, 1.0f, 1.0f, 2.0f};
-  for (std::size_t i{0}; i < expected.size(); ++i) {
-    ASSERT_EQ(h_out(i), expected[i]);
-  }
+  // Only positive weights count at the endpoints, even below one fixed-point unit.
+  constexpr float kTiny = 0x1p-80f;
+  CheckSelection(ctx, values, {0.0f, kTiny, 1.0f, 0.0f, kTiny}, endpoints,
+                 {2.0f, 2.0f, 1.0e20f, -4.0f, 0.0f, 1.0f});
+  CheckSelection(ctx, values, HostDeviceVector<float>(5, 0.0f), quartiles,
+                 {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f});
+}
 
-  weights.HostVector().assign(5, 0.0f);
-  RadixSelect(ctx, values, weights, alphas, 6, &out);
-  h_out = out.HostView();
-  for (std::size_t i{0}; i < h_out.Size(); ++i) {
-    ASSERT_EQ(h_out(i), 0.0f);
+void TestDistributedRadixSelect(Context const* ctx) {
+  auto rank = collective::GetRank();
+  HostDeviceVector<float> quartiles{0.25f, 0.5f, 0.75f};
+  auto check = [&](linalg::Matrix<float> const& values, HostDeviceVector<float> const& weights) {
+    CheckSelection(ctx, values, HostDeviceVector<float>{}, quartiles, {0.0f, 1.0f, 2.0f});
+    // Global weights [1, 1, 4, 4] put the median at 2. Per-worker scales would give 1.
+    CheckSelection(ctx, values, weights, quartiles, {2.0f, 2.0f, 3.0f});
+  };
+
+  // The same global sample must give the same quartiles for either partition.
+  auto first = static_cast<float>(2 * rank);
+  linalg::Matrix<float> local{{first, first + 1.0f}, {2, 1}, ctx->Device()};
+  check(local, HostDeviceVector<float>(2, rank == 0 ? 1.0f : 4.0f));
+
+  SCOPED_TRACE("Empty worker");
+  if (rank == 0) {
+    check(linalg::Matrix<float>{}, HostDeviceVector<float>{});
+  } else {
+    check(linalg::Matrix<float>{{0.0f, 1.0f, 2.0f, 3.0f}, {4, 1}, ctx->Device()},
+          {1.0f, 1.0f, 4.0f, 4.0f});
   }
 }
 }  // namespace
@@ -62,37 +81,41 @@ TEST(ObjectiveRadixSelect, Select) {
 #endif  // defined(XGBOOST_USE_CUDA)
 }
 
+#if defined(XGBOOST_USE_CUDA)
+TEST(ObjectiveRadixSelect, GPUWeightedMedianTie) {
+  auto ctx = MakeCUDACtx(0);
+  // Each label has one unit weight and the same number of tiny weights. Adding the unit
+  // weight first can lose the tiny weights in a double accumulator. A tie selects 0.
+  constexpr std::size_t kHalf = 1 << 16;
+  auto values = linalg::Zeros<float>(&ctx, 2 * kHalf, 1);
+  auto& labels = values.Data()->HostVector();
+  std::fill(labels.begin() + kHalf, labels.end(), 1.0f);
+  HostDeviceVector<float> weights(2 * kHalf, 0x1p-54f);
+  weights.HostVector().front() = 1.0f;
+  weights.HostVector().back() = 1.0f;
+  CheckSelection(&ctx, values, weights, {0.5f}, {0.0f});
+}
+#endif  // defined(XGBOOST_USE_CUDA)
+
 TEST(ObjectiveRadixSelect, Distributed) {
-  auto n_workers =
-      static_cast<int>(std::max(1u, std::min(4u, std::thread::hardware_concurrency())));
-  collective::TestDistributedGlobal(n_workers, [n_workers] {
-    auto rank = collective::GetRank();
+  collective::TestDistributedGlobal(2, [] {
     Context ctx;
     collective::GetWorkerLocalThreads(collective::GetWorldSize(), &ctx);
-    auto empty = n_workers > 1 && rank == n_workers - 1;
-    auto n_rows = empty ? 0 : 2;
-    auto n_columns = empty ? 0 : 1;
-    linalg::Matrix<float> values({n_rows, n_columns}, ctx.Device());
-    if (!empty) {
-      auto first = static_cast<float>(2 * rank);
-      auto h_values = values.HostView();
-      h_values(0, 0) = first;
-      h_values(1, 0) = first + 1.0f;
-    }
-    HostDeviceVector<float> weights;
-    HostDeviceVector<float> alphas{{0.25f, 0.5f, 0.75f}};
-    linalg::Vector<float> out;
-    RadixSelect(&ctx, values, weights, alphas, 3, &out);
-    auto h_out = out.HostView();
-    auto n_values = 2 * (n_workers > 1 ? n_workers - 1 : 1);
-    auto lower = static_cast<float>((n_values + 3) / 4 - 1);
-    auto median = static_cast<float>(n_values / 2 - 1);
-    auto upper = static_cast<float>((3 * n_values + 3) / 4 - 1);
-    ASSERT_EQ(h_out(0), lower);
-    ASSERT_EQ(h_out(1), median);
-    ASSERT_EQ(h_out(2), upper);
+    TestDistributedRadixSelect(&ctx);
   });
 }
+
+#if defined(XGBOOST_USE_NCCL)
+TEST(ObjectiveRadixSelect, MGPUDistributed) {
+  if (curt::AllVisibleGPUs() < 2) {
+    GTEST_SKIP();
+  }
+  collective::TestDistributedGlobal(2, [] {
+    auto ctx = MakeCUDACtx(DistGpuIdx());
+    TestDistributedRadixSelect(&ctx);
+  });
+}
+#endif  // defined(XGBOOST_USE_NCCL)
 
 TEST(ObjectiveRadixSelect, DistributedAbsoluteError) {
   constexpr bst_target_t n_targets{3};
