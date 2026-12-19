@@ -12,6 +12,8 @@
 #include "../../../src/common/kernel.h"                 // for GetKernelRegistry
 #include "../../../src/objective/absolute_error_obj.h"  // for AbsoluteErrorGradientKernel
 #include "../../../src/objective/pseudohuber_obj.h"     // for PseudoHuberGradientKernel
+#include "../../../src/objective/squared_error_obj.h"   // for SquaredErrorGradientKernel
+#include "../../../src/objective/squared_log_obj.h"     // for SquaredLogGradientKernel
 #include "../helpers.h"
 #include "../objective/test_regression_obj.h"
 
@@ -21,6 +23,24 @@ TEST(SyclObjective, LinearRegressionGPair) {
   Context ctx;
   ctx.UpdateAllowUnknown(Args{{"device", "sycl"}});
   TestLinearRegressionGPair(&ctx);
+}
+
+TEST(SyclObjective, SquaredErrorFamilyKernelRegistration) {
+  for (auto device : {DeviceOrd::kSyclDefault}) {
+    EXPECT_NE(common::GetKernelRegistry<obj::SquaredErrorGradientKernel>().Find(device), nullptr)
+        << device;
+    EXPECT_NE(common::GetKernelRegistry<obj::SquaredLogGradientKernel>().Find(device), nullptr)
+        << device;
+    EXPECT_NE(common::GetKernelRegistry<obj::SquaredLog1pGradientKernel>().Find(device), nullptr)
+        << device;
+    EXPECT_NE(common::GetKernelRegistry<obj::SquaredLog1pTransformKernel>().Find(device), nullptr)
+        << device;
+    EXPECT_NE(common::GetKernelRegistry<obj::SquaredLog1pPredTransformKernel>().Find(device),
+              nullptr)
+        << device;
+    EXPECT_NE(common::GetKernelRegistry<obj::SquaredLogValidationKernel>().Find(device), nullptr)
+        << device;
+  }
 }
 
 TEST(SyclObjective, SquaredLog) {

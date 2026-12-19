@@ -1,6 +1,8 @@
 /**
- * Copyright 2022-2025, XGBoost Contributors
+ * Copyright 2022-2026, XGBoost Contributors
  */
+#include "test_stats.h"
+
 #include <gtest/gtest.h>
 #include <xgboost/context.h>
 #include <xgboost/linalg.h>  // Tensor,Vector
@@ -103,7 +105,6 @@ TEST(Stats, Median) {
   }
 }
 
-namespace {
 void TestMean(Context const* ctx) {
   std::size_t n{128};
   linalg::Vector<float> data({n}, ctx->Device());
@@ -119,7 +120,6 @@ void TestMean(Context const* ctx) {
   ASSERT_EQ(h_res.Size(), 1);
   ASSERT_EQ(mean, h_res(0));
 }
-}  // anonymous namespace
 
 TEST(Stats, Mean) {
   Context ctx;
@@ -133,7 +133,6 @@ TEST(Stats, GpuMean) {
 }
 #endif  // defined(XGBOOST_USE_CUDA)
 
-namespace {
 void TestSampleMean(Context const* ctx) {
   std::size_t m{32}, n{16};
   linalg::Matrix<float> data({m, n}, ctx->Device());
@@ -147,6 +146,7 @@ void TestSampleMean(Context const* ctx) {
   }
 }
 
+namespace {
 void TestSampleMeanDistributed(Context const* ctx) {
   std::size_t m{32}, n{16};
   auto device = ctx->Device();
@@ -172,6 +172,7 @@ void TestSampleMeanDistributed(Context const* ctx) {
     }
   });
 }
+}  // anonymous namespace
 
 void TestWeightedSampleMean(Context const* ctx) {
   std::size_t m{32}, n{16};
@@ -200,6 +201,7 @@ void TestWeightedSampleMean(Context const* ctx) {
   }
 }
 
+namespace {
 void TestWeightedSampleMeanDistributed(Context const* ctx) {
   std::size_t m{32}, n{16};
   auto device = ctx->Device();
