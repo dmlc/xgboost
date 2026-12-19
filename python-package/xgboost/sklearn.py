@@ -718,9 +718,11 @@ Parameters
 
 def get_model_categories(
     X: ArrayLike,
-    model: Optional[Union[Booster, str]],
+    model: Optional[Union[Booster, ModelIn]],
     feature_types: Optional[FeatureTypes],
-) -> Tuple[Optional[Union[Booster, str]], Optional[Union[FeatureTypes, Categories]]]:
+) -> Tuple[
+    Optional[Union[Booster, ModelIn]], Optional[Union[FeatureTypes, Categories]]
+]:
     """Extract the optional reference categories from the booster. Used for training
     continuation. The result should be passed to the :py:func:`pick_ref_categories`.
 
@@ -733,7 +735,7 @@ def get_model_categories(
     if model is None or not is_dataframe(X):
         return model, feature_types
 
-    if isinstance(model, str):
+    if not isinstance(model, Booster):
         model = Booster(model_file=model)
 
     categories = model.get_categories()
@@ -1285,16 +1287,16 @@ class XGBModel(XGBModelBase):
     # pylint: disable=too-many-branches
     def _configure_fit(
         self,
-        booster: Optional[Union[Booster, "XGBModel", str]],
+        booster: Optional[Union[Booster, ModelIn, "XGBModel"]],
         params: Dict[str, Any],
     ) -> Tuple[
-        Optional[Union[Booster, str, "XGBModel"]],
+        Optional[Union[Booster, ModelIn]],
         Optional[Metric],
         Dict[str, Any],
     ]:
         """Configure parameters for :py:meth:`fit`."""
         if isinstance(booster, XGBModel):
-            model: Optional[Union[Booster, str]] = booster.get_booster()
+            model: Optional[Union[Booster, ModelIn]] = booster.get_booster()
         else:
             model = booster
 
@@ -1384,7 +1386,7 @@ class XGBModel(XGBModelBase):
         base_margin: Optional[ArrayLike] = None,
         eval_set: Optional[Sequence[Tuple[ArrayLike, ArrayLike]]] = None,
         verbose: Optional[Union[bool, int]] = True,
-        xgb_model: Optional[Union[Booster, str, "XGBModel"]] = None,
+        xgb_model: Optional[Union[Booster, ModelIn, "XGBModel"]] = None,
         sample_weight_eval_set: Optional[Sequence[ArrayLike]] = None,
         base_margin_eval_set: Optional[Sequence[ArrayLike]] = None,
     ) -> "XGBModel":
@@ -1811,7 +1813,7 @@ class XGBClassifier(XGBClassifierMixIn, XGBModel):
         base_margin: Optional[ArrayLike] = None,
         eval_set: Optional[Sequence[Tuple[ArrayLike, ArrayLike]]] = None,
         verbose: Optional[Union[bool, int]] = True,
-        xgb_model: Optional[Union[Booster, str, XGBModel]] = None,
+        xgb_model: Optional[Union[Booster, ModelIn, XGBModel]] = None,
         sample_weight_eval_set: Optional[Sequence[ArrayLike]] = None,
         base_margin_eval_set: Optional[Sequence[ArrayLike]] = None,
     ) -> "XGBClassifier":
@@ -2076,7 +2078,7 @@ class XGBRFClassifier(XGBClassifier):
         base_margin: Optional[ArrayLike] = None,
         eval_set: Optional[Sequence[Tuple[ArrayLike, ArrayLike]]] = None,
         verbose: Optional[Union[bool, int]] = True,
-        xgb_model: Optional[Union[Booster, str, XGBModel]] = None,
+        xgb_model: Optional[Union[Booster, ModelIn, XGBModel]] = None,
         sample_weight_eval_set: Optional[Sequence[ArrayLike]] = None,
         base_margin_eval_set: Optional[Sequence[ArrayLike]] = None,
     ) -> "XGBRFClassifier":
@@ -2155,7 +2157,7 @@ class XGBRFRegressor(XGBRegressor):
         base_margin: Optional[ArrayLike] = None,
         eval_set: Optional[Sequence[Tuple[ArrayLike, ArrayLike]]] = None,
         verbose: Optional[Union[bool, int]] = True,
-        xgb_model: Optional[Union[Booster, str, XGBModel]] = None,
+        xgb_model: Optional[Union[Booster, ModelIn, XGBModel]] = None,
         sample_weight_eval_set: Optional[Sequence[ArrayLike]] = None,
         base_margin_eval_set: Optional[Sequence[ArrayLike]] = None,
     ) -> "XGBRFRegressor":
@@ -2266,7 +2268,7 @@ class XGBRanker(XGBRankerMixIn, XGBModel):
         eval_group: Optional[Sequence[ArrayLike]] = None,
         eval_qid: Optional[Sequence[ArrayLike]] = None,
         verbose: Optional[Union[bool, int]] = True,
-        xgb_model: Optional[Union[Booster, str, XGBModel]] = None,
+        xgb_model: Optional[Union[Booster, ModelIn, XGBModel]] = None,
         sample_weight_eval_set: Optional[Sequence[ArrayLike]] = None,
         base_margin_eval_set: Optional[Sequence[ArrayLike]] = None,
     ) -> "XGBRanker":
