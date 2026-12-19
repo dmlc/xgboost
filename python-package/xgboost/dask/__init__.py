@@ -1801,6 +1801,8 @@ class DaskXGBClassifier(XGBClassifierMixIn, DaskScikitLearnBase):
                 iteration_range=iteration_range,
             )
 
+            if getattr(self, "n_classes_", 0) == 1:
+                return margin[:, :1] * 0.0 + 1.0
             return da.map_blocks(_softmax, margin, axis=1, dtype=margin.dtype)
         predts = await super()._predict_async(
             data=X,
@@ -1855,6 +1857,11 @@ class DaskXGBClassifier(XGBClassifierMixIn, DaskScikitLearnBase):
         )
         if output_margin:
             return pred_probs
+
+        if getattr(self, "n_classes_", 0) == 1:
+            if len(pred_probs.shape) == 1:
+                return pred_probs * 0 + self.classes_[0]
+            return pred_probs[:, 0] * 0 + self.classes_[0]
 
         if len(pred_probs.shape) == 1:
             if self.objective == "multi:softmax":
