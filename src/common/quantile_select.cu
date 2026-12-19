@@ -6,12 +6,9 @@
 #include <thrust/scan.h>
 
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cub/block/block_discontinuity.cuh>
-#include <cub/block/block_radix_sort.cuh>
 #include <cub/block/block_scan.cuh>
 #include <cub/util_type.cuh>  // for Traits
 #include <cuda/std/bit>       // for bit_cast
@@ -32,17 +29,6 @@ using Mass = std::uint64_t;
 constexpr std::size_t kWorkspace = 64U << 20;
 constexpr int kThreads = 256;
 constexpr int kWarp = 32;
-constexpr int kItems = 4;
-
-enum ColumnClass : int { kWarpSort, kBlockSort, kRadixSelect };
-
-// Classify whole columns by the number of elements that fit in local storage.
-constexpr ColumnClass Classify(std::size_t count) {
-  if (count > kThreads * kItems) {
-    return kRadixSelect;
-  }
-  return count > kWarp * kItems ? kBlockSort : kWarpSort;
-}
 
 // fixme: reuse it with radix select
 template <typename T>
@@ -58,7 +44,7 @@ __device__ auto FromOrderedKey(typename cub::Traits<T>::UnsignedBits key) {
   return cuda::std::bit_cast<T>(cub::Traits<T>::TwiddleOut(key));
 }
 
-// The rank grid can be replaced independently of either selection kernel.
+// The rank grid can be replaced independently of radix selection.
 // Interior queries must be nondecreasing zero-based ranks in [0, total).
 struct UniformRanks {
   Mass total;
@@ -71,7 +57,6 @@ struct UniformRanks {
   }
 };
 
-// Apply the same selection rule to a radix prefix or a run of sorted values.
 // One match suffices even when many queries fall in the same rank interval.
 template <typename Grid>
 struct SummaryQueries {
@@ -144,7 +129,6 @@ struct Csr {
   Span<bst_idx_t const> offsets;
   Span<bst_feature_t const> inverse;
   Span<double const> totals;
-  unsigned* cursors{nullptr};
 };
 
 template <typename Batch>
@@ -210,7 +194,7 @@ void Visit(curt::StreamRef stream, Window<Csr> input, std::size_t first, std::si
         break;
       }
       auto col = input.features.empty() ? e.index : page.inverse[e.index];
-      // The ID range can overlap other classes. Verify the forward mapping.
+      // Numerical and categorical features can be interleaved. Verify the forward mapping.
       if (col >= first && col < first + width && input.Feature(col) == e.index) {
         fn(col - first, e.fvalue, weight);
       }
@@ -232,27 +216,21 @@ void Visit(curt::StreamRef stream, Window<Batch> input, std::size_t first, std::
   });
 }
 
-// Prefix sums in execution order. A CSR column has one candidate per entry
-// but needs at most the window's summary budget in output slots.
-struct ColumnOffset {
-  unsigned rows, slots;
-};
-
 struct Output {
   SketchEntry* entries;
-  ColumnOffset const* offsets;
+  unsigned const* offsets;  // CSR columns reserve at most one slot per stored entry.
   bst_idx_t* sizes;
   Span<bst_feature_t const> features;
   unsigned stride;  // Dense columns have a uniform summary budget.
 
   __device__ SketchEntry* Data(std::size_t col) const {
-    return entries + (offsets ? offsets[col].slots : col * stride);
+    return entries + (offsets ? offsets[col] : col * stride);
   }
   __device__ void SetSize(unsigned col, unsigned size) const {
     sizes[features.empty() ? col : features[col]] = size;
   }
   __device__ unsigned Size(std::size_t col) const {
-    return offsets ? offsets[col + 1].slots - offsets[col].slots : stride;
+    return offsets ? offsets[col + 1] - offsets[col] : stride;
   }
   Output Slice(std::size_t first) const {
     auto result = *this;
@@ -446,124 +424,6 @@ void RadixSelect(curt::StreamRef stream, Window<Batch> input, std::size_t first,
   }
 }
 
-// A short column fits in one block. Sort it once and query the complete runs
-// of equal keys using exactly the same rank policy as the radix path.
-template <int kBlockThreads, bool weighted>
-__device__ unsigned SelectBlock(Column state, Key (&keys)[kItems], float (&weights)[kItems],
-                                unsigned slots, SketchEntry* out, SummaryPolicy policy) {
-  using Sort = cub::BlockRadixSort<Key, kBlockThreads, kItems,
-                                   std::conditional_t<weighted, float, cub::NullType>>;
-  using Scan = cub::BlockScan<Mass, kBlockThreads>;
-  using Discontinuity = cub::BlockDiscontinuity<Key, kBlockThreads>;
-  using Offsets = cub::BlockScan<unsigned, kBlockThreads>;
-  __shared__ union {
-    typename Sort::TempStorage sort;
-    typename Scan::TempStorage scan;
-    typename Discontinuity::TempStorage discontinuity;
-    typename Offsets::TempStorage offsets;
-  } temp;
-  __shared__ Key sorted[kBlockThreads * kItems];
-  __shared__ Mass prefix[kBlockThreads * kItems];
-
-  if constexpr (weighted) {
-    Sort(temp.sort).Sort(keys, weights);
-  } else {
-    Sort(temp.sort).Sort(keys);
-  }
-  __syncthreads();
-  Mass sums[kItems];
-  for (int i = 0; i < kItems; ++i) {
-    sums[i] = weighted ? state.Encode(weights[i]) : 1;
-  }
-  Scan(temp.scan).InclusiveSum(sums, sums);
-  __syncthreads();
-
-  // Each run's tail carries its full cumulative mass. Exclude the padding run.
-  unsigned tails[kItems], offsets[kItems], distinct;
-  Discontinuity(temp.discontinuity).FlagTails(tails, keys, cuda::std::not_equal_to<Key>{});
-  __syncthreads();
-  for (int i = 0; i < kItems; ++i) {
-    tails[i] &= keys[i] != ~0U;
-  }
-  Offsets(temp.offsets).ExclusiveSum(tails, offsets, distinct);
-  unsigned rows = 0;
-  for (int i = 0; i < kItems; ++i) {
-    rows += __syncthreads_count(keys[i] != ~0U);
-    if (tails[i]) {
-      sorted[offsets[i]] = keys[i];
-      prefix[offsets[i]] = sums[i];
-    }
-  }
-  __syncthreads();
-  if (!distinct) {
-    return 0;
-  }
-  auto queries =
-      policy.Queries(prefix[distinct - 1], slots, distinct, policy.KeepAll(rows, distinct, slots));
-  unsigned selected = 0;
-  for (unsigned begin = 0; begin < distinct; begin += kBlockThreads) {
-    auto i = begin + threadIdx.x;
-    auto lower = i > 0 && i < distinct ? prefix[i - 1] : 0;
-    auto upper = i < distinct ? prefix[i] : 0;
-    unsigned keep = i < distinct && queries.Select(i, lower, upper);
-    unsigned offset, count;
-    Offsets(temp.offsets).ExclusiveSum(keep, offset, count);
-    __syncthreads();
-    if (keep) {
-      out[selected + offset] = state.Entry(lower, upper, sorted[i]);
-    }
-    selected += count;
-  }
-  return selected;
-}
-
-struct Pair {
-  Key key;
-  float weight;
-};
-
-template <bool weighted>
-using Candidate = std::conditional_t<weighted, Pair, Key>;
-
-// CSR columns must first be packed by feature. Dense columns can load directly.
-template <int kBlockThreads, bool weighted, typename Batch>
-__global__ void SortColumns(Window<Batch> input, unsigned first, Candidate<weighted> const* packed,
-                            double const* totals, SummaryPolicy policy, Output out) {
-  auto col = blockIdx.x;
-  auto rows = input.rows;
-  if constexpr (std::is_same_v<Batch, Csr>) {
-    rows = out.offsets[col + 1].rows - out.offsets[col].rows;
-    packed += out.offsets[col].rows - out.offsets[0].rows;
-  }
-  auto state = MakeColumn(weighted ? totals[col] : 1.0, rows, weighted);
-  Key keys[kItems];
-  float weights[kItems]{};
-  for (int i = 0; i < kItems; ++i) {
-    auto row = i * kBlockThreads + threadIdx.x;
-    keys[i] = ~0U;
-    if (row < rows) {
-      if constexpr (std::is_same_v<Batch, Csr>) {
-        if constexpr (weighted) {
-          keys[i] = packed[row].key;
-          weights[i] = packed[row].weight;
-        } else {
-          keys[i] = packed[row];
-        }
-      } else {
-        float value;
-        if (input.Read(row, first + col, &value, &weights[i])) {
-          keys[i] = ToOrderedKey(value);
-        }
-      }
-    }
-  }
-  auto n = SelectBlock<kBlockThreads, weighted>(state, keys, weights, out.Size(col), out.Data(col),
-                                                policy);
-  if (threadIdx.x == 0) {
-    out.SetSize(col, n);
-  }
-}
-
 template <typename Batch>
 void WeightTotals(Context const* ctx, Window<Batch> input, std::size_t cols, double* totals) {
   auto cuctx = ctx->CUDACtx();
@@ -593,9 +453,11 @@ void CheckTotals(Context const* ctx, double const* totals, std::size_t cols) {
 }
 
 template <bool weighted, typename Batch>
-void Numerical(Context const* ctx, Window<Batch> input, std::size_t cols, std::size_t capacity,
-               SummaryPolicy policy, std::size_t budget, Span<ColumnOffset const> offsets,
-               Output output) {
+void Numerical(Context const* ctx, Window<Batch> input, std::size_t cols, std::size_t slots,
+               SummaryPolicy policy, Output output) {
+  if (cols == 0) {
+    return;
+  }
   auto stream = ctx->CUDACtx()->Stream();
   dh::CachingDeviceUVector<double> totals(weighted ? cols : 0);
   if constexpr (weighted) {
@@ -608,70 +470,25 @@ void Numerical(Context const* ctx, Window<Batch> input, std::size_t cols, std::s
       CheckTotals(ctx, totals.data(), cols);
     }
   }
-  if (Classify(capacity) == kRadixSelect) {
-    auto slots = std::min(capacity, budget);
-    auto cells = std::max<std::size_t>(kThreads, slots * kRadix);
-    auto bytes = slots * 2 * sizeof(Prefix) + cells * sizeof(Cell<weighted>) + sizeof(Column) +
-                 sizeof(Frontier);
-    // A single feature can exceed the tile budget for large max_bin.
-    auto width = std::clamp(kWorkspace / bytes, std::size_t{1}, cols);
-    dh::CachingDeviceUVector<Column> columns(width);
-    dh::CachingDeviceUVector<Frontier> frontier(width);
-    dh::CachingDeviceUVector<Cell<weighted>> hist(width * cells);
-    dh::CachingDeviceUVector<Prefix> prefixes(2 * width * slots);
-    Workspace<weighted> ws{static_cast<unsigned>(slots),
-                           static_cast<unsigned>(cells),
-                           columns.data(),
-                           frontier.data(),
-                           hist.data(),
-                           prefixes.data(),
-                           prefixes.data() + width * slots};
-    for (std::size_t first = 0; first < cols; first += width) {
-      RadixSelect(stream, input, first, std::min(width, cols - first), policy,
-                  weighted ? totals.data() + first : nullptr, ws, output.Slice(first));
-    }
-    return;
-  }
-
-  std::size_t n_candidates = 0;
-  if constexpr (std::is_same_v<Batch, Csr>) {
-    auto nnz = offsets.back().rows - offsets.front().rows;
-    n_candidates = std::min<std::size_t>(nnz, kWorkspace / sizeof(Candidate<weighted>));
-  }
-  dh::CachingDeviceUVector<Candidate<weighted>> buffer(n_candidates);
-  auto packed = buffer.data();
-  for (std::size_t first = 0, end = 0; first < cols; first = end) {
-    end = cols;
-    auto out = output.Slice(first);
-    if constexpr (std::is_same_v<Batch, Csr>) {
-      auto limit = offsets[first].rows + n_candidates;
-      auto last = std::upper_bound(offsets.begin() + first, offsets.end(), limit,
-                                   [](std::size_t n, ColumnOffset ptr) { return n < ptr.rows; });
-      end = last - offsets.begin() - 1;
-      auto cursors = input.batch.cursors;
-      dh::safe_cuda(cudaMemsetAsync(cursors, 0, (end - first) * sizeof(unsigned), stream));
-      Visit(stream, input, first, end - first,
-            [=] __device__(std::size_t col, float value, float weight) {
-              auto pos = out.offsets[col].rows - out.offsets[0].rows + atomicAdd(cursors + col, 1U);
-              auto& item = packed[pos];
-              if constexpr (weighted) {
-                item = {ToOrderedKey(value), weight};
-              } else {
-                item = ToOrderedKey(value);
-              }
-            });
-    }
-    auto n = static_cast<unsigned>(end - first);
-    auto tile_totals = weighted ? totals.data() + first : nullptr;
-    if (Classify(capacity) == kWarpSort) {
-      auto launch = dh::LaunchKernel{n, kWarp, 0, stream};
-      launch(SortColumns<kWarp, weighted, Batch>, input, static_cast<unsigned>(first), packed,
-             tile_totals, policy, out);
-    } else {
-      auto launch = dh::LaunchKernel{n, kThreads, 0, stream};
-      launch(SortColumns<kThreads, weighted, Batch>, input, static_cast<unsigned>(first), packed,
-             tile_totals, policy, out);
-    }
+  auto cells = std::max<std::size_t>(kThreads, slots * kRadix);
+  auto bytes = slots * 2 * sizeof(Prefix) + cells * sizeof(Cell<weighted>) + sizeof(Column) +
+               sizeof(Frontier);
+  // A single feature can exceed the tile budget for large max_bin.
+  auto width = std::clamp(kWorkspace / bytes, std::size_t{1}, cols);
+  dh::CachingDeviceUVector<Column> columns(width);
+  dh::CachingDeviceUVector<Frontier> frontier(width);
+  dh::CachingDeviceUVector<Cell<weighted>> hist(width * cells);
+  dh::CachingDeviceUVector<Prefix> prefixes(2 * width * slots);
+  Workspace<weighted> ws{static_cast<unsigned>(slots),
+                         static_cast<unsigned>(cells),
+                         columns.data(),
+                         frontier.data(),
+                         hist.data(),
+                         prefixes.data(),
+                         prefixes.data() + width * slots};
+  for (std::size_t first = 0; first < cols; first += width) {
+    RadixSelect(stream, input, first, std::min(width, cols - first), policy,
+                weighted ? totals.data() + first : nullptr, ws, output.Slice(first));
   }
 }
 
@@ -798,83 +615,57 @@ void Summarize(Context const* ctx, Window<Batch> input, bst_bin_t max_bin, Sketc
   auto budget = SketchSummaryBudget(max_bin, input.rows);
   SummaryPolicy policy{static_cast<unsigned>(max_bin)};
   std::vector<bst_feature_t> numerical, categorical, index;
-  std::vector<ColumnOffset> offsets;
   constexpr bool kSparse = std::is_same_v<Batch, Csr>;
-  // Each class retains feature order for the sorted CSR row searches.
-  struct Columns {
-    std::size_t width{0}, max_rows{0};
-  };
-  std::array<Columns, kRadixSelect + 1> classes{};
+  std::vector<unsigned> offsets;
+  std::size_t max_slots = budget;
   if constexpr (kSparse) {
     index.resize(input.cols);
-    offsets.push_back({});
-    for (auto kind : {kWarpSort, kBlockSort, kRadixSelect}) {
-      auto& columns = classes[kind];
-      for (bst_feature_t col = 0; col < input.cols; ++col) {
-        auto n = counts[col];
-        if (!n || Classify(n) != kind || IsCat(types, col)) {
-          continue;
-        }
-        index[col] = columns.width++;
-        numerical.push_back(col);
-        columns.max_rows = std::max<std::size_t>(columns.max_rows, n);
-        auto prev = offsets.back();
-        offsets.push_back({prev.rows + n, prev.slots + std::min(n, static_cast<unsigned>(budget))});
-      }
-    }
+    offsets.push_back(0);
+    max_slots = 0;
   }
-  if (sketch->HasCategorical()) {
+  // Keep feature order within each type for the sorted CSR row searches.
+  if (kSparse || sketch->HasCategorical()) {
     for (bst_feature_t col = 0; col < input.cols; ++col) {
       if (kSparse && !counts[col]) {
         continue;
       }
-      if (IsCat(types, col)) {
-        if constexpr (kSparse) {
-          index[col] = categorical.size();
+      bool is_cat = IsCat(types, col);
+      auto& features = is_cat ? categorical : numerical;
+      if constexpr (kSparse) {
+        index[col] = features.size();
+        if (!is_cat) {
+          auto slots = std::min<std::size_t>(counts[col], budget);
+          offsets.push_back(offsets.back() + slots);
+          max_slots = std::max(max_slots, slots);
         }
-        categorical.push_back(col);
-      } else if constexpr (!kSparse) {
-        numerical.push_back(col);
       }
+      features.push_back(col);
     }
   }
   auto cols = kSparse || sketch->HasCategorical() ? numerical.size() : input.cols;
-  if constexpr (!kSparse) {
-    classes[Classify(input.rows)] = {cols, input.rows};
-  }
   dh::caching_device_vector<bst_idx_t> cuts_ptr(input.cols + 1, 0);
   auto ptr = dh::ToSpan(cuts_ptr);
   dh::device_vector<SketchEntry> summary;
   {
     dh::caching_device_vector<bst_feature_t> num_ids(numerical), cat_ids(categorical),
         inverse(index);
-    dh::caching_device_vector<ColumnOffset> d_offsets(offsets);
+    dh::caching_device_vector<unsigned> d_offsets(offsets);
     if constexpr (kSparse) {
       input.batch.inverse = dh::ToSpan(inverse);
     }
     input.features = dh::ToSpan(cat_ids);
     Categories categories{input};
     categories.Count(stream, ptr.data());
-    auto n_slots = kSparse ? offsets.back().slots : cols * budget;
+    auto n_slots = kSparse ? offsets.back() : cols * budget;
     dh::CachingDeviceUVector<SketchEntry> entries(n_slots);
     auto ids = dh::ToSpan(num_ids);
     Output output{entries.data(), kSparse ? d_offsets.data().get() : nullptr, ptr.data(), ids,
                   static_cast<unsigned>(budget)};
-    std::size_t first = 0;
-    for (auto [n, max_rows] : classes) {
-      if (!n) {
-        continue;
-      }
-      input.features = ids.empty() ? Span<bst_feature_t const>{} : ids.subspan(first, n);
-      auto rows = kSparse ? Span<ColumnOffset const>{offsets}.subspan(first, n + 1)
-                          : Span<ColumnOffset const>{};
-      auto out = output.Slice(first);
-      if (input.weights.empty()) {
-        Numerical<false>(ctx, input, n, max_rows, policy, budget, rows, out);
-      } else {
-        Numerical<true>(ctx, input, n, max_rows, policy, budget, rows, out);
-      }
-      first += n;
+    input.features = ids;
+    if (input.weights.empty()) {
+      Numerical<false>(ctx, input, cols, max_slots, policy, output);
+    } else {
+      Numerical<true>(ctx, input, cols, max_slots, policy, output);
     }
     auto launch = dh::LaunchKernel{static_cast<unsigned>(cols), kThreads, 0, stream};
     thrust::exclusive_scan(ctx->CUDACtx()->CTP(), cuts_ptr.begin(), cuts_ptr.end(),
@@ -1009,8 +800,6 @@ void MultiSelectSparse(Context const* ctx, SparsePage const& page, Range1d windo
   std::vector<unsigned> lengths(cols);
   dh::CopyDeviceSpanToVector(&lengths, dh::ToSpan(counts));
   ctx->CUDACtx()->Stream().Sync();
-  // The host lengths now own the counts. Reuse the device storage for scatter cursors.
-  input.batch.cursors = counts.data().get();
   Summarize(ctx, input, max_bin, sketch, lengths);
 }
 

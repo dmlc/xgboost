@@ -261,7 +261,6 @@ TEST(GPUQuantileProperty, RowSplit) {
 TEST(GPUQuantile, WeightedMultiSelect) {
   auto ctx = MakeCUDACtx(0);
   constexpr int kBins = 4;
-  // Exercise warp, block, and histogram selection.
   for (std::size_t rows : {128, 512, 2048}) {
     SCOPED_TRACE(rows);
     MetaInfo info;
@@ -351,9 +350,9 @@ TEST(GPUQuantile, MultiSelectDuplicateRanks) {
 
 TEST(GPUQuantile, MultiSelectPackedColumns) {
   auto ctx = MakeCUDACtx(0);
-  // Interleave warp, block, and histogram columns with different packed lengths.
+  // Interleave empty, short, and full columns with different summary budgets.
   constexpr int kRows = 1500;
-  std::vector<int> counts{1025, 3, 129, 0, kRows, 128, 1024};
+  std::vector<int> counts{1025, 3, 129, 0, kRows, 1, 128, 1024};
   std::vector<float> data(kRows * counts.size(), NAN);
   for (std::size_t col = 0; col < counts.size(); ++col) {
     for (int i = 0; i < counts[col]; ++i) {
