@@ -378,12 +378,22 @@ TEST(GPUQuantile, MultiSelectSparseWindow) {
   info.num_col_ = 4;
   info.num_row_ = 7;
   info.weights_.HostVector() = {7, 7, kSmall, 7, 2 * kSmall, 1, 2};
-  SketchContainer sketch(HostDeviceVector<FeatureType>{}, 16, 4, ctx.Device());
-  detail::MultiSelectSparse(&ctx, page, {1, 7}, info, {}, 16, &sketch);
-  auto h = CopySketchToHost(sketch.Data(), sketch.ColumnsPtr());
-  ASSERT_EQ(h.columns_ptr, (std::vector<bst_idx_t>{0, 2, 3, 5, 5}));
-  EXPECT_EQ(h.data[1].rmax, 3);
-  EXPECT_EQ(h.data[4].rmax, 3 * kSmall);
+  auto check_window = [&] {
+    SketchContainer sketch(HostDeviceVector<FeatureType>{}, 16, 4, ctx.Device());
+    detail::MultiSelectSparse(&ctx, page, {1, 7}, info, {}, 16, &sketch);
+    auto h = CopySketchToHost(sketch.Data(), sketch.ColumnsPtr());
+    ASSERT_EQ(h.columns_ptr, (std::vector<bst_idx_t>{0, 2, 3, 5, 5}));
+    EXPECT_EQ(h.data[1].rmax, 3);
+    EXPECT_EQ(h.data[4].rmax, 3 * kSmall);
+  };
+  // Row offsets and entries can be resident independently.
+  check_window();
+  page.offset.SetDevice(ctx.Device());
+  page.offset.ConstDevicePointer();
+  check_window();
+  page.data.SetDevice(ctx.Device());
+  page.data.ConstDevicePointer();
+  check_window();
 }
 
 TEST(GPUQuantile, MultiSelectWeightOverflow) {
