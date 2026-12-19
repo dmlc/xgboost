@@ -248,12 +248,34 @@ struct Output {
   }
 };
 
-// Process one byte at the root, then four bits per active prefix. The smaller
-// radix bounds the histogram to 16 cells per summary slot, even in the last pass.
-constexpr int kRootShift = 24;
+// Use the widest root that fits the refinement histogram. The remaining
+// digits each need 16 cells per active prefix.
 constexpr int kDigitBits = 4;
-static_assert(kThreads == 1 << (32 - kRootShift));
 constexpr unsigned kRadix = 1U << kDigitBits;
+static_assert(kWarp == 2 * kRadix);
+
+// One warp records 32 consecutive histogram cells (two parents after the root).
+// The number of set bits before a cell gives its position within this word.
+struct alignas(8) BitmapWord {
+  unsigned mask, offset;
+};
+
+struct PrefixMap {
+  int root_shift;
+  unsigned root_words, level_words;
+  BitmapWord* words;
+
+  XGBOOST_DEVICE std::size_t Size() const {
+    // The final digit writes the summary directly.
+    return root_words + (root_shift / kDigitBits - 1) * level_words;
+  }
+
+  __device__ BitmapWord* Level(unsigned col, int shift) const {
+    auto base = words + col * Size();
+    auto level = (root_shift - shift) / kDigitBits;
+    return level == 0 ? base : base + root_words + (level - 1) * level_words;
+  }
+};
 
 // All queries in a prefix share its global rank offset. Each level stores the
 // selected prefixes in key order, so we can look up a row without moving it.
@@ -284,6 +306,7 @@ using Cell = std::conditional_t<weighted, WeightedCounts, Counts>;
 template <bool weighted>
 struct Workspace {
   unsigned slots, cells;
+  PrefixMap map;
   Column* columns;
   Frontier* frontier;
   Cell<weighted>* hist;
@@ -291,19 +314,17 @@ struct Workspace {
   Prefix* next;
 
   __device__ Cell<weighted>* Lookup(unsigned col, Key key, int shift) const {
-    auto bins = hist + col * cells;
-    if (shift == kRootShift) {
-      return bins + (key >> shift);
+    auto i = key >> map.root_shift;
+    for (int s = map.root_shift; s > shift; s -= kDigitBits) {
+      auto word = map.Level(col, s)[i / kWarp];
+      auto bit = 1U << (i % kWarp);
+      if (!(word.mask & bit)) {
+        return nullptr;
+      }
+      auto parent = word.offset + __popc(word.mask & (bit - 1));
+      i = parent * kRadix + ((key >> (s - kDigitBits)) & (kRadix - 1));
     }
-    auto parents = current + col * slots;
-    auto n = frontier[col].size;
-    auto prefix = key >> (shift + kDigitBits);
-    auto keys = dh::MakeTransformIterator<Key>(parents, [] __device__(Prefix p) { return p.key; });
-    auto i = thrust::lower_bound(thrust::seq, keys, keys + n, prefix) - keys;
-    if (i == n || parents[i].key != prefix) {
-      return nullptr;
-    }
-    return bins + i * kRadix + ((key >> shift) & (kRadix - 1));
+    return hist + col * cells + i;
   }
 };
 
@@ -317,9 +338,9 @@ __global__ void SelectPrefixes(Workspace<weighted> ws, int shift, SummaryPolicy 
   auto parents = ws.current + col * ws.slots;
   auto children = ws.next + col * ws.slots;
   auto slots = out.Size(col);
-  bool root = shift == kRootShift;
+  bool root = shift == ws.map.root_shift;
   auto state = ws.frontier[col];
-  auto n = root ? kThreads : state.size * kRadix;
+  auto n = root ? ws.map.root_words * kWarp : state.size * kRadix;
   if (n == 0) {
     return;  // An empty root already recorded a size of zero.
   }
@@ -332,16 +353,31 @@ __global__ void SelectPrefixes(Workspace<weighted> ws, int shift, SummaryPolicy 
 
   // Occupancy is independent of weight. It determines whether we can still
   // keep every value, and identifies the two endpoints even at zero weight.
-  unsigned occupied = 0;
+  unsigned occupied = 0, rows = 0;
+  Mass mass = 0;
   for (unsigned begin = 0; begin < n; begin += kThreads) {
     auto i = begin + threadIdx.x;
     occupied += __syncthreads_count(i < n && bins[i].count != 0);
+    if (root) {
+      rows += bins[i].count;
+      mass += bins[i].GetMass();
+    }
   }
 
-  // After dropping prefixes we cannot switch back to keeping all values.
-  if (!root) {
+  // Compute totals over the entire root before selecting its first block of bins.
+  if (root) {
+    unsigned unused_rows;
+    Mass unused_mass;
+    Scan(temp.scan).ExclusiveSum(rows, unused_rows, state.rows);
+    __syncthreads();
+    MassScan(temp.mass).ExclusiveSum(mass, unused_mass, state.total);
+    __syncthreads();
+    state.keep_all = policy.KeepAll(state.rows, occupied, slots);
+  } else {
+    // After dropping prefixes we cannot switch back to keeping all values.
     state.keep_all &= policy.KeepAll(state.rows, occupied, slots);
   }
+  Mass preceding = 0;
   unsigned seen = 0, selected = 0;
   for (unsigned begin = 0; begin < n; begin += kThreads) {
     auto i = begin + threadIdx.x;
@@ -355,12 +391,11 @@ __global__ void SelectPrefixes(Workspace<weighted> ws, int shift, SummaryPolicy 
     Mass lower;
     Key key;
     if (root) {
-      unsigned offset;
-      Scan(temp.scan).ExclusiveSum(bin.count, offset, state.rows);
+      Mass block_mass;
+      MassScan(temp.mass).ExclusiveSum(bin.GetMass(), lower, block_mass);
       __syncthreads();
-      MassScan(temp.mass).ExclusiveSum(bin.GetMass(), lower, state.total);
-      __syncthreads();
-      state.keep_all = policy.KeepAll(state.rows, occupied, slots);
+      lower += preceding;
+      preceding += block_mass;
       key = i;
     } else {
       // Scan only siblings. Adding the parent's lower rank accounts for all
@@ -383,6 +418,12 @@ __global__ void SelectPrefixes(Workspace<weighted> ws, int shift, SummaryPolicy 
     unsigned offset, kept;
     Scan(temp.scan).ExclusiveSum(keep, offset, kept);
     __syncthreads();
+    if (shift != 0) {
+      auto mask = __ballot_sync(0xffffffffU, keep);
+      if (i < n && i % kWarp == 0) {
+        ws.map.Level(col, shift)[i / kWarp] = {mask, selected + offset};
+      }
+    }
     if (keep) {
       if (shift == 0) {
         out.Data(col)[selected + offset] = ws.columns[col].Entry(lower, upper, key);
@@ -409,7 +450,7 @@ void RadixSelect(curt::StreamRef stream, Window<Batch> input, std::size_t first,
     ws.frontier[col] = {};
   });
   auto launch = dh::LaunchKernel{width, kThreads, 0, stream};
-  for (int shift = kRootShift; shift >= 0; shift -= kDigitBits) {
+  for (int shift = ws.map.root_shift; shift >= 0; shift -= kDigitBits) {
     dh::safe_cuda(cudaMemsetAsync(ws.hist, 0, width * ws.cells * sizeof(Cell<weighted>), stream));
     Visit(stream, input, first, width, [=] __device__(std::size_t col, float value, float weight) {
       if (auto bin = ws.Lookup(col, ToOrderedKey(value), shift)) {
@@ -471,16 +512,22 @@ void Numerical(Context const* ctx, Window<Batch> input, std::size_t cols, std::s
     }
   }
   auto cells = std::max<std::size_t>(kThreads, slots * kRadix);
+  auto root_bits = cells >= (1U << 16) ? 16 : (cells >= (1U << 12) ? 12 : 8);
+  PrefixMap map{32 - root_bits, (1U << root_bits) / kWarp,
+                static_cast<unsigned>(DivRoundUp(cells, kWarp)), nullptr};
   auto bytes = slots * 2 * sizeof(Prefix) + cells * sizeof(Cell<weighted>) + sizeof(Column) +
-               sizeof(Frontier);
+               sizeof(Frontier) + map.Size() * sizeof(BitmapWord);
   // A single feature can exceed the tile budget for large max_bin.
   auto width = std::clamp(kWorkspace / bytes, std::size_t{1}, cols);
   dh::CachingDeviceUVector<Column> columns(width);
   dh::CachingDeviceUVector<Frontier> frontier(width);
   dh::CachingDeviceUVector<Cell<weighted>> hist(width * cells);
   dh::CachingDeviceUVector<Prefix> prefixes(2 * width * slots);
+  dh::CachingDeviceUVector<BitmapWord> bitmap(width * map.Size());
+  map.words = bitmap.data();
   Workspace<weighted> ws{static_cast<unsigned>(slots),
                          static_cast<unsigned>(cells),
+                         map,
                          columns.data(),
                          frontier.data(),
                          hist.data(),

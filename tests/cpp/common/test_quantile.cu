@@ -260,8 +260,9 @@ TEST(GPUQuantileProperty, RowSplit) {
 
 TEST(GPUQuantile, WeightedMultiSelect) {
   auto ctx = MakeCUDACtx(0);
-  constexpr int kBins = 4;
-  for (std::size_t rows : {128, 512, 2048}) {
+  // Exercise all three root widths, including scans across multiple groups of 256 bins.
+  for (auto [rows, bins] :
+       {std::pair<std::size_t, int>{128, 4}, {512, 4}, {2048, 4}, {8192, 64}, {65536, 512}}) {
     SCOPED_TRACE(rows);
     MetaInfo info;
     auto& weights = info.weights_.HostVector();
@@ -274,12 +275,12 @@ TEST(GPUQuantile, WeightedMultiSelect) {
     }
     thrust::device_vector<float> x(data);
     auto adapter = AdapterFromData(x, rows, 2);
-    SketchContainer sketch(HostDeviceVector<FeatureType>{}, kBins, 2, ctx.Device());
-    AdapterDeviceSketch(&ctx, adapter.Value(), kBins, info, NAN, &sketch);
+    SketchContainer sketch(HostDeviceVector<FeatureType>{}, bins, 2, ctx.Device());
+    AdapterDeviceSketch(&ctx, adapter.Value(), bins, info, NAN, &sketch);
     auto h = CopySketchToHost(sketch.Data(), sketch.ColumnsPtr());
 
     // Only the upper half contributes to interior ranks. Both endpoints survive.
-    auto slots = SketchSummaryBudget(kBins, rows);
+    auto slots = SketchSummaryBudget(bins, rows);
     ASSERT_EQ(h.columns_ptr, (std::vector<bst_idx_t>{0, slots, slots + 3}));
     EXPECT_EQ(h.data.front().value, 0);
     EXPECT_EQ(h.data[slots - 1].value, rows - 1);
