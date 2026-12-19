@@ -99,7 +99,7 @@ def test_aft_survival_toy_data(
 
     nloglik_rec = cast(List[float], evals_result["train"]["aft-nloglik"])
     # AFT metric (negative log likelihood) improve monotonically
-    assert all(p >= q for p, q in zip(nloglik_rec, nloglik_rec[:1]))
+    assert tm.non_increasing(nloglik_rec)
     # "Accuracy" improve monotonically.
     # Over time, XGBoost model makes predictions that fall within given label ranges.
     assert all(p <= q for p, q in zip(acc_rec, acc_rec[1:]))
@@ -173,7 +173,7 @@ def test_aft_survival_demo_data():
         )
         nloglik_rec[dist] = evals_result["train"]["aft-nloglik"]
         # AFT metric (negative log likelihood) improve monotonically
-        assert all(p >= q for p, q in zip(nloglik_rec[dist], nloglik_rec[dist][:1]))
+        assert tm.non_increasing(nloglik_rec[dist])
     # For this data, normal distribution works the best
     assert nloglik_rec["normal"][-1] < 4.9
     assert nloglik_rec["logistic"][-1] > 4.9
