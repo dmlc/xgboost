@@ -28,7 +28,7 @@
 namespace xgboost::common::detail {
 namespace {
 using Key = std::uint32_t;
-using Mass = unsigned long long;  // CUDA atomicAdd
+using Mass = std::uint64_t;
 constexpr std::size_t kWorkspace = 64U << 20;
 constexpr int kThreads = 256;
 constexpr int kWarp = 32;
@@ -617,11 +617,11 @@ void LaunchFinish(curt::StreamRef stream, NextStep step, std::size_t width, Inpu
                   Workspace<weighted> ws, int max_bin, double const* totals, Output out) {
   auto blocks = static_cast<unsigned>(ws.intervals ? width * ws.slots : width);
   if (step == kFinishWarp) {
-    dh::LaunchKernel{blocks, kWarp, 0, stream}(Finish<kWarp, weighted, Input>, input, ws, max_bin,
-                                               totals, out);
+    auto launch = dh::LaunchKernel{blocks, kWarp, 0, stream};
+    launch(Finish<kWarp, weighted, Input>, input, ws, max_bin, totals, out);
   } else {
-    dh::LaunchKernel{blocks, kThreads, 0, stream}(Finish<kThreads, weighted, Input>, input, ws,
-                                                  max_bin, totals, out);
+    auto launch = dh::LaunchKernel{blocks, kThreads, 0, stream};
+    launch(Finish<kThreads, weighted, Input>, input, ws, max_bin, totals, out);
   }
 }
 
@@ -741,8 +741,7 @@ std::pair<NextStep, bool> RefineTile(Context const* ctx, Window<Batch> input, st
       Select(ws, i / ws.slots, i % ws.slots, initial, max_bin);
     });
     dh::safe_cuda(cudaMemsetAsync(pending.data(), 0, sizeof(int), stream));
-    dh::LaunchKernel{static_cast<unsigned>(width), kThreads, 0, stream}(Allocate<weighted>, ws,
-                                                                        max_bin, pending.data());
+    launch(Allocate<weighted>, ws, max_bin, pending.data());
     dh::safe_cuda(
         cudaMemcpyAsync(&step, pending.data(), sizeof(int), cudaMemcpyDeviceToHost, stream));
     stream.Sync();
@@ -1022,10 +1021,10 @@ class Categories {
       if (tiles_.size() > 1) {
         this->Fill(stream, tile, nullptr);
       }
-      dh::LaunchKernel{static_cast<unsigned>(tile.Size()), kThreads, 0, stream}(
-          WriteCategories, input_.features.subspan(tile.begin(), tile.Size()),
-          dh::ToSpan(offsets_).subspan(tile.begin(), tile.Size() + 1), dh::ToSpan(words_), ptr,
-          out);
+      auto launch = dh::LaunchKernel{static_cast<unsigned>(tile.Size()), kThreads, 0, stream};
+      launch(WriteCategories, input_.features.subspan(tile.begin(), tile.Size()),
+             dh::ToSpan(offsets_).subspan(tile.begin(), tile.Size() + 1), dh::ToSpan(words_), ptr,
+             out);
     }
   }
 };
