@@ -156,45 +156,25 @@ struct Window {
   }
 };
 
-// Search once per sorted row and feature tile. Assign a warp to wide rows and
-// a single thread to short ones. Empty rows and absent features generate no work.
+// Distribute the stored entries evenly, regardless of row length. Only entries
+// in this feature tile need a row lookup, and only when weights are present.
 template <typename Fn>
 void Visit(curt::StreamRef stream, Window<Csr> input, std::size_t first, std::size_t width, Fn fn) {
-  auto lanes = width >= kWarp && input.batch.entries.size() >= 16 * input.rows ? kWarp : 1;
-  dh::LaunchN<1>(input.rows * lanes, stream, [=] __device__(std::size_t i) {
-    auto row = i / lanes;
-    auto lane = i % lanes;
+  dh::LaunchN(input.batch.entries.size(), stream, [=] __device__(std::size_t i) {
     auto const& page = input.batch;
-    auto start = max(page.offsets[row], static_cast<bst_idx_t>(input.begin)) - input.begin;
-    auto end = min(page.offsets[row + 1], static_cast<bst_idx_t>(input.end)) - input.begin;
-    auto lo = input.Feature(first);
-    auto hi = input.Feature(first + width - 1);
-    if (lane == 0 && lo != 0) {
-      auto last = end;
-      while (start < last) {
-        auto mid = start + (last - start) / 2;
-        if (page.entries[mid].index < lo) {
-          start = mid + 1;
-        } else {
-          last = mid;
-        }
-      }
+    auto e = page.entries[i];
+    auto col = input.features.empty() ? e.index : page.inverse[e.index];
+    // Numerical and categorical features can share an index in their respective lists.
+    if (col < first || col >= first + width || input.Feature(col) != e.index) {
+      return;
     }
-    if (lanes == kWarp) {
-      start = __shfl_sync(0xffffffffU, start, 0);
+    float weight = 1.0f;
+    if (!input.weights.empty()) {
+      // Offsets are page-relative, but the weights start at the window's first row.
+      auto row = dh::SegmentId(page.offsets, input.begin + i);
+      weight = input.weights[row];
     }
-    float weight = input.weights.empty() ? 1.0f : input.weights[row];
-    for (auto j = start + lane; j < end; j += lanes) {
-      auto e = page.entries[j];
-      if (e.index > hi) {
-        break;
-      }
-      auto col = input.features.empty() ? e.index : page.inverse[e.index];
-      // Numerical and categorical features can be interleaved. Verify the forward mapping.
-      if (col >= first && col < first + width && input.Feature(col) == e.index) {
-        fn(col - first, e.fvalue, weight);
-      }
-    }
+    fn(col - first, e.fvalue, weight);
   });
 }
 
@@ -695,8 +675,8 @@ class CategoricalSketch {
   }
 };
 
-// Preserve feature order within each type for sorted CSR row searches. Only
-// CSR supplies counts, skips empty columns and needs variable output offsets.
+// Map original feature IDs to positions within each feature type. Only CSR
+// supplies counts, skips empty columns and needs variable output offsets.
 struct FeatureLayout {
   std::vector<bst_feature_t> numerical, categorical, inverse;
   std::vector<unsigned> offsets;

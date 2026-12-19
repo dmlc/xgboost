@@ -22,7 +22,7 @@ template <typename Batch>
 void MultiSelect(Context const* ctx, Batch batch, Range1d window, float missing,
                  MetaInfo const& info, bst_bin_t max_bin, SketchContainer* sketch);
 
-// Feature IDs must be sorted within each CSR row.
+// Summarize a window of stored CSR entries, including partial rows at either end.
 void MultiSelectSparse(Context const* ctx, SparsePage const& page, Range1d window,
                        MetaInfo const& info, Span<float const> hessian, bst_bin_t max_bin,
                        SketchContainer* sketch);
