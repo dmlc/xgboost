@@ -5,6 +5,7 @@
 #include <thrust/iterator/transform_iterator.h>  // for make_transform_iterator
 
 #include <algorithm>
+#include <cmath>                // for nextafter
 #include <cstdint>              // uint32_t, int32_t
 #include <cuda/functional>      // for proclaim_copyable_arguments
 #include <cuda/std/functional>  // for plus
@@ -15,11 +16,29 @@
 #include "../../common/deterministic.cuh"
 #include "../../common/device_helpers.cuh"
 #include "../../common/linalg_op.cuh"  // for tbegin, tcbegin
+#include "../../common/random.cuh"     // for DefaultRng, UniformRealDistribution
 #include "quantiser.cuh"
 #include "xgboost/base.h"
 
 namespace xgboost::tree {
 namespace {
+struct QuantisationRange {
+  float abs_grad, min_hess, max_hess;
+};
+
+struct RowRange {
+  XGBOOST_DEVICE QuantisationRange operator()(GradientPair row) const {
+    return {fabsf(row.GetGrad()), row.GetHess(), row.GetHess()};
+  }
+};
+
+struct MergeRange {
+  XGBOOST_DEVICE QuantisationRange operator()(QuantisationRange a, QuantisationRange b) const {
+    return {fmaxf(a.abs_grad, b.abs_grad), fminf(a.min_hess, b.min_hess),
+            fmaxf(a.max_hess, b.max_hess)};
+  }
+};
+
 struct Pair {
   GradientPairPrecise first;
   GradientPairPrecise second;
@@ -113,11 +132,7 @@ GradientQuantiserGroup::GradientQuantiserGroup(Context const* ctx,
     h_quantizers_[t] = BuildQuantiserFromPair(h_pairs[t], n_samples);
   }
 
-  // Copy to device.
-  d_quantizers_.resize(n_targets);
-  dh::safe_cuda(cudaMemcpyAsync(d_quantizers_.data(), h_quantizers_.data(),
-                                n_targets * sizeof(GradientQuantiser), cudaMemcpyHostToDevice,
-                                ctx->CUDACtx()->Stream()));
+  dh::CopyTo(h_quantizers_, &d_quantizers_, ctx->CUDACtx()->Stream());
 }
 
 GradientQuantiserGroup::GradientQuantiserGroup(Context const* ctx,
@@ -125,9 +140,33 @@ GradientQuantiserGroup::GradientQuantiserGroup(Context const* ctx,
     : GradientQuantiserGroup(
           ctx, linalg::MakeTensorView(ctx, gpair.Values(), gpair.Size(), bst_target_t{1})) {}
 
-void CalcQuantizedGpairs(Context const* ctx, linalg::MatrixView<GradientPair const> gpairs,
-                         common::Span<GradientQuantiser const> roundings,
-                         linalg::Matrix<GradientPairInt64>* p_out) {
+GradientQuantiserGroup::GradientQuantiserGroup(Context const* ctx,
+                                               linalg::MatrixView<GradientPair const> gpairs,
+                                               int bins) {
+  CHECK_EQ(gpairs.Shape(1), 1);
+  CHECK_GE(bins, 2);
+  CHECK_LE(bins, 127);
+  auto it = thrust::make_transform_iterator(linalg::tcbegin(gpairs), RowRange{});
+  auto range =
+      dh::Reduce(ctx->CUDACtx()->CTP(), it, it + gpairs.Size(), QuantisationRange{}, MergeRange{});
+  has_negative_hess_ = range.min_hess < 0;
+  double grad_scale = range.abs_grad;
+  double hess_scale = std::max(-range.min_hess, range.max_hess);
+  if (grad_scale != 0 || hess_scale != 0) {
+    grad_scale = (grad_scale > 0 ? grad_scale : 1.0) / (bins / 2);
+    hess_scale = (hess_scale > 0 ? hess_scale : 1.0) / bins;
+  } else {
+    grad_scale = hess_scale = 1.0;
+  }
+  h_quantizers_.emplace_back(GradientPairPrecise{1.0 / grad_scale, 1.0 / hess_scale},
+                             GradientPairPrecise{grad_scale, hess_scale});
+  dh::CopyTo(h_quantizers_, &d_quantizers_, ctx->CUDACtx()->Stream());
+}
+
+namespace {
+template <typename Encode>
+void TransformGpairs(Context const* ctx, linalg::MatrixView<GradientPair const> gpairs,
+                     linalg::Matrix<GradientPairInt64>* p_out, Encode encode) {
   auto shape = gpairs.Shape();
   if (p_out->Empty()) {
     *p_out = linalg::Matrix<GradientPairInt64>{shape, ctx->Device(), linalg::kF};
@@ -140,8 +179,37 @@ void CalcQuantizedGpairs(Context const* ctx, linalg::MatrixView<GradientPair con
   auto it = dh::MakeIndexTransformIter([=] XGBOOST_DEVICE(std::size_t i) {
     auto [ridx, target_idx] = linalg::UnravelIndex(i, gpairs.Shape());
     auto g = gpairs(ridx, target_idx);
-    return roundings[target_idx].ToFixedPoint(g);
+    return encode(g, ridx, target_idx);
   });
   thrust::copy_n(ctx->CUDACtx()->CTP(), it, gpairs.Size(), linalg::tbegin(out_gpair));
+}
+}  // namespace
+
+void CalcQuantizedGpairs(Context const* ctx, linalg::MatrixView<GradientPair const> gpairs,
+                         common::Span<GradientQuantiser const> roundings,
+                         linalg::Matrix<GradientPairInt64>* p_out) {
+  TransformGpairs(ctx, gpairs, p_out,
+                  [=] XGBOOST_DEVICE(GradientPair g, std::size_t, bst_target_t t) {
+                    return roundings[t].ToFixedPoint(g);
+                  });
+}
+
+void CalcLowBitGpairs(Context const* ctx, linalg::MatrixView<GradientPair const> gpairs,
+                      GradientQuantiser quantiser, bool stochastic_rounding, std::uint32_t seed,
+                      linalg::Matrix<GradientPairInt64>* p_out) {
+  // A uniform draw can round to 1 in float. Keep exactly integral values in their bin.
+  auto max_offset = std::nextafter(1.0f, 0.0f);
+  TransformGpairs(ctx, gpairs, p_out,
+                  [=] XGBOOST_DEVICE(GradientPair gpair, std::size_t ridx, bst_target_t) {
+                    if (!stochastic_rounding) {
+                      return quantiser.ToFixedPoint(gpair, 0.5f, 0.5f);
+                    }
+                    common::cuda_impl::DefaultRng rng{seed};
+                    rng.discard(2 * ridx);
+                    common::cuda_impl::UniformRealDistribution<float> dist;
+                    auto grad_offset = fminf(dist(rng), max_offset);
+                    auto hess_offset = fminf(dist(rng), max_offset);
+                    return quantiser.ToFixedPoint(gpair, grad_offset, hess_offset);
+                  });
 }
 }  // namespace xgboost::tree

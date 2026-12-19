@@ -96,7 +96,7 @@ common::Span<bst_bin_t const> GPUHistEvaluator::SortHistogram(
     auto n_split_targets = shared.Targets();
     for (bst_target_t t = 0; t < n_split_targets; ++t) {
       auto rounding = shared.roundings[t];
-      auto child = rounding.ToFloatingPoint(input.histogram[t * n_total_bins + bin_idx]);
+      auto child = rounding.ToFloatingPoint(input.Bin(t * n_total_bins + bin_idx));
       if (n_split_targets == 1) {
         score = evaluator.CalcWeightCat(child);
       } else {
