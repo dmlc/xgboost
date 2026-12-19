@@ -1,7 +1,9 @@
 from typing import Any, Dict
 
 import numpy as np
+import pandas as pd
 import pytest
+import scipy.sparse as sp
 from hypothesis import assume, given, note, settings, strategies
 
 import xgboost as xgb
@@ -371,3 +373,179 @@ class TestGPUUpdaters:
     @pytest.mark.skipif(**tm.no_cudf())
     def test_get_quantile_cut(self) -> None:
         check_get_quantile_cut("hist", "cuda")
+
+    @staticmethod
+    def check_refresh(
+        model_params: Dict[str, Any],
+        dtrain: xgb.DMatrix,
+        dnew: xgb.DMatrix,
+        refresh_leaf: bool,
+        rounds: int = 4,
+    ) -> None:
+        model = xgb.train({"tree_method": "hist", **model_params}, dtrain, rounds)
+        params = {
+            **model_params,
+            "process_type": "update",
+            "updater": "refresh",
+            "refresh_leaf": refresh_leaf,
+        }
+        pred = {}
+        for device in ("cpu", "cuda"):
+            booster = xgb.train(
+                {**params, "device": device}, dnew, rounds, xgb_model=model
+            )
+            pred[device] = booster.predict(dnew)
+        np.testing.assert_allclose(pred["cuda"], pred["cpu"], rtol=1e-4, atol=1e-5)
+
+    @pytest.mark.parametrize("refresh_leaf", [True, False])
+    def test_refresh(self, refresh_leaf: bool) -> None:
+        rng = np.random.default_rng(1994)
+        X = rng.normal(size=(512, 8))
+        X[rng.random(X.shape) < 0.1] = np.nan
+        y = np.nan_to_num(X[:, 0]) + rng.normal(size=512)
+        # Refresh on shifted labels so the statistics actually change.
+        self.check_refresh({}, xgb.DMatrix(X, y), xgb.DMatrix(X, y + 1.0), refresh_leaf)
+
+    @pytest.mark.parametrize("refresh_leaf", [True, False])
+    def test_refresh_multiclass(self, refresh_leaf: bool) -> None:
+        rng = np.random.default_rng(1994)
+        X = rng.normal(size=(512, 8))
+        y = np.digitize(X[:, 0] + rng.normal(size=512), [-0.5, 0.5])
+        params = {"objective": "multi:softprob", "num_class": 3}
+        self.check_refresh(
+            params, xgb.DMatrix(X, y), xgb.DMatrix(X, (y + 1) % 3), refresh_leaf
+        )
+
+    @pytest.mark.parametrize("refresh_leaf", [True, False])
+    def test_refresh_pruned(self, refresh_leaf: bool) -> None:
+        # A large gamma prunes nodes, so freed ids get reused in the tree.
+        rng = np.random.default_rng(1994)
+        X = rng.normal(size=(1024, 8))
+        y = X[:, 0] + 0.5 * X[:, 1] + rng.normal(size=1024)
+        params = {"gamma": 2.0, "max_depth": 6}
+        self.check_refresh(
+            params, xgb.DMatrix(X, y), xgb.DMatrix(X, y + 1.0), refresh_leaf
+        )
+
+    @pytest.mark.parametrize("refresh_leaf", [True, False])
+    def test_refresh_categorical(self, refresh_leaf: bool) -> None:
+        rng = np.random.default_rng(1994)
+        n = 1024
+        cat = rng.integers(0, 6, size=n)
+        X = pd.DataFrame(
+            {
+                "c": pd.Series(cat).astype("category"),
+                "x": rng.normal(size=n),
+            }
+        )
+        y = np.isin(cat, [1, 4]).astype(np.float64) + rng.normal(size=n) * 0.1
+        dtrain = xgb.DMatrix(X, y, enable_categorical=True)
+        dnew = xgb.DMatrix(X, y + 1.0, enable_categorical=True)
+        self.check_refresh({"max_cat_to_onehot": 1}, dtrain, dnew, refresh_leaf)
+
+    def test_refresh_sparse_row_with_duplicates(self) -> None:
+        # Each row has as many entries as columns, but both sit in column 0.
+        rng = np.random.default_rng(1994)
+        X = rng.normal(size=(256, 2))
+        y = X[:, 1] + rng.normal(size=256) * 0.1
+        model = xgb.train({"tree_method": "hist", "max_depth": 1}, xgb.DMatrix(X, y), 1)
+        n = 64
+        indptr = np.arange(0, 2 * n + 1, 2)
+        indices = np.zeros(2 * n, dtype=np.int32)
+        data = rng.normal(size=2 * n)
+        csr = sp.csr_matrix((data, indices, indptr), shape=(n, 2))
+        dnew = xgb.DMatrix(csr, rng.normal(size=n))
+        params = {"process_type": "update", "updater": "refresh"}
+        pred = {}
+        for device in ("cpu", "cuda"):
+            booster = xgb.train({**params, "device": device}, dnew, 1, xgb_model=model)
+            pred[device] = booster.predict(dnew)
+        np.testing.assert_allclose(pred["cuda"], pred["cpu"], rtol=1e-4, atol=1e-5)
+
+    def test_refresh_split_feature_duplicated(self) -> None:
+        # The split feature sits twice in every row, with opposite signs. The CPU uses the
+        # last entry, so a kernel that picks the first one sends each row the other way.
+        rng = np.random.default_rng(1994)
+        X = rng.normal(size=(256, 2))
+        y = X[:, 0] + rng.normal(size=256) * 0.1
+        model = xgb.train({"tree_method": "hist", "max_depth": 1}, xgb.DMatrix(X, y), 1)
+        n = 64
+        indptr = np.arange(0, 2 * n + 1, 2)
+        indices = np.zeros(2 * n, dtype=np.int32)
+        data = np.tile([-3.0, 3.0, 3.0, -3.0], n // 2)
+        csr = sp.csr_matrix((data, indices, indptr), shape=(n, 2))
+        dnew = xgb.DMatrix(csr, rng.normal(size=n))
+        params = {"process_type": "update", "updater": "refresh"}
+        pred = {}
+        for device in ("cpu", "cuda"):
+            booster = xgb.train({**params, "device": device}, dnew, 1, xgb_model=model)
+            pred[device] = booster.predict(dnew)
+        np.testing.assert_allclose(pred["cuda"], pred["cpu"], rtol=1e-4, atol=1e-5)
+
+    def test_predict_split_feature_duplicated(self) -> None:
+        # The GPU predictor reads features with the same accessor as refresh, so it must also
+        # take the last entry. Narrow rows go through shared memory, which already does, so
+        # use enough columns to reach the accessor, and three copies so a search that stops
+        # at the first match lands on the middle one.
+        rng = np.random.default_rng(1994)
+        n_features = 512
+        X = rng.normal(size=(256, n_features))
+        y = X[:, 0] + rng.normal(size=256) * 0.1
+        model = xgb.train({"tree_method": "hist", "max_depth": 1}, xgb.DMatrix(X, y), 1)
+        n = 64
+        indptr = np.arange(0, 3 * n + 1, 3)
+        indices = np.zeros(3 * n, dtype=np.int32)
+        data = np.tile([-3.0, -3.0, 3.0, 3.0, 3.0, -3.0], n // 2)
+        csr = sp.csr_matrix((data, indices, indptr), shape=(n, n_features))
+        pred = {}
+        for device in ("cpu", "cuda"):
+            model.set_param({"device": device})
+            # A new DMatrix each time, the prediction cache would return the CPU result.
+            pred[device] = model.predict(xgb.DMatrix(csr))
+        np.testing.assert_allclose(pred["cuda"], pred["cpu"], rtol=1e-6)
+
+    def test_refresh_external_memory_unsorted(self, tmp_path: Any) -> None:
+        # External memory pages keep the input order of each row, so the GPU kernel can't
+        # assume sorted feature indices. Rows here list their features in reverse.
+        rng = np.random.default_rng(1994)
+        n_features = 4
+        X = rng.normal(size=(512, n_features))
+        y = X[:, 0] - X[:, 1] + rng.normal(size=512) * 0.1
+        model = xgb.train({"tree_method": "hist", "max_depth": 3}, xgb.DMatrix(X, y), 2)
+
+        def reversed_csr(part: np.ndarray) -> sp.csr_matrix:
+            n = part.shape[0]
+            indices = np.tile(np.arange(n_features)[::-1], n).astype(np.int32)
+            data = part[:, ::-1].ravel()
+            indptr = np.arange(0, n * n_features + 1, n_features)
+            return sp.csr_matrix((data, indices, indptr), shape=part.shape)
+
+        parts = [
+            (reversed_csr(X[i : i + 128]), y[i : i + 128]) for i in range(0, 512, 128)
+        ]
+        assert not parts[0][0].has_sorted_indices
+
+        class Iter(xgb.DataIter):
+            def __init__(self) -> None:
+                self._it = 0
+                super().__init__(cache_prefix=str(tmp_path / "cache"))
+
+            def next(self, input_data: Any) -> bool:
+                if self._it == len(parts):
+                    return False
+                input_data(data=parts[self._it][0], label=parts[self._it][1])
+                self._it += 1
+                return True
+
+            def reset(self) -> None:
+                self._it = 0
+
+        dext = xgb.DMatrix(Iter())
+        params = {"process_type": "update", "updater": "refresh"}
+        pred = {}
+        for device in ("cpu", "cuda"):
+            booster = xgb.train({**params, "device": device}, dext, 2, xgb_model=model)
+            # Predict on sorted in-memory data with the CPU, so only refresh differs.
+            booster.set_param({"device": "cpu"})
+            pred[device] = booster.predict(xgb.DMatrix(X))
+        np.testing.assert_allclose(pred["cuda"], pred["cpu"], rtol=1e-4, atol=1e-5)
