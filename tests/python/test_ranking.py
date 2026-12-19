@@ -209,6 +209,77 @@ def test_cv_with_query_weights() -> None:
     np.testing.assert_allclose(cv["test-ndcg-mean"], np.mean(test_scores, axis=0))
 
 
+def test_cv_custom_folds_with_query_groups() -> None:
+    X, y, qid, w = make_ltr(n_samples=512, n_features=4, n_query_groups=8, max_rel=3)
+    Xy = xgboost.DMatrix(X, y, qid=qid, weight=w)
+    params = {"objective": "rank:ndcg", "tree_method": "hist", "eval_metric": "ndcg"}
+    n_rounds = 4
+    # Non-contiguous query groups in each test fold, as GroupKFold would produce.
+    test_group_sets = [np.array([0, 4]), np.array([1, 5]), np.array([2, 3, 6, 7])]
+
+    def make_fold(groups: np.ndarray) -> xgboost.DMatrix:
+        rows = np.isin(qid, groups)
+        return xgboost.DMatrix(X[rows], y[rows], qid=qid[rows], weight=w[groups])
+
+    folds = []
+    test_scores = []
+    for test_groups in test_group_sets:
+        train_groups = np.setdiff1d(np.arange(w.size), test_groups)
+        folds.append(
+            (
+                np.flatnonzero(np.isin(qid, train_groups)),
+                np.flatnonzero(np.isin(qid, test_groups)),
+            )
+        )
+        evals_result: dict = {}
+        xgboost.train(
+            params,
+            make_fold(train_groups),
+            num_boost_round=n_rounds,
+            evals=[(make_fold(test_groups), "test")],
+            evals_result=evals_result,
+            verbose_eval=False,
+        )
+        test_scores.append(evals_result["test"]["ndcg"])
+
+    cv = xgboost.cv(params, Xy, num_boost_round=n_rounds, folds=folds, as_pandas=False)
+    np.testing.assert_allclose(cv["test-ndcg-mean"], np.mean(test_scores, axis=0))
+
+    # A fold that splits a query group between train and test is rejected.
+    train, test = folds[0]
+    split_folds = [(train[1:], np.concatenate([train[:1], test]))]
+    with pytest.raises(ValueError, match="every row of its query groups"):
+        xgboost.cv(params, Xy, num_boost_round=1, folds=split_folds)
+    with pytest.raises(ValueError, match="row indexes within the data"):
+        xgboost.cv(params, Xy, num_boost_round=1, folds=[(train, test - 1000)])
+    with pytest.raises(ValueError, match="Stratified cross-validation"):
+        xgboost.cv(params, Xy, num_boost_round=1, stratified=True)
+
+
+def test_cv_group_kfold_with_query_groups() -> None:
+    pytest.importorskip("sklearn")
+    from sklearn.model_selection import GroupKFold
+
+    X, y, qid, _ = make_ltr(n_samples=512, n_features=4, n_query_groups=8, max_rel=3)
+    Xy = xgboost.DMatrix(X, y, qid=qid)
+    params = {"objective": "rank:ndcg", "tree_method": "hist", "eval_metric": "ndcg"}
+    splitter = GroupKFold(n_splits=4)
+    # The splitter receives the query group of each row.
+    by_splitter = xgboost.cv(
+        params, Xy, num_boost_round=2, folds=splitter, as_pandas=False
+    )
+    by_indices = xgboost.cv(
+        params,
+        Xy,
+        num_boost_round=2,
+        folds=list(splitter.split(X, y, groups=qid)),
+        as_pandas=False,
+    )
+    assert by_splitter.keys() == by_indices.keys()
+    for key, value in by_splitter.items():
+        np.testing.assert_allclose(value, by_indices[key])
+
+
 def test_error_msg() -> None:
     X, y, qid, w = make_ltr(10, 2, 2, 2)
     ranker = xgboost.XGBRanker()
