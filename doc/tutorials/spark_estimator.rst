@@ -40,8 +40,8 @@ spark model that can transform a spark dataset and generate dataset with predict
 column. We can set almost all of xgboost sklearn estimator parameters as
 ``SparkXGBRegressor`` parameters, but some parameter such as ``nthread`` is forbidden in
 spark estimator, and some parameters are replaced with pyspark specific parameters such as
-``weight_col``, ``validation_indicator_col``, for details please see ``SparkXGBRegressor``
-doc.
+``weight_col`` and ``validation_indicator_col``. For details, see the
+:py:class:`~xgboost.spark.SparkXGBRegressor` API reference.
 
 The following code snippet shows how to train a spark xgboost regressor model,
 first we need to prepare a training dataset as a spark dataframe contains
