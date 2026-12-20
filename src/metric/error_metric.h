@@ -6,9 +6,8 @@
 #ifndef XGBOOST_METRIC_ERROR_METRIC_H_
 #define XGBOOST_METRIC_ERROR_METRIC_H_
 
-#include <cstdio>   // for sscanf
-#include <sstream>  // for ostringstream
-#include <string>   // for string
+#include <cstdio>  // for snprintf, sscanf
+#include <limits>  // for numeric_limits
 
 #include "elementwise_metric.h"  // for elementwise kernels
 #include "xgboost/base.h"        // for bst_float
@@ -26,16 +25,21 @@ struct EvalError {
     }
   }
   [[nodiscard]] const char* Name() const {
-    static thread_local std::string name;
-    if (has_param_) {
-      std::ostringstream os;
-      os << "error";
-      if (threshold_ != 0.5f) os << '@' << threshold_;
-      name = os.str();
-      return name.c_str();
-    } else {
+    if (!has_param_ || threshold_ == 0.5f) {
       return "error";
     }
+    // The metric name is also its saved configuration. Keep the usual six significant
+    // digits when possible, but add enough digits to recover the threshold exactly.
+    static thread_local char name[32];
+    constexpr auto kMaxDigits = std::numeric_limits<bst_float>::max_digits10;
+    for (int digits = 6; digits <= kMaxDigits; ++digits) {
+      std::snprintf(name, sizeof(name), "error@%.*g", digits, threshold_);
+      bst_float parsed;
+      if (std::sscanf(name, "error@%f", &parsed) == 1 && parsed == threshold_) {
+        break;
+      }
+    }
+    return name;
   }
 
   [[nodiscard]] XGBOOST_DEVICE bst_float operator()(bst_float label, bst_float pred) const {

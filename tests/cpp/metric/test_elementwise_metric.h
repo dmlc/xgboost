@@ -235,6 +235,16 @@ inline void VerifyError(DeviceOrd device) {
               0.45f, 0.001f);
   delete metric;
 
+  std::unique_ptr<Metric> original{Metric::Create("error@0.5000004", &ctx)};
+  original->Configure({});
+  Json config{Object{}};
+  original->SaveConfig(&config);
+  std::unique_ptr<Metric> loaded{Metric::Create(get<String>(config["name"]), &ctx)};
+  loaded->LoadConfig(config);
+  loaded->Configure({});
+  EXPECT_EQ(GetMetricEval(original.get(), {0.5000002f}, {1}, {}, {}), 1.0);
+  EXPECT_EQ(GetMetricEval(loaded.get(), {0.5000002f}, {1}, {}, {}), 1.0);
+
   CheckDeterministicMetricElementWise(StringView{"error@0.5"}, device.ordinal);
 }
 
