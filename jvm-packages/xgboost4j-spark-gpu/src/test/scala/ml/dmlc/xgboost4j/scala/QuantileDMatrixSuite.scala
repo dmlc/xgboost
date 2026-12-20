@@ -29,16 +29,17 @@ class QuantileDMatrixSuite extends AnyFunSuite {
   test("QuantileDMatrix test") {
 
     val label1 = Array[java.lang.Float](25f, 21f, 22f, 20f, 24f)
-    val weight1 = Array[java.lang.Float](1.3f, 2.31f, 0.32f, 3.3f, 1.34f)
+    // Each row has a query ID, and each query group has one weight.
+    val weight1 = Array[java.lang.Float](1.3f, 2.31f, 0.32f)
     val baseMargin1 = Array[java.lang.Float](1.2f, 0.2f, 1.3f, 2.4f, 3.5f)
-    val group1 = Array[java.lang.Integer](1, 1, 7, 7, 19, 26)
+    val group1 = Array[java.lang.Integer](1, 1, 7, 7, 19)
 
     val label2 = Array[java.lang.Float](9f, 5f, 4f, 10f, 12f)
-    val weight2 = Array[java.lang.Float](3.0f, 1.3f, 3.2f, 0.3f, 1.34f)
+    val weight2 = Array[java.lang.Float](3.0f, 1.3f)
     val baseMargin2 = Array[java.lang.Float](0.2f, 2.5f, 3.1f, 4.4f, 2.2f)
     val group2 = Array[java.lang.Integer](30, 30, 30, 40, 40)
 
-    val expectedGroup = Array(0, 2, 4, 5, 6, 9, 11)
+    val expectedGroup = Array(0, 2, 4, 5, 8, 10)
 
     withResource(new Table.TestBuilder()
       .column(1.2f, null.asInstanceOf[java.lang.Float], 5.2f, 7.2f, 9.2f)

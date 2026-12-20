@@ -509,6 +509,12 @@ void RadixSelect(curt::StreamRef stream, Window<Batch> input, std::size_t first,
   }
 }
 
+void CheckTotals(Context const* ctx, double const* totals, std::size_t cols) {
+  CHECK(AllOf(ctx->CUDACtx()->CTP(), totals, totals + cols, [] XGBOOST_DEVICE(double total) {
+    return total >= 0 && total <= std::numeric_limits<float>::max();
+  })) << "Sum of sketch weights exceeds the range of float.";
+}
+
 template <typename Batch>
 void WeightTotals(Context const* ctx, Window<Batch> input, std::size_t cols, double* totals) {
   auto cuctx = ctx->CUDACtx();
@@ -529,12 +535,12 @@ void WeightTotals(Context const* ctx, Window<Batch> input, std::size_t cols, dou
   auto segments =
       dh::MakeIndexTransformIter([=] XGBOOST_DEVICE(std::size_t i) { return i * chunks; });
   SegmentedSum(stream, partial.data(), totals, cols, segments, segments + 1);
+  CheckTotals(ctx, totals, cols);
 }
 
-void CheckTotals(Context const* ctx, double const* totals, std::size_t cols) {
-  CHECK(AllOf(ctx->CUDACtx()->CTP(), totals, totals + cols, [] XGBOOST_DEVICE(double total) {
-    return total >= 0 && total <= std::numeric_limits<float>::max();
-  })) << "Sum of sketch weights exceeds the range of float.";
+void WeightTotals(Context const* ctx, Window<Csr> input, std::size_t cols, double* totals) {
+  dh::LaunchN(cols, ctx->CUDACtx()->Stream(),
+              [=] __device__(std::size_t i) { totals[i] = input.batch.totals[input.Feature(i)]; });
 }
 
 template <bool weighted, typename Batch>
@@ -546,14 +552,7 @@ void SelectNumerical(Context const* ctx, Window<Batch> input, std::size_t cols, 
   auto stream = ctx->CUDACtx()->Stream();
   dh::CachingDeviceUVector<double> totals(weighted ? cols : 0);
   if constexpr (weighted) {
-    if constexpr (std::is_same_v<Batch, Csr>) {
-      auto out = totals.data();
-      dh::LaunchN(cols, stream,
-                  [=] __device__(std::size_t i) { out[i] = input.batch.totals[input.Feature(i)]; });
-    } else {
-      WeightTotals(ctx, input, cols, totals.data());
-      CheckTotals(ctx, totals.data(), cols);
-    }
+    WeightTotals(ctx, input, cols, totals.data());
   }
   RadixWorkspace<weighted> workspace{cols, slots};
   auto width = workspace.Width();
