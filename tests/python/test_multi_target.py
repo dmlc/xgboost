@@ -7,13 +7,14 @@ from typing import Any, Callable, Dict
 
 import numpy as np
 import pytest
-from hypothesis import given, note, settings, strategies
+from hypothesis import given, settings, strategies
 
 import xgboost as xgb
 from xgboost import testing as tm
 from xgboost.testing.multi_target import (
     all_reg_objectives,
     check_categorical_mixed,
+    check_tree_method,
     run_absolute_error,
     run_column_sampling,
     run_deterministic,
@@ -37,7 +38,7 @@ from xgboost.testing.params import (
     hist_multi_parameter_strategy,
     hist_parameter_strategy,
 )
-from xgboost.testing.updater import check_quantile_loss_rf, train_result
+from xgboost.testing.updater import check_quantile_loss_rf
 from xgboost.testing.utils import Device
 
 
@@ -220,12 +221,8 @@ class TestTreeMethodMulti:
     )
     @settings(deadline=None, print_blob=True)
     def test_exact(self, param: dict, num_rounds: int, dataset: tm.TestDataset) -> None:
-        if dataset.name.endswith("-l1"):
-            return
         param["tree_method"] = "exact"
-        param = dataset.set_params(param)
-        result = train_result(param, dataset.get_dmat(), num_rounds)
-        assert tm.non_increasing(result["train"][dataset.metric])
+        check_tree_method(param, num_rounds, dataset)
 
     @given(
         exact_parameter_strategy,
@@ -244,12 +241,9 @@ class TestTreeMethodMulti:
         dataset: tm.TestDataset,
     ) -> None:
         param["tree_method"] = "approx"
-        param = dataset.set_params(param)
         param.update(hist_param)
         param.update(cache_param)
-        result = train_result(param, dataset.get_dmat(), num_rounds)
-        note(str(result))
-        assert tm.non_increasing(result["train"][dataset.metric])
+        check_tree_method(param, num_rounds, dataset)
 
     @given(
         exact_parameter_strategy,
@@ -267,15 +261,10 @@ class TestTreeMethodMulti:
         num_rounds: int,
         dataset: tm.TestDataset,
     ) -> None:
-        if dataset.name.endswith("-l1"):
-            return
         param["tree_method"] = "hist"
-        param = dataset.set_params(param)
         param.update(hist_param)
         param.update(cache_param)
-        result = train_result(param, dataset.get_dmat(), num_rounds)
-        note(str(result))
-        assert tm.non_increasing(result["train"][dataset.metric])
+        check_tree_method(param, num_rounds, dataset)
 
 
 def test_multiclass() -> None:

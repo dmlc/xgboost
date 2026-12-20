@@ -85,7 +85,7 @@ void TestQuantile(Context const* ctx) {
   tiny_weight_info.labels.Reshape(1, 1);
   tiny_weight_info.labels.Data()->HostVector() = {0.0f};
   tiny_weight_info.weights_.HostVector() = {1.0e-8f};
-  HostDeviceVector<float> tiny_weight_predt{{1.0f}};
+  HostDeviceVector<float> tiny_weight_predt{1.0f};
   floor_obj->GetGradient(tiny_weight_predt, tiny_weight_info, 0, &gpair);
   h_gpair = gpair.HostView();
   ASSERT_GT(std::abs(h_gpair(0, 0).GetGrad()), 0.0f);

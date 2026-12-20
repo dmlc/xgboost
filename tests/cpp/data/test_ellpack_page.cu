@@ -3,15 +3,17 @@
  */
 #include <xgboost/base.h>
 
+#include <numeric>  // for iota
+#include <tuple>    // for tuple
 #include <utility>
+#include <vector>  // for vector
 
-#include "../../../src/common/categorical.h"          // for AsCat
-#include "../../../src/common/compressed_iterator.h"  // for CompressedByteT
-#include "../../../src/common/cuda_stream.h"          // for DefaultStream
+#include "../../../src/common/categorical.h"  // for AsCat
+#include "../../../src/common/cuda_stream.h"  // for DefaultStream
 #include "../../../src/common/hist_util.h"
 #include "../../../src/data/device_adapter.cuh"  // for CupyAdapter
 #include "../../../src/data/ellpack_page.cuh"
-#include "../../../src/data/ellpack_page.h"
+#include "../../../src/data/ellpack_page.h"    // for CompressedByteT
 #include "../../../src/data/gradient_index.h"  // for GHistIndexMatrix
 #include "../../../src/tree/param.h"           // for TrainParam
 #include "../helpers.h"
@@ -30,7 +32,7 @@ TEST(EllpackPage, EmptyDMatrix) {
   auto impl = page.Impl();
   ASSERT_EQ(impl->info.row_stride, 0);
   ASSERT_EQ(impl->Cuts().TotalBins(), 0);
-  ASSERT_EQ(impl->gidx_buffer.size(), 9);
+  ASSERT_EQ(impl->gidx_buffer.size(), 4);
 }
 
 TEST(EllpackPage, BuildGidxDense) {
@@ -40,6 +42,7 @@ TEST(EllpackPage, BuildGidxDense) {
 
   ASSERT_EQ(page->info.row_stride, n_features);
 
+  // clang-format off
   std::vector<uint32_t> solution = {
     0, 3, 8,  9, 14, 17, 20, 21,
     0, 4, 7, 10, 14, 16, 19, 22,
@@ -58,11 +61,13 @@ TEST(EllpackPage, BuildGidxDense) {
     2, 4, 8, 10, 14, 15, 19, 22,
     1, 4, 7, 10, 14, 16, 19, 21,
   };
+  // clang-format on
 
   page->VisitOnHost(&ctx, [&](auto&& h_accessor) {
     for (size_t i = 0; i < n_samples * n_features; ++i) {
       auto fidx = i % n_features;
-      ASSERT_EQ(solution[i], h_accessor.gidx_iter[i] + h_accessor.feature_segments[fidx]);
+      ASSERT_EQ(solution[i],
+                h_accessor.GetSymbol(i / n_features, fidx) + h_accessor.feature_segments[fidx]);
       ASSERT_EQ(page->NumSymbols(), h_accessor.NullValue());
     }
   });
@@ -78,14 +83,16 @@ TEST(EllpackPage, BuildGidxSparse) {
   ASSERT_EQ(page->info.row_stride, 3);
 
   // row_stride = 3, 16 rows, 48 entries for ELLPack
+  // clang-format off
   std::vector<uint32_t> solution = {
     15, 24, 24,  0, 24, 24, 24, 24, 24, 24, 24, 24, 20, 24, 24, 24,
     24, 24, 24, 24, 24,  5, 24, 24,  0, 16, 24, 15, 24, 24, 24, 24,
     24,  7, 14, 16,  4, 24, 24, 24, 24, 24,  9, 24, 24,  1, 24, 24
   };
+  // clang-format on
   page->VisitOnHost(&ctx, [&](auto&& h_acc) {
     for (size_t i = 0; i < kNRows * page->info.row_stride; ++i) {
-      ASSERT_EQ(solution[i], h_acc.gidx_iter[i]);
+      ASSERT_EQ(solution[i], h_acc.GetSymbol(i / h_acc.row_stride, i % h_acc.row_stride));
     }
   });
 }
@@ -120,7 +127,7 @@ TEST(EllpackPage, FromCategoricalBasic) {
 
     ellpack.Impl()->VisitOnHost(&ctx, [&](auto&& h_accessor) {
       for (size_t i = 0; i < x.size(); ++i) {
-        auto bin = h_accessor.gidx_iter[i];
+        auto bin = h_accessor.GetSymbol(i, 0);
         auto bin_value = h_cuts_values.at(bin);
         ASSERT_EQ(AsCat(x[i]), AsCat(bin_value));
       }
@@ -150,10 +157,10 @@ TEST(EllpackPage, FromCategoricalMissing) {
       ASSERT_EQ(h_acc.n_rows, 2);
       ASSERT_EQ(cuts->NumFeatures(), 3);
       ASSERT_EQ(h_acc.row_stride, 2);
-      ASSERT_EQ(h_acc.gidx_iter[0], 0);
-      ASSERT_EQ(h_acc.gidx_iter[1], 4);  // cat 1
-      ASSERT_EQ(h_acc.gidx_iter[2], 1);
-      ASSERT_EQ(h_acc.gidx_iter[3], 3);  // cat 0
+      ASSERT_EQ(h_acc.GetSymbol(0, 0), 0);
+      ASSERT_EQ(h_acc.GetSymbol(0, 1), 4);  // cat 1
+      ASSERT_EQ(h_acc.GetSymbol(1, 0), 1);
+      ASSERT_EQ(h_acc.GetSymbol(1, 1), 3);  // cat 0
     });
   }
 }
@@ -174,6 +181,22 @@ struct ReadRowFunction {
     row_data_d[col] = value;
   }
 };
+
+TEST(EllpackPage, DoubleWords) {
+  std::vector<std::uint32_t> words(16);
+  std::iota(words.begin(), words.end(), 1u);
+  // Split at every word, including an empty first or second part.
+  for (std::size_t n0 = 0; n0 <= words.size(); ++n0) {
+    std::vector<std::uint32_t> first(words.cbegin(), words.cbegin() + n0);
+    std::vector<std::uint32_t> second(words.cbegin() + n0, words.cend());
+    DoubleEllpackWords split{reinterpret_cast<common::CompressedByteT const*>(first.data()),
+                             first.size() * sizeof(std::uint32_t),
+                             reinterpret_cast<common::CompressedByteT const*>(second.data())};
+    for (std::size_t i = 0; i < words.size(); ++i) {
+      ASSERT_EQ(split[i], words[i]);
+    }
+  }
+}
 
 TEST(EllpackPage, Copy) {
   constexpr size_t kRows = 1024;
@@ -222,6 +245,111 @@ TEST(EllpackPage, Copy) {
 }
 
 namespace {
+template <typename Accessor>
+struct ReadBinFunction {
+  Accessor matrix;
+  bst_feature_t n_features;
+  bst_bin_t* bins;
+
+  __device__ void operator()(std::size_t i) {
+    bins[i] = matrix.template GetBinIndex<false>(i / n_features, i % n_features);
+  }
+};
+
+// Features with different numbers of bins are stored with different symbol widths.
+class EllpackFeatureWidths
+    : public ::testing::TestWithParam<std::tuple<bool, std::vector<std::uint32_t>>> {
+ public:
+  // n_values is the number of distinct values of each feature.
+  void Run(bool with_missing, std::vector<std::uint32_t> const& n_values) const {
+    bst_idx_t n_samples = 2048;
+    auto n_features = static_cast<bst_feature_t>(n_values.size());
+    std::vector<float> data(n_samples * n_features);
+    for (bst_idx_t ridx = 0; ridx < n_samples; ++ridx) {
+      for (bst_feature_t fidx = 0; fidx < n_features; ++fidx) {
+        data[ridx * n_features + fidx] = static_cast<float>((ridx * 7919 + fidx) % n_values[fidx]);
+      }
+      if (with_missing && ridx != 0) {  // keep the first sample full.
+        data[ridx * n_features + ridx % n_features] = std::numeric_limits<float>::quiet_NaN();
+      }
+    }
+    auto p_fmat = GetDMatrixFromData(data, n_samples, n_features);
+    auto ctx = MakeCUDACtx(0);
+    auto param = BatchParam{1024, tree::TrainParam::DftSparseThreshold()};
+
+    for (auto const& page : p_fmat->GetBatches<EllpackPage>(&ctx, param)) {
+      auto impl = page.Impl();
+      ASSERT_EQ(impl->IsDense(), !with_missing);
+      ASSERT_TRUE(impl->IsDenseCompressed());
+      auto const& cuts = impl->Cuts();
+      // A feature takes the bits of its bins, with one more symbol for the missing value. The
+      // rows follow each other bit by bit, with a padding word after the last one.
+      std::size_t row_bits = 0;
+      for (bst_feature_t fidx = 0; fidx < n_features; ++fidx) {
+        std::uint64_t n_symbols = cuts.Ptrs()[fidx + 1] - cuts.Ptrs()[fidx] + with_missing;
+        std::size_t bits = 0;
+        while ((std::uint64_t{1} << bits) < n_symbols) {
+          ++bits;
+        }
+        row_bits += bits;
+      }
+      ASSERT_EQ(impl->gidx_buffer.size_bytes(),
+                (common::DivRoundUp(n_samples * row_bits, 32) + 1) * sizeof(std::uint32_t));
+
+      impl->VisitOnHost(&ctx, [&](auto&& h_acc) {
+        for (bst_idx_t ridx = 0; ridx < n_samples; ++ridx) {
+          for (bst_feature_t fidx = 0; fidx < n_features; ++fidx) {
+            auto value = data[ridx * n_features + fidx];
+            auto symbol = h_acc.GetSymbol(ridx, fidx);
+            if (std::isnan(value)) {
+              ASSERT_EQ(symbol, h_acc.NullValue());
+            } else {
+              ASSERT_EQ(symbol + cuts.Ptrs()[fidx], cuts.SearchBin(value, fidx));
+            }
+          }
+        }
+      });
+      ASSERT_EQ(impl->NumNonMissing(&ctx, {}),
+                n_samples * n_features - (with_missing ? n_samples - 1 : 0));
+
+      // The device accessor reads the same bins.
+      dh::device_vector<bst_bin_t> d_bins(n_samples * n_features);
+      auto s_bins = dh::ToSpan(d_bins);
+      impl->Visit(&ctx, {}, [&](auto&& d_acc) {
+        using Accessor = std::decay_t<decltype(d_acc)>;
+        dh::LaunchN(s_bins.size(), ReadBinFunction<Accessor>{d_acc, n_features, s_bins.data()});
+      });
+      std::vector<bst_bin_t> h_bins(d_bins.size());
+      thrust::copy(d_bins.cbegin(), d_bins.cend(), h_bins.begin());
+      for (std::size_t i = 0; i < h_bins.size(); ++i) {
+        auto expected = std::isnan(data[i]) ? -1 : cuts.SearchBin(data[i], i % n_features);
+        ASSERT_EQ(h_bins[i], expected);
+      }
+    }
+  }
+};
+
+TEST_P(EllpackFeatureWidths, Basic) {
+  auto [with_missing, n_values] = this->GetParam();
+  this->Run(with_missing, n_values);
+}
+
+using Widths = std::vector<std::uint32_t>;
+INSTANTIATE_TEST_SUITE_P(
+    EllpackPage, EllpackFeatureWidths,
+    ::testing::Combine(::testing::Bool(),
+                       ::testing::Values(
+                           // Mixed widths, rows that are not whole bytes.
+                           Widths{1, 2, 3, 5, 17, 100, 300, 600, 1000, 3, 257, 64, 130, 9, 2, 511},
+                           // Rows of whole bytes, not of whole words.
+                           Widths{256, 256, 256, 256, 256},
+                           // Rows of one word.
+                           Widths{256, 16, 16, 256, 4, 4, 4, 4},
+                           // A feature without bits after the last bit of the row.
+                           Widths{1000, 1000, 1},
+                           // Rows without bits.
+                           Widths{1, 1})));
+
 // Test for treating sparse ellpack as a dense
 class CompressedDense : public ::testing::TestWithParam<std::size_t> {
   auto InitSparsePage(std::size_t null_column) const {
@@ -250,9 +378,9 @@ class CompressedDense : public ::testing::TestWithParam<std::size_t> {
       for (std::size_t i = 0; i < h_acc.row_stride * h_acc.n_rows; ++i) {
         auto [m, n] = linalg::UnravelIndex(i, h_acc.n_rows, h_acc.row_stride);
         if (n == null_column && m != 0) {
-          ASSERT_EQ(static_cast<std::int32_t>(h_acc.gidx_iter[i]), h_acc.NullValue());
+          ASSERT_EQ(h_acc.GetSymbol(m, n), h_acc.NullValue());
         } else {
-          ASSERT_EQ(static_cast<std::int32_t>(h_acc.gidx_iter[i]), m);
+          ASSERT_EQ(h_acc.GetSymbol(m, n), m);
         }
       }
     });
@@ -387,8 +515,10 @@ class SparseEllpack : public testing::TestWithParam<float> {
       auto from_sparse_acc = from_sparse_page->GetHostEllpack(&gpu_ctx, &h_gidx_from_sparse);
       std::visit(
           [&](auto&& from_ghist_acc, auto&& from_sparse_acc) {
-            for (size_t i = 0; i < from_ghist->n_rows * from_ghist->info.row_stride; ++i) {
-              ASSERT_EQ(from_ghist_acc.gidx_iter[i], from_sparse_acc.gidx_iter[i]);
+            auto row_stride = from_ghist->info.row_stride;
+            for (size_t i = 0; i < from_ghist->n_rows * row_stride; ++i) {
+              ASSERT_EQ(from_ghist_acc.GetSymbol(i / row_stride, i % row_stride),
+                        from_sparse_acc.GetSymbol(i / row_stride, i % row_stride));
             }
           },
           from_ghist_acc, from_sparse_acc);

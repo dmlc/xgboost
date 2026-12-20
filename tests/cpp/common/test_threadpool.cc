@@ -13,7 +13,40 @@
 
 #include "../../../src/common/threadpool.h"
 
+#if (defined(__unix__) || defined(__APPLE__)) && !defined(__EMSCRIPTEN__)
+#include <unistd.h>           // for alarm
+#include <xgboost/logging.h>  // for dmlc::Error
+
+#include <cstdlib>      // for exit, EXIT_FAILURE, EXIT_SUCCESS
+#include <string_view>  // for string_view
+#endif
+
 namespace xgboost::common {
+#if (defined(__unix__) || defined(__APPLE__)) && !defined(__EMSCRIPTEN__)
+TEST(ThreadPoolDeathTest, RejectsPoolInheritedFromParent) {
+  using Exec = GlobalThreadPoolExecutor;
+  GTEST_FLAG_SET(death_test_style, "fast");  // The child must inherit the initialized pool.
+  Exec::Execute(2, 2, Sched::Static(), [](int) {});
+
+  ASSERT_EXIT(
+      {
+        alarm(5);  // Bound both dispatch and normal process teardown.
+        try {
+          Exec::Execute(2, 2, Sched::Static(), [](int) {});
+        } catch (dmlc::Error const& error) {
+          if (std::string_view{error.what()}.find("thread pool inherited from a parent process") !=
+              std::string_view::npos) {
+            std::exit(EXIT_SUCCESS);
+          }
+        }
+        std::exit(EXIT_FAILURE);
+      },
+      ::testing::ExitedWithCode(EXIT_SUCCESS), "");
+
+  Exec::Execute(2, 2, Sched::Static(), [](int) {});
+}
+#endif
+
 TEST(ThreadPool, DynamicChunks) {
   std::vector<std::int32_t> owners(11, -1);
   std::size_t constexpr kChunk = 3;

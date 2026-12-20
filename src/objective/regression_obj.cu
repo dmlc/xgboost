@@ -9,13 +9,10 @@
 #include <algorithm>  // for all_of
 #include <cmath>
 #include <cstdint>  // for int32_t
-#include <memory>   // for unique_ptr
 #include <vector>   // for vector
 
 #include "../common/common.h"
 #include "../common/linalg_op.h"  // for ElementWiseKernel
-#include "../common/math.h"       // for CloseTo
-#include "../common/threading_utils.h"
 #include "../common/transform.h"
 #include "../common/utils.h"  // for NoOp
 #include "xgboost/base.h"
@@ -26,7 +23,6 @@
 #include "xgboost/linalg.h"
 #include "xgboost/logging.h"
 #include "xgboost/objective.h"  // ObjFunction
-#include "xgboost/parameter.h"
 #include "xgboost/span.h"
 
 #if defined(XGBOOST_USE_CUDA)

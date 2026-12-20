@@ -1,23 +1,15 @@
-import sys
 import unittest
 from typing import Any, Dict
 
 import numpy as np
 import pytest
-from hypothesis import assume, given, note, settings, strategies
+from hypothesis import assume, given, settings, strategies
 
 import xgboost as xgb
 from xgboost import testing as tm
+from xgboost.testing.params import shap_parameter_strategy
 
 rng = np.random.RandomState(1994)
-
-shap_parameter_strategy = strategies.fixed_dictionaries(
-    {
-        "max_depth": strategies.integers(1, 11),
-        "max_leaves": strategies.integers(0, 256),
-        "num_parallel_tree": strategies.sampled_from([1, 10]),
-    }
-).filter(lambda x: x["max_depth"] > 0 or x["max_leaves"] > 0)
 
 
 class TestSYCLPredict(unittest.TestCase):
@@ -131,13 +123,11 @@ class TestSYCLPredict(unittest.TestCase):
     def test_shap(
         self, num_rounds: int, dataset: tm.TestDataset, param: Dict[str, Any]
     ) -> None:
-        if dataset.name.endswith("-l1"):  # not supported by the exact tree method
-            return
         param.update({"tree_method": "hist", "device": "cpu"})
         param = dataset.set_params(param)
         dmat = dataset.get_dmat()
         bst = xgb.train(param, dmat, num_rounds)
-        test_dmat = xgb.DMatrix(dataset.X, dataset.y, dataset.w, dataset.margin)
+        test_dmat = dataset.get_dmat()
         bst.set_param({"device": "sycl"})
         shap = bst.predict(test_dmat, pred_contribs=True)
         margin = bst.predict(test_dmat, output_margin=True)
@@ -151,13 +141,11 @@ class TestSYCLPredict(unittest.TestCase):
     def test_shap_interactions(
         self, num_rounds: int, dataset: tm.TestDataset, param: Dict[str, Any]
     ) -> None:
-        if dataset.name.endswith("-l1"):  # not supported by the exact tree method
-            return
         param.update({"tree_method": "hist", "device": "cpu"})
         param = dataset.set_params(param)
         dmat = dataset.get_dmat()
         bst = xgb.train(param, dmat, num_rounds)
-        test_dmat = xgb.DMatrix(dataset.X, dataset.y, dataset.w, dataset.margin)
+        test_dmat = dataset.get_dmat()
         bst.set_param({"device": "sycl"})
         shap = bst.predict(test_dmat, pred_interactions=True)
         margin = bst.predict(test_dmat, output_margin=True)

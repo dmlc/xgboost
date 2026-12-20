@@ -155,7 +155,9 @@ class EllpackHostCacheStreamImpl {
       auto n_bytes =
           std::max(static_cast<std::size_t>(old_impl->gidx_buffer.size_bytes() * cache_host_ratio),
                    std::size_t{1});
-      return n_bytes;
+      // The page is read in whole words.
+      constexpr std::size_t kWord = sizeof(std::uint32_t);
+      return std::max(n_bytes / kWord * kWord, kWord);
     };
 
     // Finish writing a (concatenated) cache page.
@@ -403,8 +405,7 @@ void CalcCacheMapping(Context const* ctx, bool is_dense,
   std::vector<std::size_t> byte_ptr(ext_info.n_batches + 1, 0);
   for (std::size_t i = 0; i < ext_info.n_batches; ++i) {
     auto n_samples = ext_info.base_rowids.at(i + 1) - ext_info.base_rowids[i];
-    auto n_bytes = common::CompressedBufferWriter::CalculateBufferSize(
-        ext_info.row_stride * n_samples, ell_info.n_symbols);
+    auto n_bytes = EllpackBufferBytes(*cuts, ell_info.row_stride, is_dense, n_samples);
     byte_ptr[i + 1] = byte_ptr[i] + n_bytes;
   }
   std::tie(cinfo->cache_host_ratio, min_cache_page_bytes) = detail::DftPageSizeHostRatio(

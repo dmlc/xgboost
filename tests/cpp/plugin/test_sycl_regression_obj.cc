@@ -1,5 +1,5 @@
 /*!
- * Copyright 2017-2019 XGBoost contributors
+ * Copyright 2017-2026 XGBoost contributors
  */
 #include <gtest/gtest.h>
 #pragma GCC diagnostic push
@@ -9,6 +9,9 @@
 #pragma GCC diagnostic pop
 #include <xgboost/context.h>
 
+#include "../../../src/common/kernel.h"                 // for GetKernelRegistry
+#include "../../../src/objective/absolute_error_obj.h"  // for AbsoluteErrorGradientKernel
+#include "../../../src/objective/pseudohuber_obj.h"     // for PseudoHuberGradientKernel
 #include "../helpers.h"
 #include "../objective/test_regression_obj.h"
 
@@ -93,10 +96,24 @@ TEST(SyclObjective, AbsoluteError) {
   TestAbsoluteError(&ctx);
 }
 
+TEST(SyclObjective, AbsoluteErrorKernelRegistration) {
+  for (auto device : {DeviceOrd::kSyclDefault}) {
+    EXPECT_NE(common::GetKernelRegistry<obj::AbsoluteErrorGradientKernel>().Find(device), nullptr)
+        << device;
+  }
+}
+
 TEST(SyclObjective, DeclareUnifiedTest(PseudoHuber)) {
   Context ctx;
   ctx.UpdateAllowUnknown(Args{{"device", "sycl"}});
   TestPseudoHuber(&ctx);
+}
+
+TEST(SyclObjective, PseudoHuberKernelRegistration) {
+  for (auto device : {DeviceOrd::kSyclDefault}) {
+    EXPECT_NE(common::GetKernelRegistry<obj::PseudoHuberGradientKernel>().Find(device), nullptr)
+        << device;
+  }
 }
 
 TEST(SyclObjective, CPUvsSycl) {

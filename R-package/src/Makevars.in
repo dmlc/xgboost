@@ -6,6 +6,20 @@ XGBOOST_CMAKE = @CMAKE@
 XGBOOST_CMAKE_SOURCE = @XGBOOST_CMAKE_SOURCE@
 XGBOOST_CMAKE_BUILD = cmake-build
 XGBOOST_USE_CUDA ?= OFF
+
+ifeq (@XGBOOST_MACOS@,yes)
+xgboost_use_openmp = OFF
+xgboost_openmp_cflags =
+xgboost_openmp_cxxflags =
+else
+XGBOOST_USE_OPENMP ?= AUTO
+xgboost_detected_openmp = $(if $(strip $(SHLIB_OPENMP_CXXFLAGS)),ON,OFF)
+xgboost_use_openmp = $(if $(filter AUTO,$(XGBOOST_USE_OPENMP)),$(xgboost_detected_openmp),$(XGBOOST_USE_OPENMP))
+xgboost_openmp_cflags = $(if $(filter ON,$(xgboost_use_openmp)),$(SHLIB_OPENMP_CFLAGS))
+xgboost_openmp_cxxflags = $(if $(filter ON,$(xgboost_use_openmp)),$(SHLIB_OPENMP_CXXFLAGS))
+endif
+xgboost_use_threadpool = $(if $(filter OFF,$(xgboost_use_openmp)),ON,OFF)
+
 # Forwarding is not necessary, just stated here to make things a bit more explicit.
 CMAKE_BUILD_TYPE ?= Release
 CMAKE_C_COMPILER_LAUNCHER ?=
@@ -26,8 +40,10 @@ $(SHLIB): xgboost-cmake
 # Pass R compiler commands through CC/CXX.
 xgboost-cmake:
 	+@set -eu; \
-	xgboost_use_openmp=OFF; \
-	if test -n "$(SHLIB_OPENMP_CXXFLAGS)"; then xgboost_use_openmp=ON; fi; \
+	case "$(xgboost_use_openmp)" in \
+	  ON|OFF) ;; \
+	  *) echo "XGBOOST_USE_OPENMP must be AUTO, ON or OFF" >&2; exit 1 ;; \
+	esac; \
 	CC="$(CC)" CXX="$(CXX)" \
 	"$(XGBOOST_CMAKE)" \
 	  -S "$(XGBOOST_CMAKE_SOURCE)" \
@@ -37,14 +53,15 @@ xgboost-cmake:
 	  -DKEEP_BUILD_ARTIFACTS_IN_BINARY_DIR=ON \
 	  "-DXGBOOST_R_INCLUDE_DIR=$${XGBOOST_R_INCLUDE_DIR}" \
 	  "-DXGBOOST_R_LINK_FLAGS=$${XGBOOST_R_LINK_FLAGS}" \
-	  -DUSE_OPENMP=$${xgboost_use_openmp} \
+	  -DUSE_OPENMP=$(xgboost_use_openmp) \
+	  -DUSE_THREADPOOL=$(xgboost_use_threadpool) \
 	  -DUSE_CUDA="$(XGBOOST_USE_CUDA)" \
 	  -DCMAKE_BUILD_TYPE="$(CMAKE_BUILD_TYPE)" \
 	  -C ../tools/release-flags.cmake \
-	  -DCMAKE_C_FLAGS="$(ALL_CPPFLAGS) $(ALL_CFLAGS) $(SHLIB_OPENMP_CFLAGS)" \
-	  -DCMAKE_CXX_FLAGS="$(ALL_CPPFLAGS) $(ALL_CXXFLAGS) $(SHLIB_OPENMP_CXXFLAGS)" \
+	  -DCMAKE_C_FLAGS="$(ALL_CPPFLAGS) $(ALL_CFLAGS) $(xgboost_openmp_cflags)" \
+	  -DCMAKE_CXX_FLAGS="$(ALL_CPPFLAGS) $(ALL_CXXFLAGS) $(xgboost_openmp_cxxflags)" \
 	  -DCMAKE_CUDA_FLAGS="$(ALL_CPPFLAGS) $(ALL_CXXFLAGS)" \
-	  -DCMAKE_SHARED_LINKER_FLAGS="$(SHLIB_LDFLAGS) $(LDFLAGS) $(SHLIB_OPENMP_CXXFLAGS)" \
+	  -DCMAKE_SHARED_LINKER_FLAGS="$(SHLIB_LDFLAGS) $(LDFLAGS) $(xgboost_openmp_cxxflags)" \
 	  -DCMAKE_OSX_DEPLOYMENT_TARGET="$(MACOSX_DEPLOYMENT_TARGET)" \
 	  -DCMAKE_MAKE_PROGRAM="$(MAKE)" \
 	  -DCMAKE_C_COMPILER_LAUNCHER="$(CMAKE_C_COMPILER_LAUNCHER)" \

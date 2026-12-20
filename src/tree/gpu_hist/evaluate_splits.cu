@@ -254,7 +254,8 @@ template <std::size_t kTargets>
 __global__ __launch_bounds__(dh::WarpThreads()) void EvaluateSplitsKernel(
     common::Span<EvaluateSplitInputs const> nodes, EvaluateSplitSharedInputs shared,
     common::Span<bst_bin_t const> sorted_idx, TreeEvaluator::SplitEvaluator<EvalParam> evaluator,
-    common::Span<GradientPairInt64> scan_sums, common::Span<DeviceSplitCandidate> out) {
+    ::xgboost::detail::NodeBitFields masks, common::Span<GradientPairInt64> scan_sums,
+    common::Span<DeviceSplitCandidate> out) {
   using Enumerator = EvaluateSplitAgent<kTargets>;
   __shared__ typename Enumerator::TempStorage storage;
   DeviceSplitCandidate best;
@@ -270,7 +271,8 @@ __global__ __launch_bounds__(dh::WarpThreads()) void EvaluateSplitsKernel(
   }
   // Features are sampled, some blocks may not have any feature to work on.
   auto fidx_in_set = blockIdx.x % n_features;
-  if (fidx_in_set >= node.feature_set.size()) {
+  if (fidx_in_set >= node.feature_set.size() ||
+      !masks.Allows(node.parent, node.feature_set[fidx_in_set])) {
     if (lane_idx == 0) {
       out[blockIdx.x] = best;
     }
@@ -394,7 +396,8 @@ __device__ bst_feature_t BestSplitIndex(common::Span<DeviceSplitCandidate const>
   return best_fidx;
 }
 
-// Thread 0 writes the node weights and totals the child Hessians across targets.
+// Each thread computes weights for its targets; thread zero receives the child Hessian totals.
+template <std::int32_t kBlockThreads>
 __device__ void SetNodeWeights(EvaluateSplitInputs const &input,
                                EvaluateSplitSharedInputs const &shared,
                                TreeEvaluator::SplitEvaluator<EvalParam> evaluator,
@@ -404,13 +407,15 @@ __device__ void SetNodeWeights(EvaluateSplitInputs const &input,
   auto base_weight = weights.Base(nidx);
   auto left_weight = weights.Left(nidx);
   auto right_weight = weights.Right(nidx);
-  for (bst_target_t t = 0; t < shared.Targets(); ++t) {
+  double2 hess{0.0, 0.0};
+  auto targets = shared.Targets();
+  for (bst_target_t t = threadIdx.x; t < targets; t += kBlockThreads) {
     auto const &rounding = shared.roundings[t];
     auto parent = rounding.ToFloatingPoint(input.parent_sum[t]);
     base_weight[t] = evaluator.CalcWeight(nidx, t, shared.param, parent);
     if (child_sum.empty()) {
       // A node without a split keeps its total Hessian in left_hess.
-      entry->left_hess += parent.GetHess();
+      hess.x += parent.GetHess();
       continue;
     }
     auto sum = child_sum[t];
@@ -421,8 +426,18 @@ __device__ void SetNodeWeights(EvaluateSplitInputs const &input,
     auto [lw, rw] = evaluator.CalcSplitWeights(shared.param, nidx, entry->findex, t, left, right);
     left_weight[t] = lw;
     right_weight[t] = rw;
-    entry->left_hess += left.GetHess();
-    entry->right_hess += right.GetHess();
+    hess.x += left.GetHess();
+    hess.y += right.GetHess();
+  }
+  if (targets > 1) {
+    using Reduce = cub::BlockReduce<double2, kBlockThreads>;
+    __shared__ typename Reduce::TempStorage storage;
+    hess = Reduce{storage}.Reduce(
+        hess, [] __device__(double2 a, double2 b) { return double2{a.x + b.x, a.y + b.y}; });
+  }
+  if (threadIdx.x == 0) {
+    entry->left_hess = hess.x;
+    entry->right_hess = hess.y;
   }
 }
 
@@ -457,14 +472,14 @@ __global__ __launch_bounds__(kBlockThreads) void FinalizeSplitsKernel(
                                shared.feature_segments[fidx + 1], node_sorted_idx.data(),
                                split_sum);
     __syncthreads();
+    entry.split = split;
+    entry.findex = fidx;
     if (threadIdx.x == 0) {
-      entry.split = split;
-      entry.findex = fidx;
       SetSplitValue(shared, node_sorted_idx, d_split_cats, &entry);
     }
   }
+  SetNodeWeights<kBlockThreads>(input, shared, evaluator, split_sum, d_weights, &entry);
   if (threadIdx.x == 0) {
-    SetNodeWeights(input, shared, evaluator, split_sum, d_weights, &entry);
     out_splits[nidx_in_set] = entry;
   }
 }
@@ -507,8 +522,8 @@ void GPUHistEvaluator::EvaluateSplits(Context const *ctx,
   CHECK_LE(n_blocks, std::numeric_limits<std::uint32_t>::max());
   dh::LaunchKernel{static_cast<std::uint32_t>(n_blocks), dh::WarpThreads(), 0,  // NOLINT
                    ctx->CUDACtx()->Stream()}(kernel, d_inputs, shared_inputs, d_sorted_idx,
-                                             evaluator, dh::ToSpan(this->scan_sums_),
-                                             dh::ToSpan(d_splits));
+                                             evaluator, interaction_constraints_.FeatureMasks(),
+                                             dh::ToSpan(this->scan_sums_), dh::ToSpan(d_splits));
 
   // Find the best split for each node, then calculate and persist weights and categories.
   constexpr std::int32_t kFinalizeThreads = 256;
@@ -516,6 +531,7 @@ void GPUHistEvaluator::EvaluateSplits(Context const *ctx,
       FinalizeSplitsKernel<kFinalizeThreads>, d_inputs, shared_inputs, d_sorted_idx, evaluator,
       dh::ToSpan(d_splits), this->GetNodeWeights(), dh::ToSpan(this->split_sums_),
       dh::ToSpan(this->split_cats_), out_splits);
+  interaction_constraints_.Update(ctx, d_inputs, out_splits, max_nidx);
 }
 
 void GPUHistEvaluator::CopyToHost(Context const *ctx, bst_node_t first_nidx, bst_node_t last_nidx) {

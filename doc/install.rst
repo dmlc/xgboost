@@ -128,17 +128,6 @@ R
 
     install.packages('xgboost', repos = c('https://dmlc.r-universe.dev', 'https://cloud.r-project.org'))
 
-.. note:: Using all CPU cores (threads) on Mac OSX
-
-   If you are using Mac OSX, you should first install OpenMP library (``libomp``) by running
-
-   .. code-block:: bash
-
-        brew install libomp
-
-   and then run ``install.packages("xgboost")``. Without OpenMP, XGBoost will only use a
-   single CPU core, leading to suboptimal training speed.
-
 * We also provide **experimental** pre-built binary with GPU support. With this binary,
   you will be able to use the GPU algorithm without building XGBoost from the source.
   Download the binary package from the Releases page. The file name will be of the form
@@ -165,17 +154,6 @@ R
 .. code-block:: R
 
     install.packages("xgboost")
-
-.. note:: Using all CPU cores (threads) on Mac OSX
-
-   If you are using Mac OSX, you should first install OpenMP library (``libomp``) by running
-
-   .. code-block:: bash
-
-        brew install libomp
-
-   and then run ``install.packages("xgboost")``. Without OpenMP, XGBoost will only use a
-   single CPU core, leading to suboptimal training speed.
 
 JVM
 ---
