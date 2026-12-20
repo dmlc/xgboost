@@ -295,6 +295,29 @@ TEST(GPUQuantile, WeightedMultiSelect) {
   }
 }
 
+TEST(GPUQuantile, MultiSelectMatchesMergedWindows) {
+  auto ctx = MakeCUDACtx(0);
+  // Each half fits exactly. Only the combined summary needs pruning.
+  constexpr int kRows = 16, kBins = 4;
+  std::vector<float> values(kRows);
+  std::iota(values.begin(), values.end(), 0.0f);
+  thrust::device_vector<float> x(values);
+  auto adapter = AdapterFromData(x, kRows, 1);
+  MetaInfo info;
+  info.weights_.HostVector().assign(kRows, 1.0f);
+  info.weights_.HostVector().front() = 5.0f;
+  auto cuts = [&](std::size_t window) {
+    SketchContainer sketch(HostDeviceVector<FeatureType>{}, kBins, 1, ctx.Device());
+    for (std::size_t i = 0; i < kRows; i += window) {
+      detail::MultiSelect(&ctx, adapter.Value(), {i, i + window}, NAN, info, kBins, &sketch);
+    }
+    return sketch.MakeCuts(&ctx);
+  };
+  auto direct = cuts(kRows);
+  auto merged = cuts(kRows / 2);
+  EXPECT_EQ(merged.Values(), direct.Values());
+}
+
 TEST(GPUQuantile, MultiSelectDuplicateRanks) {
   auto ctx = MakeCUDACtx(0);
   constexpr int kBins = 8;

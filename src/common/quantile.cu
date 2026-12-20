@@ -88,10 +88,10 @@ void SelectPruneIndices(common::Span<SketchContainer::OffsetT const> cuts_ptr,
       return;
     }
 
-    auto front = entry_from_index(in_begin);
-    auto back = entry_from_index(in_begin + in_size - 1);
-    float w = back.rmin - front.rmax;
-    auto q = static_cast<double>(idx) * w / (to - 1) + front.rmax;
+    // Match UniformRanks in multi-select. Excluding the endpoint weights shifts
+    // interior queries when an exact summary is split across pages or workers.
+    auto total = entry_from_index(in_begin + in_size - 1).rmax;
+    auto q = static_cast<double>(idx) * total / (to - 1);
     auto it = dh::MakeTransformIterator<SketchEntry>(
         dh::make_counting_iterator(in_begin),
         [=] __device__(size_t abs_idx) { return entry_from_index(abs_idx); });
