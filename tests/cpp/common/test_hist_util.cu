@@ -1,8 +1,9 @@
 /**
- * Copyright 2019-2025, XGBoost Contributors
+ * Copyright 2019-2026, XGBoost Contributors
  */
 #include <gtest/gtest.h>
 #include <thrust/device_vector.h>
+#include <thrust/sort.h>   // for sort_by_key
 #include <xgboost/base.h>  // for bst_bin_t
 #include <xgboost/data.h>
 
@@ -71,17 +72,42 @@ TEST(HistUtil, DeviceSketchWeightsPeakMemory) {
 
 TEST(HistUtil, DeviceSketchDeterminism) {
   auto ctx = MakeCUDACtx(0);
-  int num_rows = 500;
+  // Use enough rows for the weight scan to span many thread blocks per feature.
+  int num_rows = 1 << 18;
   int num_columns = 5;
   int num_bins = 256;
   auto x = GenerateRandom(num_rows, num_columns);
   auto dmat = GetDMatrixFromData(x, num_rows, num_columns);
-  auto reference_sketch = DeviceSketch(&ctx, dmat.get(), num_bins);
-  size_t constexpr kRounds{100};
-  for (size_t r = 0; r < kRounds; ++r) {
-    auto new_sketch = DeviceSketch(&ctx, dmat.get(), num_bins);
-    ASSERT_EQ(reference_sketch.Values(), new_sketch.Values());
+  for (bool weighted : {false, true}) {
+    if (weighted) {
+      dmat->Info().weights_.HostVector() = GenerateRandomWeights(num_rows);
+    }
+    auto reference = DeviceSketch(&ctx, dmat.get(), num_bins);
+    for (int i = 0; i < 5; ++i) {
+      auto cuts = DeviceSketch(&ctx, dmat.get(), num_bins);
+      ASSERT_EQ(reference.Ptrs(), cuts.Ptrs());
+      ASSERT_EQ(reference.Values(), cuts.Values());
+    }
   }
+}
+
+TEST(HistUtil, ScanWeightsPerColumn) {
+  auto ctx = MakeCUDACtx(0);
+  // Columns 0 and 2 need different scales. Column 1 has no entries.
+  float constexpr kSmall = 0x1p-80f;
+  dh::device_vector<Entry> entries(
+      std::vector<Entry>{{0, 2}, {2, 4}, {0, 1}, {2, 3}, {2, 0}, {2, 1}, {2, 2}});
+  dh::device_vector<float> weights(std::vector<float>{2 * kSmall, 2, kSmall, 1, 0, kSmall, kSmall});
+  dh::device_vector<std::size_t> ptr(std::vector<std::size_t>{0, 2, 2, 7});
+  detail::SortByWeight(&ctx, dh::ToSpan(ptr), &weights, &entries);
+  EXPECT_EQ(weights[0], kSmall);
+  EXPECT_EQ(weights[1], 3 * kSmall);
+  // In the mixed-scale column, only a true zero should leave the prefix at zero.
+  EXPECT_EQ(weights[2], 0);
+  EXPECT_GT(weights[3], 0);
+  EXPECT_GT(weights[4], weights[3]);
+  EXPECT_EQ(weights[5], 1);
+  EXPECT_EQ(weights[6], 3);
 }
 
 TEST(HistUtil, RemoveDuplicatedCategories) {

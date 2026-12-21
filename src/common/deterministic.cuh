@@ -10,8 +10,7 @@
 
 #include "xgboost/base.h"  // XGBOOST_DEVICE
 
-namespace xgboost {
-namespace common {
+namespace xgboost::common {
 // Following 2 functions are slightly modified version of fbcuda.
 
 /**
@@ -43,6 +42,10 @@ XGBOOST_DEVICE T TruncateWithRounding(T const rounding_factor, T const x) {
   return (rounding_factor + x) - rounding_factor;
 }
 
+XGBOOST_DEVICE inline std::int64_t PreservePositiveMass(double value, std::int64_t quantized) {
+  return (value > 0.0 && quantized == 0) ? std::int64_t{1} : quantized;
+}
+
 // Scale a sum of non-negative values to fit in a signed 64-bit accumulator.
 struct FloatQuantiser {
   double to_fixed_point;
@@ -62,6 +65,5 @@ struct FloatQuantiser {
     return static_cast<double>(val) * to_floating_point;
   }
 };
-}  // namespace common
-}  // namespace xgboost
+}  // namespace xgboost::common
 #endif  // XGBOOST_COMMON_DETERMINISTIC_CUH_

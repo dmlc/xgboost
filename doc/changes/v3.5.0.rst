@@ -15,7 +15,7 @@ XGBoost 3.5 introduces two regression objectives and improves numerical stabilit
 
 XGBoost now uses objective-specific methods to estimate the intercept to improve the accuracy or to avoid estimation altogether.
 
-- For absolute error and quantile regression, XGBoost now initializes the intercept with the exact median or requested quantiles, including in distributed training. (:pr:`12437`, :pr:`12557`)
+- For absolute error and quantile regression, XGBoost now initializes the intercept with the exact median or requested quantiles, including in distributed training. (:pr:`12437`, :pr:`12557`, :pr:`13002`)
 - XGBoost also computes exact intercepts for hinge loss and squared log error. (:pr:`12554`)
 - The ``scale_pos_weight`` parameter now applies only to logistic objectives, for which XGBoost computes the exact reweighted intercept. (:pr:`12549`)
 - For shift-invariant objectives, including learning-to-rank and Cox regression, XGBoost now sets the intercept directly to zero on the raw score scale. (:pr:`12553`)
@@ -72,7 +72,7 @@ Bug Fixes
 - Improved empty DMatrix handling in prediction and multi-target training. (:pr:`12732`, :pr:`12564`)
 - The ``base_weights`` in serialized models now represent weights before applying the learning rate (:pr:`12602`)
 - Fix an issue where depth-wise tree growth could skip valid split candidates. (:pr:`12604`)
-- Fix a race condition in GPU quantile sketching. (:pr:`12810`)
+- Fix a race condition in GPU quantile sketching. (:pr:`12810`) Ensure the weighted quantile sketching is deterministic. (:pr:`13003`)
 - Prevent row offsets from overflowing during GPU in-place prediction on large inputs. (:pr:`12615`)
 - Fix integer overflow for large split thresholds in model dumps and write negative infinity as ``-Infinity`` in JSON dumps. Correct the error message when the feature map and model disagree on a feature's type. (:pr:`12759`, :pr:`12618`, :pr:`12534`)
 - Evaluate ``ndcg``, ``map``, and ``pre`` over the full ranked list when no cutoff is specified. Apply query weights to ``ndcg`` and ``map`` even when a query has no relevant documents. (:pr:`12794`, :pr:`12833`)
