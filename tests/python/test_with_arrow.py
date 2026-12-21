@@ -1,4 +1,5 @@
 import os
+from typing import Type, Union
 
 import numpy as np
 import pytest
@@ -30,16 +31,19 @@ class TestArrowTable:
         "string_type,offset_type",
         [(pa.string(), np.int32), (pa.large_string(), np.int64)],
     )
-    def test_dictionary_names(self, string_type, offset_type):
-        def make_dmatrix(names):
+    def test_dictionary_names(
+        self, string_type: pa.DataType, offset_type: Type[Union[np.int32, np.int64]]
+    ) -> None:
+        def make_dmatrix(names: pa.Array) -> xgb.DMatrix:
             column = pa.DictionaryArray.from_arrays([0], names)
             return xgb.DMatrix(pa.table({"cat": column}), enable_categorical=True)
 
         names = pa.array(["a", "b", None], type=string_type)
         # The prefix retains the validity bitmap, but both names are valid.
         dmat = make_dmatrix(names.slice(0, 2))
-        categories = dmat.get_categories(export_to_arrow=True).to_arrow()
-        assert categories[0][1].to_pylist() == ["a", "b"]
+        categories = dmat.get_categories(export_to_arrow=True).to_arrow()[0][1]
+        assert categories is not None
+        assert categories.to_pylist() == ["a", "b"]
 
         with pytest.raises(ValueError, match="missing values"):
             make_dmatrix(names)
@@ -54,7 +58,7 @@ class TestArrowTable:
         with pytest.raises(ValueError, match="first byte offset must be zero"):
             make_dmatrix(names)
 
-    def test_arrow_table(self):
+    def test_arrow_table(self) -> None:
         df = pd.DataFrame(
             [[0, 1, 2.0, 3.0], [1, 2, 3.0, 4.0]], columns=["a", "b", "c", "d"]
         )
@@ -64,7 +68,9 @@ class TestArrowTable:
         assert dm.num_col() == 4
 
     @pytest.mark.parametrize("DMatrixT", [xgb.DMatrix, xgb.QuantileDMatrix])
-    def test_arrow_table_with_custom_feature_names(self, DMatrixT):
+    def test_arrow_table_with_custom_feature_names(
+        self, DMatrixT: Type[xgb.DMatrix]
+    ) -> None:
         table = pa.table({"a": [1, 2], "b": [1.0, 2.0]})
         dm = DMatrixT(table)
         assert dm.feature_names == ["a", "b"]
@@ -73,7 +79,7 @@ class TestArrowTable:
         assert dm.feature_names == ["x", "y"]
         assert dm.feature_types == ["int", "float"]
 
-    def test_arrow_table_with_label(self):
+    def test_arrow_table_with_label(self) -> None:
         df = pd.DataFrame([[1, 2.0, 3.0], [2, 3.0, 4.0]], columns=["a", "b", "c"])
         table = pa.Table.from_pandas(df)
         label = np.array([0, 1])
@@ -83,7 +89,7 @@ class TestArrowTable:
         assert dm.num_col() == 3
         np.testing.assert_array_equal(dm.get_label(), np.array([0, 1]))
 
-    def test_arrow_table_from_np(self):
+    def test_arrow_table_from_np(self) -> None:
         coldata = np.array(
             [[1.0, 1.0, 0.0, 0.0], [2.0, 0.0, 1.0, 0.0], [3.0, 0.0, 0.0, 1.0]]
         )
@@ -94,7 +100,7 @@ class TestArrowTable:
         assert dm.num_col() == 3
 
     @pytest.mark.parametrize("DMatrixT", [xgb.DMatrix, xgb.QuantileDMatrix])
-    def test_arrow_train(self, DMatrixT):
+    def test_arrow_train(self, DMatrixT: Type[xgb.DMatrix]) -> None:
         import pandas as pd
 
         rows = 100
@@ -136,7 +142,7 @@ class TestArrowTable:
             )
 
     @pytest.mark.parametrize("DMatrixT", [xgb.DMatrix, xgb.QuantileDMatrix])
-    def test_arrow_unsupported_dtype(self, DMatrixT):
+    def test_arrow_unsupported_dtype(self, DMatrixT: Type[xgb.DMatrix]) -> None:
         table = pa.table({"a": [1.0, 2.0], "b": ["x", "y"], "c": [1, 2]})
         with pytest.raises(ValueError, match="Invalid columns:b: string$"):
             DMatrixT(table)
@@ -151,7 +157,7 @@ class TestArrowTable:
         ):
             DMatrixT(table, enable_categorical=True)
 
-    def test_arrow_survival(self):
+    def test_arrow_survival(self) -> None:
         data = os.path.join(tm.data_dir(__file__), "veterans_lung_cancer.csv")
         table = pc.read_csv(data)
         y_lower_bound = table["Survival_label_lower_bound"]
