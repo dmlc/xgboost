@@ -2,11 +2,11 @@
  * Copyright 2018-2026, XGBoost contributors
  * @brief Multiselection for GPU adapter and CSR windows.
  */
+#include <math.h>  // NOLINT
 #include <thrust/binary_search.h>
 #include <thrust/scan.h>
 
 #include <algorithm>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cub/block/block_scan.cuh>
@@ -888,7 +888,7 @@ void MultiSelectSparse(Context const* ctx, SparsePage const& page, Range1d windo
       PrepareWeights(ctx, info, hessian, page.base_rowid + rows.begin(), rows.Size(), &expanded);
   if (!weights.empty()) {
     CHECK(AllOf(ctx->CUDACtx()->CTP(), weights.data(), weights.data() + weights.size(),
-                [] XGBOOST_DEVICE(float w) { return w >= 0 && std::isfinite(w); }))
+                [] XGBOOST_DEVICE(float w) { return w >= 0 && ::isfinite(w); }))
         << "Sketch weights must be finite and non-negative.";
   }
   Window<Csr> input{staged.View(),  weights,      {},   data::IsValidFunctor{NAN},
