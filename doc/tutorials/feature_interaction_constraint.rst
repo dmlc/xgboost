@@ -144,33 +144,67 @@ first and second constraints (``[0, 1]``, ``[2, 3, 4]``).
 Enforcing Feature Interaction Constraints in XGBoost
 ****************************************************
 
-It is very simple to enforce feature interaction constraints in XGBoost.  Here we will
-give an example using Python, but the same general idea generalizes to other
-platforms.
+Feature interaction constraints can be specified when training in both Python and R.
+The examples below assume that the training data, parameters, and evaluation datasets
+have already been defined. In R, ``evallist`` is a named list of evaluation DMatrices.
 
 Suppose the following code fits your model without feature interaction constraints:
 
-.. code-block:: python
+.. tabs::
 
-  model_no_constraints = xgb.train(params, dtrain,
-                                   num_boost_round = 1000, evals = evallist,
-                                   early_stopping_rounds = 10)
+    .. code-tab:: py
+        :class: no-doctest
+
+        model_no_constraints = xgb.train(params, dtrain,
+                                         num_boost_round = 1000, evals = evallist,
+                                         early_stopping_rounds = 10)
+
+    .. code-tab:: r R
+        :class: no-doctest
+
+        library(xgboost)
+
+        model_no_constraints <- xgb.train(
+          params = params,
+          data = dtrain,
+          nrounds = 1000,
+          evals = evallist,
+          early_stopping_rounds = 10
+        )
 
 Then fitting with feature interaction constraints only requires adding a single
 parameter:
 
-.. code-block:: python
+.. tabs::
 
-  params_constrained = params.copy()
-  # Use nested list to define feature interaction constraints
-  params_constrained['interaction_constraints'] = '[[0, 2], [1, 3, 4], [5, 6]]'
-  # Features 0 and 2 are allowed to interact with each other but with no other feature
-  # Features 1, 3, 4 are allowed to interact with one another but with no other feature
-  # Features 5 and 6 are allowed to interact with each other but with no other feature
+    .. code-tab:: py
+        :class: no-doctest
 
-  model_with_constraints = xgb.train(params_constrained, dtrain,
-                                     num_boost_round = 1000, evals = evallist,
-                                     early_stopping_rounds = 10)
+        params_constrained = params.copy()
+        # Use nested list to define feature interaction constraints
+        params_constrained['interaction_constraints'] = '[[0, 2], [1, 3, 4], [5, 6]]'
+        # Features 0 and 2 are allowed to interact with each other but with no other feature
+        # Features 1, 3, 4 are allowed to interact with one another but with no other feature
+        # Features 5 and 6 are allowed to interact with each other but with no other feature
+
+        model_with_constraints = xgb.train(params_constrained, dtrain,
+                                           num_boost_round = 1000, evals = evallist,
+                                           early_stopping_rounds = 10)
+
+    .. code-tab:: r R
+        :class: no-doctest
+
+        params_constrained <- params
+        # Feature indices are zero-based in xgb.train().
+        params_constrained$interaction_constraints <- list(c(0, 2), c(1, 3, 4), c(5, 6))
+
+        model_with_constraints <- xgb.train(
+          params = params_constrained,
+          data = dtrain,
+          nrounds = 1000,
+          evals = evallist,
+          early_stopping_rounds = 10
+        )
 
 **************************
 Using feature name instead
