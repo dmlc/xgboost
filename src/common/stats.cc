@@ -64,7 +64,7 @@ void Mean(Context const* ctx, linalg::VectorView<float const> v, linalg::Vector<
 
 void SampleMean(Context const* ctx, linalg::Matrix<float> const& v, linalg::Vector<float>* out) {
   *out = linalg::Zeros<float>(ctx, std::max(v.Shape(1), decltype(v.Shape(1)){1}));
-  if (!ctx->IsCUDA()) {
+  if (!ctx->IsCUDA() && !ctx->IsSycl()) {
     auto h_v = v.HostView();
     CHECK(h_v.CContiguous());
     std::int64_t n_samples = v.Shape(0);
@@ -81,7 +81,11 @@ void SampleMean(Context const* ctx, linalg::Matrix<float> const& v, linalg::Vect
   } else {
     auto d_v = v.View(ctx->Device());
     auto d_out = out->View(ctx->Device());
-    cuda_impl::SampleMean(ctx, d_v, d_out);
+    if (ctx->IsCUDA()) {
+      cuda_impl::SampleMean(ctx, d_v, d_out);
+    } else {
+      sycl_impl::SampleMean(ctx, d_v, d_out);
+    }
   }
 }
 
@@ -89,7 +93,7 @@ void WeightedSampleMean(Context const* ctx, linalg::Matrix<float> const& v,
                         HostDeviceVector<float> const& w, linalg::Vector<float>* out) {
   *out = linalg::Zeros<float>(ctx, std::max(v.Shape(1), decltype(v.Shape(1)){1}));
   CHECK_EQ(v.Shape(0), w.Size());
-  if (!ctx->IsCUDA()) {
+  if (!ctx->IsCUDA() && !ctx->IsSycl()) {
     auto h_v = v.HostView();
     auto h_w = w.ConstHostSpan();
     auto sum_w = std::accumulate(h_w.data(), h_w.data() + h_w.size(), 0.0);
@@ -106,7 +110,11 @@ void WeightedSampleMean(Context const* ctx, linalg::Matrix<float> const& v,
     w.SetDevice(ctx->Device());
     auto d_w = w.ConstDeviceSpan();
     auto d_out = out->View(ctx->Device());
-    cuda_impl::WeightedSampleMean(ctx, d_v, d_w, d_out);
+    if (ctx->IsCUDA()) {
+      cuda_impl::WeightedSampleMean(ctx, d_v, d_w, d_out);
+    } else {
+      sycl_impl::WeightedSampleMean(ctx, d_v, d_w, d_out);
+    }
   }
 }
 }  // namespace xgboost::common
