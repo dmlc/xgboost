@@ -95,14 +95,19 @@ TEST(HistUtil, ScanWeightsPerColumn) {
   auto ctx = MakeCUDACtx(0);
   // Columns 0 and 2 need different scales. Column 1 has no entries.
   float constexpr kSmall = 0x1p-80f;
-  dh::device_vector<Entry> entries(std::vector<Entry>{{0, 2}, {2, 2}, {0, 1}, {2, 1}});
-  dh::device_vector<float> weights(std::vector<float>{2 * kSmall, 2, kSmall, 1});
-  dh::device_vector<std::size_t> ptr(std::vector<std::size_t>{0, 2, 2, 4});
+  dh::device_vector<Entry> entries(
+      std::vector<Entry>{{0, 2}, {2, 4}, {0, 1}, {2, 3}, {2, 0}, {2, 1}, {2, 2}});
+  dh::device_vector<float> weights(std::vector<float>{2 * kSmall, 2, kSmall, 1, 0, kSmall, kSmall});
+  dh::device_vector<std::size_t> ptr(std::vector<std::size_t>{0, 2, 2, 7});
   detail::SortByWeight(&ctx, dh::ToSpan(ptr), &weights, &entries);
   EXPECT_EQ(weights[0], kSmall);
   EXPECT_EQ(weights[1], 3 * kSmall);
-  EXPECT_EQ(weights[2], 1);
-  EXPECT_EQ(weights[3], 3);
+  // In the mixed-scale column, only a true zero should leave the prefix at zero.
+  EXPECT_EQ(weights[2], 0);
+  EXPECT_GT(weights[3], 0);
+  EXPECT_GT(weights[4], weights[3]);
+  EXPECT_EQ(weights[5], 1);
+  EXPECT_EQ(weights[6], 3);
 }
 
 TEST(HistUtil, RemoveDuplicatedCategories) {

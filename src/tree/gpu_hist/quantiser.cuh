@@ -5,6 +5,7 @@
 #include <type_traits>  // for is_trivially_copyable_v
 #include <vector>       // for vector
 
+#include "../../common/deterministic.cuh"   // for PreservePositiveMass
 #include "../../common/device_helpers.cuh"  // for ToSpan
 #include "../../common/device_vector.cuh"   // for device_vector, DeviceUVector
 #include "xgboost/base.h"                   // for GradientPairPrecise, GradientPairInt64
@@ -12,7 +13,6 @@
 #include "xgboost/linalg.h"                 // for VectorView, MatrixView
 
 namespace xgboost::tree {
-
 /**
  * @brief Per-target quantiser for converting gradients between floating-point and
  *        fixed-point representations.
@@ -30,10 +30,7 @@ class GradientQuantiser {
     auto grad = static_cast<GradientPairInt64::ValueT>(gpair.GetGrad() * to_fixed_point_.GetGrad());
     auto hess = static_cast<GradientPairInt64::ValueT>(gpair.GetHess() * to_fixed_point_.GetHess());
     // Preserve positive curvature through fixed-point truncation.
-    if (gpair.GetHess() > 0.0 && hess == 0) {
-      hess = 1;
-    }
-    return {grad, hess};
+    return {grad, common::PreservePositiveMass(gpair.GetHess(), hess)};
   }
 
  public:
@@ -49,7 +46,7 @@ class GradientQuantiser {
     return this->ToFixedPointImpl(gpair);
   }
   [[nodiscard]] XGBOOST_DEVICE GradientPairPrecise
-  ToFloatingPoint(const GradientPairInt64& gpair) const {
+  ToFloatingPoint(GradientPairInt64 const& gpair) const {
     auto g = gpair.GetQuantisedGrad() * to_floating_point_.GetGrad();
     auto h = gpair.GetQuantisedHess() * to_floating_point_.GetHess();
     return {g, h};
@@ -65,7 +62,7 @@ class GradientQuantiser {
  */
 template <std::size_t kTargets = common::dynamic_extent>
 struct QuantizedGradientSum {
-  GradientPairInt64 const *values;
+  GradientPairInt64 const* values;
   common::Span<GradientQuantiser const, kTargets> roundings;
 
   [[nodiscard]] XGBOOST_DEVICE std::size_t Size() const {

@@ -21,7 +21,7 @@
 #include "categorical.h"
 #include "cuda_compat.cuh"    // for CUDA compatibility
 #include "cuda_context.cuh"   // for CUDAContext
-#include "deterministic.cuh"  // for FloatQuantiser
+#include "deterministic.cuh"  // for FloatQuantiser, PreservePositiveMass
 #include "device_helpers.cuh"
 #include "hist_util.cuh"
 #include "hist_util.h"
@@ -75,8 +75,11 @@ void QuantisedInclusiveSumByKey(Context const* ctx, KeyIt keys, Span<std::size_t
   });
 
   // Convert on read and write so the fixed-point sums need no separate weight buffer.
-  auto in = dh::MakeIndexTransformIter(
-      [=] XGBOOST_DEVICE(std::size_t i) { return d_quant[keys[i]].ToFixedPoint(weights[i]); });
+  auto in = dh::MakeIndexTransformIter([=] XGBOOST_DEVICE(std::size_t i) {
+    auto w = weights[i];
+    // Keep positive weights below the column's resolution visible to rank queries.
+    return PreservePositiveMass(w, d_quant[keys[i]].ToFixedPoint(w));
+  });
   auto out = dh::make_tabulate_output_iterator(WriteWeight<KeyIt>{keys, d_quant, weights});
   thrust::inclusive_scan_by_key(ctx->CUDACtx()->CTP(), keys, keys + weights.size(), in, out);
 }
