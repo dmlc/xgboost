@@ -7,6 +7,7 @@
 #define XGBOOST_PREDICTOR_ARRAY_TREE_LAYOUT_H_
 
 #include <array>
+#include <cstdint>
 #include <limits>
 #include <type_traits>  // for conditional_t
 
@@ -181,8 +182,18 @@ class ArrayTreeLayout {
         bst_feature_t const split = split_index[node];
         auto const fvalue = feats[i].GetFvalue(split);
         if constexpr (any_missing) {
-          bool const go_left =
-              common::CheckNAN(fvalue) ? default_left_[node] : GetDecision(fvalue, node);
+          bool go_left;
+          if constexpr (has_categorical) {
+            go_left = common::CheckNAN(fvalue) ? static_cast<bool>(default_left_[node])
+                                               : GetDecision(fvalue, node);
+          } else {
+            // NaN compares false against any threshold (including quiet_NaN on padded leaves),
+            // so combining the predicates avoids a data-dependent branch per row and level.
+            std::uint8_t const is_less = fvalue < split_cond_[node];
+            std::uint8_t const is_nan = common::CheckNAN(fvalue);
+            std::uint8_t const default_left = static_cast<bool>(default_left_[node]);
+            go_left = (is_less | (is_nan & default_left)) != 0;
+          }
           p_nidx[i] = 2 * idx + !go_left;
         } else {
           p_nidx[i] = 2 * idx + !GetDecision(fvalue, node);
