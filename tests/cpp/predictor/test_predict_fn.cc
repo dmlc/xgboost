@@ -15,10 +15,13 @@ namespace {
 struct SplitView {
   bool default_left;
   float split_cond{0.5f};
+  bst_node_t left_child{1};
+  bst_node_t right_child{2};
 
-  bst_node_t LeftChild(bst_node_t) const { return 1; }
+  bst_node_t LeftChild(bst_node_t) const { return left_child; }
+  bst_node_t RightChild(bst_node_t) const { return right_child; }
   bool DefaultLeft(bst_node_t) const { return default_left; }
-  bst_node_t DefaultChild(bst_node_t) const { return default_left ? 1 : 2; }
+  bst_node_t DefaultChild(bst_node_t) const { return default_left ? left_child : right_child; }
   float SplitCond(bst_node_t) const { return split_cond; }
 };
 
@@ -57,6 +60,15 @@ TEST(PredictFn, NumericalMissingValue) {
         EXPECT_EQ((GetNextNode<true, false>(tree, 0, value, cats)), expected);
       }
     }
+  }
+  // Reused/non-consecutive child IDs (e.g., LIFO node reuse after CollapseToLeaf + Expand).
+  for (bool default_left : {false, true}) {
+    SplitView tree{default_left, 0.5f, 2, 1};
+    for (auto value : NaNValues()) {
+      EXPECT_EQ((GetNextNode<true, false>(tree, 0, value, cats)), tree.DefaultChild(0));
+    }
+    EXPECT_EQ((GetNextNode<true, false>(tree, 0, 0.0f, cats)), 2);
+    EXPECT_EQ((GetNextNode<true, false>(tree, 0, 1.0f, cats)), 1);
   }
 }
 

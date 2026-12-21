@@ -44,7 +44,9 @@ XGBOOST_DEVICE bst_node_t GetNextNode(TreeView const &tree, const bst_node_t nid
     std::uint8_t const is_nan = common::CheckNAN(fvalue);
     std::uint8_t const default_left = tree.DefaultLeft(nid);
     bool const go_left = (is_less | (is_nan & default_left)) != 0;
-    return tree.LeftChild(nid) + !go_left;
+    bst_node_t const left = tree.LeftChild(nid);
+    bst_node_t const right = tree.RightChild(nid);
+    return go_left ? left : right;
   }
   if constexpr (has_missing) {
     if (common::CheckNAN(fvalue)) {
