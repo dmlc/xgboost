@@ -317,12 +317,12 @@ struct WQSummary {
         auto rank = static_cast<double>(i) * total / static_cast<double>(max_bin);
         auto rank2 = static_cast<double>(2.0) * rank;
         while (query_cursor < n_entries - 2 &&
-               rank2 >= static_cast<double>(this->data_[query_cursor + 1].rmin +
-                                            this->data_[query_cursor + 1].rmax)) {
+               rank2 >= static_cast<double>(this->data_[query_cursor + 1].rmin) +
+                            this->data_[query_cursor + 1].rmax) {
           ++query_cursor;
         }
-        auto const &queried = rank2 < static_cast<double>(this->data_[query_cursor].RMinNext() +
-                                                          this->data_[query_cursor + 1].RMaxPrev())
+        auto const &queried = rank2 < static_cast<double>(this->data_[query_cursor].RMinNext()) +
+                                          this->data_[query_cursor + 1].RMaxPrev()
                                   ? this->data_[query_cursor]
                                   : this->data_[query_cursor + 1];
         auto cpt = queried.value;

@@ -4,11 +4,14 @@
 #include <gtest/gtest.h>
 #include <thrust/fill.h>
 
+#include <algorithm>
+
 #include "../../../src/collective/allreduce.h"
-#include "../../../src/common/hist_util.cuh"
 #include "../../../src/common/quantile.cuh"
+#include "../../../src/common/quantile_select.cuh"
 #include "../collective/test_worker.h"  // for TestDistributedGlobal
 #include "../helpers.h"
+#include "test_hist_util.h"
 #include "test_quantile.h"
 
 namespace xgboost {
@@ -38,40 +41,33 @@ struct HostSketchView {
   std::vector<bst_idx_t> columns_ptr;
 };
 
-struct DeviceEntryBatch {
-  dh::device_vector<Entry> entries;
-  dh::device_vector<size_t> columns_ptr;
-  dh::device_vector<float> weights_scan;
+struct DeviceSummary {
+  dh::device_vector<common::SketchEntry> entries;
+  dh::device_vector<bst_idx_t> columns_ptr;
   std::size_t rows;
 };
 
-auto MakeEntryBatch(std::vector<std::vector<float>> const& columns,
-                    std::vector<std::vector<float>> const* weights = nullptr) -> DeviceEntryBatch {
-  std::vector<Entry> h_entries;
-  std::vector<size_t> h_columns_ptr;
-  std::vector<float> h_weights_scan;
-  h_columns_ptr.emplace_back(0);
-  for (bst_feature_t c = 0; c < columns.size(); ++c) {
-    float prefix_sum = 0.0f;
-    for (auto value : columns[c]) {
-      h_entries.emplace_back(c, value);
+auto MakeDeviceSummary(std::vector<std::vector<float>> const& columns,
+                       std::vector<std::vector<float>> const* weights = nullptr) -> DeviceSummary {
+  std::vector<common::SketchEntry> entries;
+  std::vector<bst_idx_t> ptr{0};
+  for (std::size_t c = 0; c < columns.size(); ++c) {
+    std::vector<std::pair<float, float>> items;
+    for (std::size_t i = 0; i < columns[c].size(); ++i) {
+      items.emplace_back(columns[c][i], weights ? (*weights)[c][i] : 1.0f);
     }
-    if (weights) {
-      CHECK_EQ(columns[c].size(), (*weights)[c].size());
-      for (auto w : (*weights)[c]) {
-        prefix_sum += w;
-        h_weights_scan.emplace_back(prefix_sum);
-      }
-    }
-    h_columns_ptr.emplace_back(h_entries.size());
+    auto summary = MakeHostSummary(items);
+    auto column = summary.Entries();
+    entries.insert(entries.end(), column.begin(), column.end());
+    ptr.push_back(entries.size());
   }
-  return {dh::device_vector<Entry>{h_entries}, dh::device_vector<size_t>{h_columns_ptr},
-          dh::device_vector<float>{h_weights_scan}, columns.empty() ? 0 : columns.front().size()};
+  return {dh::device_vector<common::SketchEntry>{entries}, dh::device_vector<bst_idx_t>{ptr},
+          columns.empty() ? 0 : columns.front().size()};
 }
 
 auto MakeSyntheticBatch(std::size_t rows, bst_feature_t cols, std::int32_t seed = 0,
                         bool weighted = false, bool with_duplicates = true,
-                        std::size_t batch_idx = 0) -> DeviceEntryBatch {
+                        std::size_t batch_idx = 0) -> DeviceSummary {
   std::vector<std::vector<float>> columns(cols);
   std::vector<std::vector<float>> weights(cols);
   for (bst_feature_t c = 0; c < cols; ++c) {
@@ -92,7 +88,7 @@ auto MakeSyntheticBatch(std::size_t rows, bst_feature_t cols, std::int32_t seed 
       }
     }
   }
-  return weighted ? MakeEntryBatch(columns, &weights) : MakeEntryBatch(columns);
+  return weighted ? MakeDeviceSummary(columns, &weights) : MakeDeviceSummary(columns);
 }
 
 auto CopySketchToHost(xgboost::common::Span<common::SketchEntry const> data,
@@ -262,16 +258,204 @@ TEST(GPUQuantileProperty, RowSplit) {
   }
 }
 
+TEST(GPUQuantile, WeightedMultiSelect) {
+  auto ctx = MakeCUDACtx(0);
+  // Exercise all three root widths, including scans across multiple groups of 256 bins.
+  for (auto [rows, bins] :
+       {std::pair<std::size_t, int>{128, 4}, {512, 4}, {2048, 4}, {8192, 64}, {65536, 512}}) {
+    SCOPED_TRACE(rows);
+    MetaInfo info;
+    auto& weights = info.weights_.HostVector();
+    weights.resize(rows, 1.0f);
+    std::fill_n(weights.begin(), rows / 2, 0.0f);
+    std::vector<float> data(rows * 2);
+    for (std::size_t i = 0; i < rows; ++i) {
+      data[2 * i] = i;
+      data[2 * i + 1] = i == 1 ? 1.0f : 2.0f * (i % 2);
+    }
+    thrust::device_vector<float> x(data);
+    auto adapter = AdapterFromData(x, rows, 2);
+    SketchContainer sketch(HostDeviceVector<FeatureType>{}, bins, 2, ctx.Device());
+    AdapterDeviceSketch(&ctx, adapter.Value(), bins, info, NAN, &sketch);
+    auto h = CopySketchToHost(sketch.Data(), sketch.ColumnsPtr());
+
+    // Only the upper half contributes to interior ranks. Both endpoints survive.
+    auto slots = SketchSummaryBudget(bins, rows);
+    ASSERT_EQ(h.columns_ptr, (std::vector<bst_idx_t>{0, slots, slots + 3}));
+    EXPECT_EQ(h.data.front().value, 0);
+    EXPECT_EQ(h.data[slots - 1].value, rows - 1);
+    for (std::size_t j = 1; j < slots - 1; ++j) {
+      auto rank = j * (rows / 2) / (slots - 1);
+      EXPECT_EQ(h.data[j].value, rows / 2 + rank);
+      EXPECT_EQ(h.data[j].rmin, rank);
+    }
+    // The second column has only three values. Keep the single zero-weight 1.
+    EXPECT_EQ(h.data[slots + 1].value, 1);
+    EXPECT_EQ(h.data[slots + 1].wmin, 0);
+  }
+}
+
+TEST(GPUQuantile, MultiSelectMatchesMergedWindows) {
+  auto ctx = MakeCUDACtx(0);
+  // Each half fits exactly. Only the combined summary needs pruning.
+  constexpr int kRows = 16, kBins = 4;
+  std::vector<float> values(kRows);
+  std::iota(values.begin(), values.end(), 0.0f);
+  thrust::device_vector<float> x(values);
+  auto adapter = AdapterFromData(x, kRows, 1);
+  MetaInfo info;
+  info.weights_.HostVector().assign(kRows, 1.0f);
+  info.weights_.HostVector().front() = 5.0f;
+  auto cuts = [&](std::size_t window) {
+    SketchContainer sketch(HostDeviceVector<FeatureType>{}, kBins, 1, ctx.Device());
+    for (std::size_t i = 0; i < kRows; i += window) {
+      detail::MultiSelect(&ctx, adapter.Value(), {i, i + window}, NAN, info, kBins, &sketch);
+    }
+    return sketch.MakeCuts(&ctx);
+  };
+  auto direct = cuts(kRows);
+  auto merged = cuts(kRows / 2);
+  EXPECT_EQ(merged.Values(), direct.Values());
+}
+
+TEST(GPUQuantile, MultiSelectDuplicateRanks) {
+  auto ctx = MakeCUDACtx(0);
+  constexpr int kBins = 8;
+  for (int rows : {128, 1024, 8192}) {
+    SCOPED_TRACE(rows);
+    // Every value occurs twice. Several ranks land on the same pair of signed zeros.
+    MetaInfo info;
+    std::vector<float> data(rows);
+    auto& weights = info.weights_.HostVector();
+    weights.resize(rows);
+    std::vector<std::pair<float, float>> sorted;
+    for (int i = 0; i < rows; ++i) {
+      float value = i % (rows / 2) - rows / 4;
+      if (value == 0 && i >= rows / 2) {
+        value = -0.0f;
+      }
+      data[i] = value;
+      weights[i] = value == 0 ? rows : 1 + i % 3;
+      sorted.emplace_back(value, weights[i]);
+    }
+    thrust::device_vector<float> x(data);
+    auto adapter = AdapterFromData(x, rows, 1);
+    SketchContainer sketch{HostDeviceVector<FeatureType>{}, kBins, 1, ctx.Device()};
+    AdapterDeviceSketch(&ctx, adapter.Value(), kBins, info, NAN, &sketch);
+    auto result = CopySketchToHost(sketch.Data(), sketch.ColumnsPtr());
+
+    // Query a full sorted summary, keeping each selected run only once.
+    std::sort(sorted.begin(), sorted.end());
+    auto summary = MakeHostSummary(sorted);
+    auto entries = summary.Entries();
+    auto slots = SketchSummaryBudget(kBins, rows);
+    std::vector<SketchEntry> expected{entries.front()};
+    for (std::size_t j = 1; j + 1 < slots; ++j) {
+      double rank = j * static_cast<double>(entries.back().rmax) / (slots - 1);
+      auto it = std::find_if(entries.begin(), entries.end(),
+                             [=](auto const& e) { return e.rmax > rank; });
+      ASSERT_NE(it, entries.end());
+      if (it->value != expected.back().value) {
+        expected.push_back(*it);
+      }
+    }
+    if (expected.back().value != entries.back().value) {
+      expected.push_back(entries.back());
+    }
+    ASSERT_EQ(result.data.size(), expected.size());
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+      EXPECT_EQ(result.data[i].value, expected[i].value);
+      EXPECT_EQ(result.data[i].rmin, expected[i].rmin);
+      EXPECT_EQ(result.data[i].rmax, expected[i].rmax);
+      EXPECT_EQ(result.data[i].wmin, expected[i].wmin);
+    }
+  }
+}
+
+TEST(GPUQuantile, MultiSelectPackedColumns) {
+  auto ctx = MakeCUDACtx(0);
+  // Interleave empty, short, and full columns with different summary budgets.
+  constexpr int kRows = 1500;
+  std::vector<int> counts{1025, 3, 129, 0, kRows, 1, 128, 1024};
+  std::vector<float> data(kRows * counts.size(), NAN);
+  for (std::size_t col = 0; col < counts.size(); ++col) {
+    for (int i = 0; i < counts[col]; ++i) {
+      data[i * counts.size() + col] = col * kRows + i;
+    }
+  }
+  auto m = GetDMatrixFromData(data, kRows, counts.size());
+  for (auto bins : {16, kRows}) {
+    ValidateCuts(DeviceSketch(&ctx, m.get(), bins), m.get(), bins);
+  }
+}
+
+TEST(GPUQuantile, MultiSelectSparseWindow) {
+  auto ctx = MakeCUDACtx(0);
+  SparsePage page;
+  page.SetBaseRowId(2);
+  page.offset.HostVector() = {0, 2, 2, 4, 6, 8};
+  page.data.HostVector() = {{0, 99}, {2, 1}, {1, 5}, {2, 2}, {0, 3}, {1, 5}, {0, 4}, {3, 99}};
+  // Exclude both 99s. Column 2 needs its own scale to retain its small weights.
+  constexpr float kSmall = 0x1p-80f;
+  MetaInfo info;
+  info.num_col_ = 4;
+  info.num_row_ = 7;
+  info.weights_.HostVector() = {7, 7, kSmall, 7, 2 * kSmall, 1, 2};
+  auto check_window = [&] {
+    SketchContainer sketch(HostDeviceVector<FeatureType>{}, 16, 4, ctx.Device());
+    detail::MultiSelectSparse(&ctx, page, {1, 7}, info, {}, 16, &sketch);
+    auto h = CopySketchToHost(sketch.Data(), sketch.ColumnsPtr());
+    ASSERT_EQ(h.columns_ptr, (std::vector<bst_idx_t>{0, 2, 3, 5, 5}));
+    EXPECT_EQ(h.data[1].rmax, 3);
+    EXPECT_EQ(h.data[4].rmax, 3 * kSmall);
+  };
+  // Row offsets and entries can be resident independently.
+  check_window();
+  page.offset.SetDevice(ctx.Device());
+  page.offset.ConstDevicePointer();
+  check_window();
+  page.data.SetDevice(ctx.Device());
+  page.data.ConstDevicePointer();
+  check_window();
+}
+
+TEST(GPUQuantile, MultiSelectWeightOverflow) {
+  auto ctx = MakeCUDACtx(0);
+  thrust::device_vector<float> x(std::vector<float>{1, 2});
+  auto adapter = AdapterFromData(x, 2, 1);
+  MetaInfo info;
+  info.weights_.HostVector().assign(2, std::numeric_limits<float>::max());
+  SketchContainer sketch(HostDeviceVector<FeatureType>{}, 2, 1, ctx.Device());
+  auto push = [&](std::size_t n) {
+    detail::MultiSelect(&ctx, adapter.Value(), {0, n}, NAN, info, 2, &sketch);
+  };
+  // Check overflow both within one window and when merging two valid windows.
+  EXPECT_THAT([&] { push(2); }, GMockThrow("Sum of sketch weights"));
+  push(1);
+  EXPECT_THAT([&] { push(1); }, GMockThrow("Sum of sketch weights"));
+
+  auto m = GetDMatrixFromData({1, 2}, 2, 1);
+  m->Info().weights_.HostVector() = info.weights_.ConstHostVector();
+  EXPECT_THAT([&] { DeviceSketch(&ctx, m.get(), 2); }, GMockThrow("Sum of sketch weights"));
+  dh::device_vector<float> hess(std::vector<float>{-1.0f, 1.0f});
+  auto weighted = [&] {
+    return DeviceSketchWithHessian(&ctx, m.get(), 2, dh::ToSpan(hess));
+  };
+  EXPECT_EQ(weighted().Values().size(), 2);  // Negative Hessians clip to zero.
+  hess[1] = 2.0f;
+  EXPECT_THAT(weighted, GMockThrow("Sketch weights must be finite"));
+}
+
 TEST(GPUQuantile, EmptyPush) {
   auto ctx = MakeCUDACtx(0);
   constexpr size_t kCols = 100, kBins = 256;
   HostDeviceVector<FeatureType> ft;
   SketchContainer sketch(ft, kBins, kCols, ctx.Device());
-  dh::caching_device_vector<Entry> entries;
+  dh::caching_device_vector<SketchEntry> entries;
   dh::device_vector<bst_idx_t> cuts_ptr(kCols + 1);
   thrust::fill(cuts_ptr.begin(), cuts_ptr.end(), 0);
   // Push empty
-  sketch.Push(&ctx, dh::ToSpan(entries), dh::ToSpan(cuts_ptr), 0);
+  sketch.PushSummary(&ctx, dh::ToSpan(entries), dh::ToSpan(cuts_ptr), 0);
   ASSERT_EQ(sketch.Data().size(), 0);
 }
 
@@ -282,7 +466,7 @@ TEST(GPUQuantile, Prune) {
     HostDeviceVector<FeatureType> ft;
     SketchContainer sketch(ft, n_bins, kCols, ctx.Device());
     auto batch = MakeSyntheticBatch(kRows, kCols, 0, false, true, 0);
-    sketch.Push(&ctx, dh::ToSpan(batch.entries), dh::ToSpan(batch.columns_ptr), kRows, {});
+    sketch.PushSummary(&ctx, dh::ToSpan(batch.entries), dh::ToSpan(batch.columns_ptr), kRows);
 
     sketch.Prune(&ctx, n_bins);
     ASSERT_LE(sketch.Data().size(), static_cast<std::size_t>(n_bins) * kCols);
@@ -298,7 +482,7 @@ TEST(GPUQuantile, MergeEmpty) {
   HostDeviceVector<FeatureType> ft;
   SketchContainer sketch_0(ft, n_bins, kCols, ctx.Device());
   auto batch = MakeSyntheticBatch(kRows, kCols, 0, false, false);
-  sketch_0.Push(&ctx, dh::ToSpan(batch.entries), dh::ToSpan(batch.columns_ptr), batch.rows, {});
+  sketch_0.PushSummary(&ctx, dh::ToSpan(batch.entries), dh::ToSpan(batch.columns_ptr), batch.rows);
 
   auto before = CopySketchToHost(sketch_0.Data(), sketch_0.ColumnsPtr());
   thrust::device_vector<size_t> columns_ptr(kCols + 1);
@@ -325,18 +509,18 @@ TEST(GPUQuantile, MergeBasic) {
     SketchContainer sketch_0(ft, n_bins, kCols, ctx.Device());
     auto unweighted_0 = MakeSyntheticBatch(kRows, kCols, 7, false, false, 0);
     auto weighted_0 = MakeSyntheticBatch(kRows, kCols, 11, true, false, 1);
-    sketch_0.Push(&ctx, dh::ToSpan(unweighted_0.entries), dh::ToSpan(unweighted_0.columns_ptr),
-                  unweighted_0.rows, dh::ToSpan(unweighted_0.weights_scan));
-    sketch_0.Push(&ctx, dh::ToSpan(weighted_0.entries), dh::ToSpan(weighted_0.columns_ptr),
-                  weighted_0.rows, dh::ToSpan(weighted_0.weights_scan));
+    sketch_0.PushSummary(&ctx, dh::ToSpan(unweighted_0.entries),
+                         dh::ToSpan(unweighted_0.columns_ptr), unweighted_0.rows);
+    sketch_0.PushSummary(&ctx, dh::ToSpan(weighted_0.entries), dh::ToSpan(weighted_0.columns_ptr),
+                         weighted_0.rows);
 
     SketchContainer sketch_1(ft, n_bins, kCols, ctx.Device());
     auto unweighted_1 = MakeSyntheticBatch(kRows, kCols, 13, false, false, 2);
     auto weighted_1 = MakeSyntheticBatch(kRows, kCols, 17, true, false, 3);
-    sketch_1.Push(&ctx, dh::ToSpan(unweighted_1.entries), dh::ToSpan(unweighted_1.columns_ptr),
-                  unweighted_1.rows, dh::ToSpan(unweighted_1.weights_scan));
-    sketch_1.Push(&ctx, dh::ToSpan(weighted_1.entries), dh::ToSpan(weighted_1.columns_ptr),
-                  weighted_1.rows, dh::ToSpan(weighted_1.weights_scan));
+    sketch_1.PushSummary(&ctx, dh::ToSpan(unweighted_1.entries),
+                         dh::ToSpan(unweighted_1.columns_ptr), unweighted_1.rows);
+    sketch_1.PushSummary(&ctx, dh::ToSpan(weighted_1.entries), dh::ToSpan(weighted_1.columns_ptr),
+                         weighted_1.rows);
 
     size_t size_before_merge = sketch_0.Data().size();
     size_t rhs_size = sketch_1.Data().size();
@@ -381,14 +565,14 @@ TEST(GPUQuantile, MergeDuplicated) {
     HostDeviceVector<FeatureType> ft;
     SketchContainer sketch_0(ft, n_bins, kCols, ctx.Device());
     auto batch_0 = MakeSyntheticBatch(kRows, kCols, 0, false, false);
-    sketch_0.Push(&ctx, dh::ToSpan(batch_0.entries), dh::ToSpan(batch_0.columns_ptr), batch_0.rows,
-                  {});
+    sketch_0.PushSummary(&ctx, dh::ToSpan(batch_0.entries), dh::ToSpan(batch_0.columns_ptr),
+                         batch_0.rows);
 
     size_t f_rows = kRows * frac;
     SketchContainer sketch_1(ft, n_bins, kCols, ctx.Device());
     auto batch_1 = MakeSyntheticBatch(f_rows, kCols, 0, false, true);
-    sketch_1.Push(&ctx, dh::ToSpan(batch_1.entries), dh::ToSpan(batch_1.columns_ptr), batch_1.rows,
-                  {});
+    sketch_1.PushSummary(&ctx, dh::ToSpan(batch_1.entries), dh::ToSpan(batch_1.columns_ptr),
+                         batch_1.rows);
 
     size_t size_before_merge = sketch_0.Data().size();
     size_t rhs_size = sketch_1.Data().size();
@@ -409,13 +593,13 @@ TEST(GPUQuantile, MergeCategorical) {
   SketchContainer sketch_0(ft, n_bins, kCols, ctx.Device());
   SketchContainer sketch_1(ft, n_bins, kCols, ctx.Device());
 
-  auto batch_0 = MakeEntryBatch({{0.0f, 0.0f, 1.0f, 2.0f, 2.0f}, {0.1f, 0.2f, 0.4f}});
-  auto batch_1 = MakeEntryBatch({{1.0f, 1.0f, 2.0f, 3.0f, 3.0f}, {0.15f, 0.25f, 0.5f}});
+  auto batch_0 = MakeDeviceSummary({{0.0f, 0.0f, 1.0f, 2.0f, 2.0f}, {0.1f, 0.2f, 0.4f}});
+  auto batch_1 = MakeDeviceSummary({{1.0f, 1.0f, 2.0f, 3.0f, 3.0f}, {0.15f, 0.25f, 0.5f}});
 
-  sketch_0.Push(&ctx, dh::ToSpan(batch_0.entries), dh::ToSpan(batch_0.columns_ptr), batch_0.rows,
-                {});
-  sketch_1.Push(&ctx, dh::ToSpan(batch_1.entries), dh::ToSpan(batch_1.columns_ptr), batch_1.rows,
-                {});
+  sketch_0.PushSummary(&ctx, dh::ToSpan(batch_0.entries), dh::ToSpan(batch_0.columns_ptr),
+                       batch_0.rows);
+  sketch_1.PushSummary(&ctx, dh::ToSpan(batch_1.entries), dh::ToSpan(batch_1.columns_ptr),
+                       batch_1.rows);
 
   sketch_0.Merge(&ctx, sketch_1.ColumnsPtr(), sketch_1.Data());
   auto h_sketch = CopySketchToHost(sketch_0.Data(), sketch_0.ColumnsPtr());
@@ -439,9 +623,9 @@ TEST(GPUQuantile, MergeSameValue) {
   SketchContainer sketch_0(ft, n_bins, kCols, ctx.Device());
   SketchContainer sketch_1(ft, n_bins, kCols, ctx.Device());
 
-  auto batch = MakeEntryBatch({{0.5f}});
-  sketch_0.Push(&ctx, dh::ToSpan(batch.entries), dh::ToSpan(batch.columns_ptr), batch.rows, {});
-  sketch_1.Push(&ctx, dh::ToSpan(batch.entries), dh::ToSpan(batch.columns_ptr), batch.rows, {});
+  auto batch = MakeDeviceSummary({{0.5f}});
+  sketch_0.PushSummary(&ctx, dh::ToSpan(batch.entries), dh::ToSpan(batch.columns_ptr), batch.rows);
+  sketch_1.PushSummary(&ctx, dh::ToSpan(batch.entries), dh::ToSpan(batch.columns_ptr), batch.rows);
 
   sketch_0.Merge(&ctx, sketch_1.ColumnsPtr(), sketch_1.Data());
 
@@ -506,8 +690,8 @@ void TestSameOnAllWorkers() {
       HostDeviceVector<FeatureType> ft({}, device);
       SketchContainer sketch_distributed(ft, n_bins, kCols, device);
       auto batch = MakeSyntheticBatch(kRows, kCols, rank + 29, weighted, false, rank);
-      sketch_distributed.Push(&ctx, dh::ToSpan(batch.entries), dh::ToSpan(batch.columns_ptr),
-                              batch.rows, dh::ToSpan(batch.weights_scan));
+      sketch_distributed.PushSummary(&ctx, dh::ToSpan(batch.entries), dh::ToSpan(batch.columns_ptr),
+                                     batch.rows);
       sketch_distributed.AllReduce(&ctx);
       auto h_sketch = CopySketchToHost(sketch_distributed.Data(), sketch_distributed.ColumnsPtr());
       ValidateSketchInvariants(h_sketch, true);
@@ -530,9 +714,10 @@ TEST(GPUQuantile, Push) {
   {
     HostDeviceVector<FeatureType> ft;
     SketchContainer sketch(ft, 128, 1, ctx.Device());
-    auto batch = MakeEntryBatch({{0.3f, 0.3f, 0.3f, 0.3f, 0.5f, 0.5f, 0.5f, 0.5f}});
-    sketch.Push(&ctx, dh::ToSpan(batch.entries), dh::ToSpan(batch.columns_ptr), batch.rows,
-                dh::ToSpan(batch.weights_scan));
+    thrust::device_vector<float> x(
+        std::vector<float>{0.3f, 0.3f, 0.3f, 0.3f, 0.5f, 0.5f, 0.5f, 0.5f});
+    auto adapter = AdapterFromData(x, x.size(), 1);
+    AdapterDeviceSketch(&ctx, adapter.Value(), 128, MetaInfo{}, NAN, &sketch);
 
     auto h_sketch = CopySketchToHost(sketch.Data(), sketch.ColumnsPtr());
     ValidateSketchInvariants(h_sketch);
@@ -557,8 +742,8 @@ TEST(GPUQuantile, Push) {
     SketchContainer sketch(ft, n_bins, kCols, ctx.Device());
     for (size_t batch_idx = 0; batch_idx < kBatches; ++batch_idx) {
       auto batch = MakeSyntheticBatch(kRows, kCols, 0, false, true, batch_idx);
-      sketch.Push(&ctx, dh::ToSpan(batch.entries), dh::ToSpan(batch.columns_ptr), batch.rows,
-                  dh::ToSpan(batch.weights_scan));
+      sketch.PushSummary(&ctx, dh::ToSpan(batch.entries), dh::ToSpan(batch.columns_ptr),
+                         batch.rows);
       auto rows_seen = kRows * (batch_idx + 1);
       ASSERT_LE(sketch.Data().size(), ExpectedSketchEntriesPerFeature(n_bins, rows_seen) * kCols);
     }

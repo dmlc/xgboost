@@ -6,9 +6,9 @@
 #include <variant>  // for visit
 #include <vector>   // for vector
 
-#include "../common/hist_util.cuh"
-#include "../common/hist_util.h"  // for HistogramCuts
-#include "batch_utils.h"          // for CheckEmpty, RegenGHist, CachePageRatio
+#include "../common/hist_util.h"          // for HistogramCuts
+#include "../common/quantile_select.cuh"  // for DeviceSketch, DeviceSketchWithHessian
+#include "batch_utils.h"                  // for CheckEmpty, RegenGHist, CachePageRatio
 #include "ellpack_page.cuh"
 #include "sparse_page_dmatrix.h"
 #include "xgboost/context.h"  // for Context

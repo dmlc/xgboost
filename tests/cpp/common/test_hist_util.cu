@@ -1,38 +1,31 @@
 /**
- * Copyright 2019-2025, XGBoost Contributors
+ * Copyright 2019-2026, XGBoost Contributors
  */
 #include <gtest/gtest.h>
 #include <thrust/device_vector.h>
 #include <xgboost/base.h>  // for bst_bin_t
 #include <xgboost/data.h>
 
-#include <algorithm>  // for transform
+#include <algorithm>  // for shuffle
 #include <array>
-#include <cmath>    // for floor
 #include <cstddef>  // for size_t
 #include <limits>   // for numeric_limits
+#include <numeric>  // for partial_sum
+#include <random>   // for mt19937
 #include <vector>   // for vector
 
 #include "../../../include/xgboost/logging.h"
 #include "../../../src/common/cuda_compat.cuh"  // for CUDA compatibility
 #include "../../../src/common/cuda_context.cuh"
-#include "../../../src/common/cuda_rt_utils.h"  // for SetDevice
 #include "../../../src/common/device_helpers.cuh"
-#include "../../../src/common/hist_util.cuh"
 #include "../../../src/common/hist_util.h"
+#include "../../../src/common/quantile_select.cuh"
 #include "../data/test_array_interface.h"
 #include "../filesystem.h"  // for TemporaryDirectory
 #include "../helpers.h"
 #include "test_hist_util.h"
 
 namespace xgboost::common {
-
-template <typename Batch>
-struct GetBatchElementOp {
-  Batch batch;
-
-  __device__ data::COOTuple operator()(std::size_t idx) const { return batch.GetElement(idx); }
-};
 
 TEST(HistUtil, DeviceSketchPeakMemory) {
   auto ctx = MakeCUDACtx(0);
@@ -71,77 +64,22 @@ TEST(HistUtil, DeviceSketchWeightsPeakMemory) {
 
 TEST(HistUtil, DeviceSketchDeterminism) {
   auto ctx = MakeCUDACtx(0);
-  int num_rows = 500;
+  // Exercise multiple histogram blocks per feature.
+  int num_rows = 1 << 18;
   int num_columns = 5;
   int num_bins = 256;
   auto x = GenerateRandom(num_rows, num_columns);
   auto dmat = GetDMatrixFromData(x, num_rows, num_columns);
-  auto reference_sketch = DeviceSketch(&ctx, dmat.get(), num_bins);
-  size_t constexpr kRounds{100};
-  for (size_t r = 0; r < kRounds; ++r) {
-    auto new_sketch = DeviceSketch(&ctx, dmat.get(), num_bins);
-    ASSERT_EQ(reference_sketch.Values(), new_sketch.Values());
-  }
-}
-
-TEST(HistUtil, RemoveDuplicatedCategories) {
-  bst_idx_t n_samples = 512;
-  bst_feature_t n_features = 3;
-  bst_cat_t n_categories = 5;
-
-  auto ctx = MakeCUDACtx(0);
-  SimpleLCG rng;
-  SimpleRealUniformDistribution<float> cat_d{0.0f, static_cast<float>(n_categories)};
-
-  dh::device_vector<Entry> sorted_entries(n_samples * n_features);
-  for (std::size_t i = 0; i < n_samples; ++i) {
-    for (bst_feature_t j = 0; j < n_features; ++j) {
-      float fvalue{0.0f};
-      // The second column is categorical
-      if (j == 1) {
-        fvalue = std::floor(cat_d(&rng));
-      } else {
-        fvalue = i;
-      }
-      sorted_entries[i * n_features + j] = Entry{j, fvalue};
+  for (bool weighted : {false, true}) {
+    if (weighted) {
+      dmat->Info().weights_.HostVector() = GenerateRandomWeights(num_rows);
     }
-  }
-
-  MetaInfo info;
-  info.num_col_ = n_features;
-  info.num_row_ = n_samples;
-  info.feature_types.HostVector() = std::vector<FeatureType>{
-      FeatureType::kNumerical, FeatureType::kCategorical, FeatureType::kNumerical};
-  ASSERT_EQ(info.feature_types.Size(), n_features);
-
-  dh::device_vector<float> weight(n_samples * n_features, 0);
-  dh::Iota(dh::ToSpan(weight), ctx.CUDACtx()->Stream());
-
-  dh::caching_device_vector<bst_idx_t> columns_ptr(4);
-  for (std::size_t i = 0; i < columns_ptr.size(); ++i) {
-    columns_ptr[i] = i * n_samples;
-  }
-  // sort into column major
-  thrust::sort_by_key(sorted_entries.begin(), sorted_entries.end(), weight.begin(),
-                      detail::EntryCompareOp());
-
-  detail::RemoveDuplicatedCategories(&ctx, info, &sorted_entries, &weight, &columns_ptr);
-
-  auto const& h_cptr = columns_ptr;
-  ASSERT_EQ(h_cptr.back(), n_samples * 2 + n_categories);
-  // check numerical
-  for (std::size_t i = 0; i < n_samples; ++i) {
-    ASSERT_EQ(weight[i], i * 3);
-  }
-  auto beg = n_samples + n_categories;
-  for (std::size_t i = 0; i < n_samples; ++i) {
-    ASSERT_EQ(weight[i + beg], i * 3 + 2);
-  }
-  // check categorical
-  beg = n_samples;
-  for (bst_cat_t i = 0; i < n_categories; ++i) {
-    // all from the second column
-    ASSERT_EQ(static_cast<bst_feature_t>(weight[i + beg]) % n_features, 1);
+    auto reference = DeviceSketch(&ctx, dmat.get(), num_bins);
+    for (int i = 0; i < 5; ++i) {
+      auto cuts = DeviceSketch(&ctx, dmat.get(), num_bins);
+      ASSERT_EQ(reference.Ptrs(), cuts.Ptrs());
+      ASSERT_EQ(reference.Values(), cuts.Values());
+    }
   }
 }
 
@@ -182,60 +120,6 @@ TEST(HistUtil, DeviceSketchCutInvariants) {
       }
     }
   }
-}
-
-TEST(HistUtil, GetColumnSize) {
-  bst_idx_t n_samples = 4096;
-  auto ctx = MakeCUDACtx(0);
-  bst_feature_t n_features = 12;
-  curt::SetDevice(ctx.Ordinal());
-  auto n = n_samples * n_features;
-  std::vector<float> x(n);
-  std::iota(x.begin(), x.end(), 0.0f);
-  float missing = n_samples * n_features;
-  for (std::size_t i = 0; i < x.size(); ++i) {
-    if (i % 5 == 0) {
-      x[i] = missing;
-    }
-  }
-  thrust::device_vector<float> d_x = x;
-  auto is_valid = data::IsValidFunctor{missing};
-
-  auto adapter = AdapterFromData(d_x, n_samples, n_features);
-  auto batch = adapter.Value();
-  using Batch = decltype(batch);
-
-  auto batch_iter = dh::MakeTransformIterator<data::COOTuple>(dh::make_counting_iterator(0llu),
-                                                              GetBatchElementOp<Batch>{batch});
-
-  dh::caching_device_vector<std::size_t> column_sizes_scan;
-  column_sizes_scan.resize(n_features + 1);
-  std::vector<std::size_t> h_column_size(column_sizes_scan.size());
-  std::vector<std::size_t> h_column_size_1(column_sizes_scan.size());
-
-  auto cuctx = ctx.CUDACtx();
-  detail::LaunchGetColumnSizeKernel<decltype(batch_iter), true, true>(
-      cuctx, ctx.Device(), IterSpan{batch_iter, batch.Size()}, is_valid,
-      dh::ToSpan(column_sizes_scan));
-  thrust::copy(column_sizes_scan.begin(), column_sizes_scan.end(), h_column_size.begin());
-
-  detail::LaunchGetColumnSizeKernel<decltype(batch_iter), true, false>(
-      cuctx, ctx.Device(), IterSpan{batch_iter, batch.Size()}, is_valid,
-      dh::ToSpan(column_sizes_scan));
-  thrust::copy(column_sizes_scan.begin(), column_sizes_scan.end(), h_column_size_1.begin());
-  ASSERT_EQ(h_column_size, h_column_size_1);
-
-  detail::LaunchGetColumnSizeKernel<decltype(batch_iter), false, true>(
-      cuctx, ctx.Device(), IterSpan{batch_iter, batch.Size()}, is_valid,
-      dh::ToSpan(column_sizes_scan));
-  thrust::copy(column_sizes_scan.begin(), column_sizes_scan.end(), h_column_size_1.begin());
-  ASSERT_EQ(h_column_size, h_column_size_1);
-
-  detail::LaunchGetColumnSizeKernel<decltype(batch_iter), false, false>(
-      cuctx, ctx.Device(), IterSpan{batch_iter, batch.Size()}, is_valid,
-      dh::ToSpan(column_sizes_scan));
-  thrust::copy(column_sizes_scan.begin(), column_sizes_scan.end(), h_column_size_1.begin());
-  ASSERT_EQ(h_column_size, h_column_size_1);
 }
 
 TEST(HistUtil, AdapterSketch) {

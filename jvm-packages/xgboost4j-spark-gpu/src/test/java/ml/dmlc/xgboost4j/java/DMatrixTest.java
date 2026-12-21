@@ -32,14 +32,15 @@ public class DMatrixTest {
   @Test
   public void testCreateFromArrayInterfaceColumns() {
     Float[] labelFloats = new Float[]{2f, 4f, 6f, 8f, 10f};
-    Integer[] groups = new Integer[]{1, 1, 7, 7, 19, 26};
-    int[] expectedGroup = new int[]{0, 2, 4, 5, 6};
+    Integer[] groups = new Integer[]{1, 1, 7, 7, 19};
+    Float[] groupWeights = {1.3f, 2.31f, 0.32f};
+    int[] expectedGroup = new int[]{0, 2, 4, 5};
 
     Throwable ex = null;
     try (
       Table X = new Table.TestBuilder().column(1.f, null, 5.f, 7.f, 9.f).build();
       Table y = new Table.TestBuilder().column(labelFloats).build();
-      Table w = new Table.TestBuilder().column(labelFloats).build();
+      Table w = new Table.TestBuilder().column(groupWeights).build();
       Table q = new Table.TestBuilder().column(groups).build();
       Table margin = new Table.TestBuilder().column(labelFloats).build();) {
 
@@ -73,7 +74,7 @@ public class DMatrixTest {
       int[] group = dMatrix.getGroup();
 
       TestCase.assertTrue(Arrays.equals(anchor, label));
-      TestCase.assertTrue(Arrays.equals(anchor, weight));
+      TestCase.assertTrue(Arrays.equals(convertFloatTofloat(groupWeights), weight));
       TestCase.assertTrue(Arrays.equals(anchor, baseMargin));
       TestCase.assertTrue(Arrays.equals(expectedGroup, group));
     } catch (Throwable e) {
@@ -87,16 +88,17 @@ public class DMatrixTest {
   public void testCreateFromColumnDataIterator() throws XGBoostError {
 
     Float[] label1 = {25f, 21f, 22f, 20f, 24f};
-    Float[] weight1 = {1.3f, 2.31f, 0.32f, 3.3f, 1.34f};
+    // Each row has a query ID, and each query group has one weight.
+    Float[] weight1 = {1.3f, 2.31f, 0.32f};
     Float[] baseMargin1 = {1.2f, 0.2f, 1.3f, 2.4f, 3.5f};
-    Integer[] groups1 = new Integer[]{1, 1, 7, 7, 19, 26};
+    Integer[] groups1 = new Integer[]{1, 1, 7, 7, 19};
 
     Float[] label2 = {9f, 5f, 4f, 10f, 12f};
-    Float[] weight2 = {3.0f, 1.3f, 3.2f, 0.3f, 1.34f};
+    Float[] weight2 = {3.0f, 1.3f};
     Float[] baseMargin2 = {0.2f, 2.5f, 3.1f, 4.4f, 2.2f};
     Integer[] groups2 = new Integer[]{30, 30, 30, 40, 40};
 
-    int[] expectedGroup = new int[]{0, 2, 4, 5, 6, 9, 11};
+    int[] expectedGroup = new int[]{0, 2, 4, 5, 8, 10};
 
     try (
       Table X_0 = new Table.TestBuilder()
