@@ -606,7 +606,7 @@ class TrainingCheckPoint(TrainingCallback):
         Output model directory. A local directory must exist when training starts,
         otherwise the first worker raises :py:class:`FileNotFoundError`.
 
-        .. versionchanged:: 3.5.0
+        .. versionchanged:: 3.6.0
 
     name :
         pattern of output model file.  Models will be saved as name_0.ubj, name_1.ubj,
