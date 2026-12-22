@@ -278,6 +278,25 @@ class TestEvalMetrics:
         np.testing.assert_allclose(gamma_dev, skl_gamma_dev, atol=1e-6)
 
     @pytest.mark.skipif(**tm.no_sklearn())
+    @pytest.mark.parametrize("scale", [1.0, 1e-4, 1e-8])
+    def test_gamma_deviance_small_labels(self, scale: float) -> None:
+        from sklearn.metrics import mean_gamma_deviance
+
+        rng = np.random.default_rng(1994)
+        X = rng.normal(size=(128, 4))
+        y = np.exp(X[:, 0]) * rng.gamma(shape=3.0, scale=1.0 / 3.0, size=128) * scale
+
+        reg = xgb.XGBRegressor(
+            objective="reg:gamma", n_estimators=10, eval_metric="gamma-deviance"
+        )
+        reg.fit(X, y, eval_set=[(X, y)], verbose=False)
+
+        gamma_dev = reg.evals_result()["validation_0"]["gamma-deviance"][-1]
+        np.testing.assert_allclose(
+            gamma_dev, mean_gamma_deviance(y, reg.predict(X)), rtol=1e-4
+        )
+
+    @pytest.mark.skipif(**tm.no_sklearn())
     def test_gamma_lik(self) -> None:
         import scipy.stats as stats
 

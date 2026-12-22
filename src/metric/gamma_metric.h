@@ -24,8 +24,11 @@ struct EvalGammaDeviance {
   [[nodiscard]] const char* Name() const { return "gamma-deviance"; }
 
   [[nodiscard]] XGBOOST_DEVICE bst_float operator()(bst_float label, bst_float predt) const {
-    predt += kRtEps;
-    label += kRtEps;
+    // Avoid log(0) and division by zero. This is a lower bound instead of an offset, as the
+    // deviance depends on the ratio between the two, and an offset would distort small values.
+    bst_float constexpr kEps = 1e-16f;
+    predt = std::max(predt, kEps);
+    label = std::max(label, kEps);
     return std::log(predt / label) + label / predt - 1;
   }
 

@@ -283,6 +283,10 @@ inline void VerifyGammaDeviance(DeviceOrd device) {
   EXPECT_EQ(GetMetricEval(metric.get(), {0, 1}, {0, 1}, {}, {}), 0);
   EXPECT_EQ(GetMetricEval(metric.get(), {2, 1}, {1, 2}, {0, 0}, {}), 0);
   EXPECT_EQ(GetMetricEval(metric.get(), HostDeviceVector<float>{}, {}, {}, {}), 0);
+  // The deviance depends only on the ratio between labels and predictions.
+  EXPECT_NEAR(GetMetricEval(metric.get(), {2e-8f, 1e-8f}, {1e-8f, 2e-8f}, {1, 3}, {}),
+              (2.5 - 2.0 * std::log(2.0)) / 2.0, 1e-5);
+  EXPECT_TRUE(std::isfinite(GetMetricEval(metric.get(), {0, 1}, {1, 0}, {}, {})));
   CheckDeterministicMetricElementWise(StringView{"gamma-deviance"}, device.ordinal);
 }
 
