@@ -290,6 +290,14 @@ JNIEXPORT jint JNICALL Java_ml_dmlc_xgboost4j_java_XGBoostJNI_XGBoosterDumpModel
 
 /*
  * Class:     ml_dmlc_xgboost4j_java_XGBoostJNI
+ * Method:    XGBoosterFeatureScore
+ * Signature: (JLjava/lang/String;[[Ljava/lang/String;[[F)I
+ */
+JNIEXPORT jint JNICALL Java_ml_dmlc_xgboost4j_java_XGBoostJNI_XGBoosterFeatureScore(
+    JNIEnv *, jclass, jlong, jstring, jobjectArray, jobjectArray);
+
+/*
+ * Class:     ml_dmlc_xgboost4j_java_XGBoostJNI
  * Method:    XGBoosterGetAttrNames
  * Signature: (J[[Ljava/lang/String;)I
  */

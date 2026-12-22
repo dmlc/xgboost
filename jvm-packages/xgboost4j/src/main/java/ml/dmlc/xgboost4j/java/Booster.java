@@ -24,6 +24,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.DoubleFunction;
 
 import com.esotericsoftware.kryo.Kryo;
 import com.esotericsoftware.kryo.KryoSerializable;
@@ -701,140 +702,74 @@ public class Booster implements Serializable, KryoSerializable {
   }
 
   /**
-   * Get importance of each feature with specified feature names.
+   * Get split counts with custom feature names.
    *
-   * @return featureScoreMap  key: feature name, value: feature importance score, can be nill.
-   * @throws XGBoostError native error
+   * @return A map from each supplied feature name to the number of splits that use it
+   *         across all trees. Features never used in a split are omitted.
    */
   public Map<String, Integer> getFeatureScore(String[] featureNames) throws XGBoostError {
-    String[] modelInfos = getModelDump(featureNames, false);
-    return getFeatureWeightsFromModel(modelInfos);
+    return getFeatureScores(null, featureNames, FeatureImportanceType.WEIGHT, v -> (int) v);
   }
 
   /**
-   * Get importance of each feature
+   * Get split counts with an optional feature map.
    *
-   * @return featureScoreMap  key: feature index, value: feature importance score, can be nill
-   * @throws XGBoostError native error
+   * @return A map from feature names to split counts across all trees. Names come from
+   *         the feature map, then the model, or default to {@code f0}, {@code f1}, etc.
+   *         Features never used in a split are omitted.
    */
   public Map<String, Integer> getFeatureScore(String featureMap) throws XGBoostError {
-    String[] modelInfos = getModelDump(featureMap, false);
-    return getFeatureWeightsFromModel(modelInfos);
+    return getFeatureScores(featureMap, null, FeatureImportanceType.WEIGHT, v -> (int) v);
   }
 
   /**
-   * Get the importance of each feature based purely on weights (number of splits)
+   * Get feature scores by {@link FeatureImportanceType}, with custom feature names.
    *
-   * @return featureScoreMap key: feature index,
-   * value: feature importance score based on weight
-   * @throws XGBoostError native error
-   */
-  private Map<String, Integer> getFeatureWeightsFromModel(String[] modelInfos) throws XGBoostError {
-    Map<String, Integer> featureScore = new HashMap<>();
-    for (String tree : modelInfos) {
-      for (String node : tree.split("\n")) {
-        String[] array = node.split("\\[");
-        if (array.length == 1) {
-          continue;
-        }
-        String fid = array[1].split("\\]")[0];
-        fid = fid.split("<")[0];
-        if (featureScore.containsKey(fid)) {
-          featureScore.put(fid, 1 + featureScore.get(fid));
-        } else {
-          featureScore.put(fid, 1);
-        }
-      }
-    }
-    return featureScore;
-  }
-
-  /**
-   * Get the feature importances for gain or cover (average or total)
-   *
-   * @return featureImportanceMap key: feature index,
-   * values: feature importance score based on gain or cover
-   * @throws XGBoostError native error
+   * @return A map from each supplied feature name to its score for the requested
+   *         importance type. Features never used in a split are omitted.
    */
   public Map<String, Double> getScore(
-          String[] featureNames, String importanceType) throws XGBoostError {
-    String[] modelInfos = getModelDump(featureNames, true);
-    return getFeatureImportanceFromModel(modelInfos, importanceType);
+      String[] featureNames, String importanceType) throws XGBoostError {
+    return getFeatureScores(null, featureNames, importanceType, v -> v);
   }
 
   /**
-   * Get the feature importances for gain or cover (average or total), with feature names
+   * Get feature scores by {@link FeatureImportanceType}, with an optional feature map.
    *
-   * @return featureImportanceMap key: feature name,
-   * values: feature importance score based on gain or cover
-   * @throws XGBoostError native error
+   * @return A map from feature names to scores for the requested importance type.
+   *         Names come from the feature map, then the model, or default to {@code f0},
+   *         {@code f1}, etc. Features never used in a split are omitted.
    */
   public Map<String, Double> getScore(
-          String featureMap, String importanceType) throws XGBoostError {
-    String[] modelInfos = getModelDump(featureMap, true);
-    return getFeatureImportanceFromModel(modelInfos, importanceType);
+      String featureMap, String importanceType) throws XGBoostError {
+    return getFeatureScores(featureMap, null, importanceType, v -> v);
   }
 
-  /**
-   * Get the importance of each feature based on information gain or cover
-   *
-   * @return featureImportanceMap key: feature index, value: feature importance score
-   * based on information gain or cover
-   * @throws XGBoostError native error
-   */
-  private Map<String, Double> getFeatureImportanceFromModel(
-          String[] modelInfos, String importanceType) throws XGBoostError {
+  private <T> Map<String, T> getFeatureScores(String featureMap, String[] featureNames,
+      String importanceType, DoubleFunction<T> convert) throws XGBoostError {
     if (!FeatureImportanceType.ACCEPTED_TYPES.contains(importanceType)) {
       throw new AssertionError(String.format("Importance type %s is not supported",
-              importanceType));
+          importanceType));
     }
-    Map<String, Double> importanceMap = new HashMap<>();
-    Map<String, Double> weightMap = new HashMap<>();
-    if (importanceType.equals(FeatureImportanceType.WEIGHT)) {
-      Map<String, Integer> importanceWeights = getFeatureWeightsFromModel(modelInfos);
-      for (String feature: importanceWeights.keySet()) {
-        importanceMap.put(feature, new Double(importanceWeights.get(feature)));
-      }
-      return importanceMap;
+    Map<String, Object> config = new HashMap<>();
+    config.put("importance_type", importanceType);
+    config.put("feature_map", featureMap);
+    config.put("feature_names", featureNames);
+
+    String[][] names = new String[1][];
+    float[][] scores = new float[1][];
+    try {
+      String json = new ObjectMapper().writeValueAsString(config);
+      XGBoostJNI.checkCall(XGBoostJNI.XGBoosterFeatureScore(handle, json, names, scores));
+    } catch (JsonProcessingException ex) {
+      throw new XGBoostError("Failed to encode feature score parameters.", ex);
     }
-    /* Each split in the tree has this text form:
-    "0:[f28<-9.53674316e-07] yes=1,no=2,missing=1,gain=4000.53101,cover=1628.25"
-    So the line has to be split according to whether cover or gain is desired */
-    String splitter = "gain=";
-    if (importanceType.equals(FeatureImportanceType.COVER)
-        || importanceType.equals(FeatureImportanceType.TOTAL_COVER)) {
-      splitter = "cover=";
+
+    Map<String, T> result = new HashMap<>();
+    for (int i = 0; i < names[0].length; ++i) {
+      result.put(names[0][i], convert.apply(scores[0][i]));
     }
-    for (String tree: modelInfos) {
-      for (String node: tree.split("\n")) {
-        String[] array = node.split("\\[");
-        if (array.length == 1) {
-          continue;
-        }
-        String[] fidWithImportance = array[1].split("\\]");
-        // Extract gain or cover from string after closing bracket
-        Double importance = Double.parseDouble(
-            fidWithImportance[1].split(splitter)[1].split(",")[0]
-        );
-        String fid = fidWithImportance[0].split("<")[0];
-        if (importanceMap.containsKey(fid)) {
-          importanceMap.put(fid, importance + importanceMap.get(fid));
-          weightMap.put(fid, 1d + weightMap.get(fid));
-        } else {
-          importanceMap.put(fid, importance);
-          weightMap.put(fid, 1d);
-        }
-      }
-    }
-    /* By default we calculate total gain and total cover.
-    Divide by the number of nodes per feature to get gain / cover */
-    if (importanceType.equals(FeatureImportanceType.COVER)
-        || importanceType.equals(FeatureImportanceType.GAIN)) {
-      for (String fid: importanceMap.keySet()) {
-        importanceMap.put(fid, importanceMap.get(fid)/weightMap.get(fid));
-      }
-    }
-    return importanceMap;
+    return result;
   }
 
   /**
