@@ -1943,8 +1943,7 @@ class XGBClassifier(XGBClassifierMixIn, XGBModel):
                 column_indexes: np.ndarray = np.argmax(class_probs, axis=1)
             elif len(class_probs.shape) > 1 and class_probs.shape[1] != 1:
                 # multi-label
-                column_indexes = np.zeros(class_probs.shape)
-                column_indexes[class_probs > 0.5] = 1
+                column_indexes = (class_probs > 0.5).astype(np.int64)
             elif self.objective == "multi:softmax":
                 return class_probs.astype(np.int32)
             else:
