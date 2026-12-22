@@ -34,7 +34,9 @@ struct EvalTweedieNLogLik {
     if (rho_ == 1.0f) {
       return PoissonNegLogLikNoConst(y, p);
     }
-    bst_float a = y * std::exp((1 - rho_) * std::log(p)) / (1 - rho_);
+    // y * p^(1 - rho) is 0 for a zero label. Computing it would give 0 * inf = NaN once p
+    // underflows to 0, since 1 - rho is negative.
+    bst_float a = y == 0 ? 0 : y * std::exp((1 - rho_) * std::log(p)) / (1 - rho_);
     bst_float b = std::exp((2 - rho_) * std::log(p)) / (2 - rho_);
     return -a + b;
   }
