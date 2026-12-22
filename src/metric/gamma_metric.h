@@ -29,7 +29,9 @@ struct EvalGammaDeviance {
     bst_float constexpr kEps = 1e-16f;
     predt = std::max(predt, kEps);
     label = std::max(label, kEps);
-    return std::log(predt / label) + label / predt - 1;
+    // Use double, as the ratio of two valid floats can overflow.
+    double const ratio = static_cast<double>(label) / predt;
+    return ratio - std::log(ratio) - 1.0;
   }
 
   static double GetFinal(double esum, double wsum) {
