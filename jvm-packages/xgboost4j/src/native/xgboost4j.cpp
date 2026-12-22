@@ -28,8 +28,8 @@
 #include <cstring>
 #include <functional>  // for function
 #include <limits>
-#include <memory>      // for unique_ptr
-#include <numeric>     // for accumulate
+#include <memory>   // for unique_ptr
+#include <numeric>  // for accumulate
 #include <string>
 #include <type_traits>
 #include <vector>
