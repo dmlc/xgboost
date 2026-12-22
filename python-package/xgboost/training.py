@@ -415,7 +415,12 @@ def mknfold(
             out_idset = [x[1] for x in folds]
         except TypeError:
             # Custom stratification using Sklearn KFoldSplit object
-            splits = list(folds.split(X=dall.get_label(), y=dall.get_label()))
+            label = dall.get_label()
+            if label.size == 0:
+                # Survival data can have label bounds instead of a label.
+                splits = list(folds.split(X=np.empty(dall.num_row())))
+            else:
+                splits = list(folds.split(X=label, y=label))
             in_idset = [x[0] for x in splits]
             out_idset = [x[1] for x in splits]
         nfold = len(out_idset)
