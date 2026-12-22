@@ -200,6 +200,14 @@ def train(
     for i in range(start_iteration, num_boost_round):
         if cb_container.before_iteration(bst, i, dtrain, evals):
             break
+        if (
+            i == start_iteration
+            # Trees from `xgb_model`. This is 0 when `process_type` is `update`.
+            and bst.num_boosted_rounds() > 0
+            and not any(isinstance(cb, EarlyStopping) for cb in callbacks)
+        ):
+            # The best iteration of `xgb_model` does not account for the new trees.
+            bst.set_attr(best_iteration=None, best_score=None)
         bst.update(dtrain, iteration=i, fobj=obj)
         if cb_container.after_iteration(bst, i, dtrain, evals):
             break

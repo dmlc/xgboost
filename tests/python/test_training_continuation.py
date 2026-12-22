@@ -168,6 +168,45 @@ class TestTrainingContinuation:
         clf.fit(X, y, eval_set=[(X, y)], xgb_model=loaded)
         assert tm.non_increasing(clf.evals_result()["validation_0"]["error"])
 
+    @pytest.mark.skipif(**tm.no_sklearn())
+    def test_best_iteration(self) -> None:
+        from sklearn.datasets import make_regression
+
+        X, y = make_regression(n_samples=256, n_features=4, noise=20.0, random_state=0)
+        X_train, y_train, X_valid, y_valid = X[:128], y[:128], X[128:], y[128:]
+
+        stopped = xgb.XGBRegressor(n_estimators=100, early_stopping_rounds=2)
+        stopped.fit(X_train, y_train, eval_set=[(X_valid, y_valid)], verbose=False)
+        best_iteration = stopped.best_iteration
+        n_rounds = stopped.get_booster().num_boosted_rounds()
+        assert best_iteration + 1 < n_rounds
+
+        # Without early stopping, prediction uses all trees, including the new ones.
+        reg = xgb.XGBRegressor(n_estimators=10)
+        reg.fit(X_valid, y_valid, xgb_model=stopped)
+        booster = reg.get_booster()
+        assert booster.num_boosted_rounds() == n_rounds + 10
+        assert booster.attr("best_iteration") is None
+        assert booster.attr("best_score") is None
+        np.testing.assert_allclose(
+            reg.predict(X_valid), booster.predict(xgb.DMatrix(X_valid)), rtol=1e-5
+        )
+        # The input model is not changed.
+        assert stopped.best_iteration == best_iteration
+
+        # The best iteration is still valid if there's no new tree.
+        Xy = xgb.DMatrix(X_valid, y_valid)
+        refresh = {"process_type": "update", "updater": "refresh"}
+        for params, rounds in (({}, 0), (refresh, n_rounds)):
+            booster = xgb.train(params, Xy, rounds, xgb_model=stopped.get_booster())
+            assert booster.num_boosted_rounds() == n_rounds
+            assert booster.best_iteration == best_iteration
+
+        # Early stopping in the second run defines a new best iteration.
+        reg = xgb.XGBRegressor(n_estimators=10, early_stopping_rounds=2)
+        reg.fit(X, y, eval_set=[(X, y)], xgb_model=stopped, verbose=False)
+        assert reg.best_iteration >= n_rounds
+
     @pytest.mark.parametrize("tree_method", ["hist", "approx", "exact"])
     def test_model_output(self, tree_method: str) -> None:
         run_training_continuation_model_output("cpu", tree_method)
