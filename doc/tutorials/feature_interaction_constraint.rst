@@ -144,7 +144,7 @@ first and second constraints (``[0, 1]``, ``[2, 3, 4]``).
 Enforcing Feature Interaction Constraints in XGBoost
 ****************************************************
 
-Feature interaction constraints can be specified when training in both Python and R.
+It is very simple to enforce feature interaction constraints in XGBoost.
 The examples below assume that the training data, parameters, and evaluation datasets
 have already been defined. In R, ``evallist`` is a named list of evaluation DMatrices.
 
