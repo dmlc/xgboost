@@ -17,11 +17,7 @@ void EscapeU8(std::string const &string, std::string *p_buffer) {
   for (size_t i = 0; i < string.length(); i++) {
     const auto ch = string[i];
     if (ch == '\\') {
-      if (i < string.size() && string[i + 1] == 'u') {
-        buffer += "\\";
-      } else {
-        buffer += "\\\\";
-      }
+      buffer += "\\\\";
     } else if (ch == '"') {
       buffer += "\\\"";
     } else if (ch == '\b') {

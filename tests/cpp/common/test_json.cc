@@ -485,17 +485,45 @@ TEST(Json, Invalid) {
   }
 }
 
-// For now Json is quite ignorance about unicode.
 TEST(Json, CopyUnicode) {
   std::string json_str = R"json(
-{"m": ["\ud834\udd1e", "\u20ac", "\u0416", "\u00f6"]}
+{"m": ["\ud834\udd1e", "\u20ac", "\u0416", "\u00f6", "\u0001", "\u0041\u00e9"]}
 )json";
   Json loaded{Json::Load(StringView{json_str.c_str(), json_str.size()})};
+  auto const& m = get<Array const>(loaded["m"]);
+  ASSERT_EQ(get<String const>(m[0]), "\xF0\x9D\x84\x9E");
+  ASSERT_EQ(get<String const>(m[1]), "\xE2\x82\xAC");
+  ASSERT_EQ(get<String const>(m[2]), "\xD0\x96");
+  ASSERT_EQ(get<String const>(m[3]), "\xC3\xB6");
+  ASSERT_EQ(get<String const>(m[4]), "\x01");
+  ASSERT_EQ(get<String const>(m[5]), "A\xC3\xA9");
 
   std::string dumped_string;
   Json::Dump(loaded, &dumped_string);
+  ASSERT_NE(dumped_string.find("\xE2\x82\xAC"), std::string::npos);
+  ASSERT_EQ(Json::Load(StringView{dumped_string}), loaded);
+}
 
-  ASSERT_NE(dumped_string.find("\\u20ac"), std::string::npos);
+TEST(Json, StringEscapes) {
+  std::string json_str =
+      R"json(["\b\f\/\"\\\n\r\t", "\ud834", "\udd1e", "\u12", "C:\users", "\u0000"])json";
+  Json loaded{Json::Load(StringView{json_str})};
+  auto const& arr = get<Array const>(loaded);
+  ASSERT_EQ(get<String const>(arr[0]), "\b\f/\"\\\n\r\t");
+  // Lone surrogates and malformed escapes are kept as written.
+  ASSERT_EQ(get<String const>(arr[1]), "\\ud834");
+  ASSERT_EQ(get<String const>(arr[2]), "\\udd1e");
+  ASSERT_EQ(get<String const>(arr[3]), "\\u12");
+  ASSERT_EQ(get<String const>(arr[4]), "C:\\users");
+  ASSERT_EQ(get<String const>(arr[5]), "\\u0000");
+
+  // A backslash followed by `u` is escaped on output and survives a round trip.
+  Json str{String{"C:\\users\\u00e9"}};
+  std::string dumped;
+  Json::Dump(str, &dumped);
+  ASSERT_EQ(dumped, R"("C:\\users\\u00e9")");
+  auto reloaded = Json::Load(StringView{dumped});
+  ASSERT_EQ(get<String const>(reloaded), "C:\\users\\u00e9");
 }
 
 TEST(Json, WrongCasts) {
