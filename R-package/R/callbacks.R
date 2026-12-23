@@ -636,7 +636,6 @@ xgb.cb.early.stop <- function(
     cb_name = "early_stop",
     env = as.environment(
       list(
-        checked_evnames = FALSE,
         stopping_rounds = stopping_rounds,
         maximize = maximize,
         metric_name = metric_name,
@@ -652,6 +651,7 @@ xgb.cb.early.stop <- function(
       if (!inherits(model, "xgb.Booster") && save_best) {
         stop("'save_best' must be set to FALSE when using early stopping in 'xgb.cv'.")
       }
+      env$checked_evnames <- FALSE
       env$begin_iteration <- begin_iteration
       return(NULL)
     },
@@ -759,6 +759,9 @@ xgb.cb.early.stop <- function(
       return(FALSE)
     },
     f_after_training = function(env, model, data, evals, iteration, final_feval, prev_cb_res) {
+      if (!env$checked_evnames) {
+        return(prev_cb_res)
+      }
       if (inherits(model, "xgb.Booster") && env$save_best && env$best_iteration < iteration) {
         # Note: it loses the attributes after being sliced,
         # so they have to be re-assigned afterwards.

@@ -1215,25 +1215,45 @@ test_that("xgb.train works with nrounds=0 (serialization, continuation, callback
 
   # --- Case 3: Callback Robustness ---
   # Verify early stopping and evals work with nrounds=0
+  params <- list(objective = "binary:logistic", seed = 456, nthread = 1)
   bst_cb <- xgb.train(
-    params = list(objective = "binary:logistic", seed = 456, nthread = 1),
+    params = params,
     data = dtrain,
     nrounds = 0,
     evals = watchlist,
     early_stopping_rounds = 3,
     verbose = 0
   )
+  expect_null(attr(bst_cb, "early_stop"))
+  expect_null(xgb.attr(bst_cb, "best_iteration"))
+  expect_null(xgb.attr(bst_cb, "best_score"))
 
   # Verify that continuation works
-  bst_cb_cont <- xgb.train(
-    params = list(objective = "binary:logistic", seed = 456, nthread = 1),
+  early_stop <- xgb.cb.early.stop(stopping_rounds = 3, verbose = FALSE, save_best = TRUE)
+  expect_no_warning(
+    bst_cb_cont <- xgb.train(
+      params = params,
+      data = dtrain,
+      nrounds = 5,
+      evals = watchlist,
+      callbacks = list(early_stop),
+      xgb_model = bst_cb,
+      verbose = 0
+    )
+  )
+  expect_false(is.null(attr(bst_cb_cont, "early_stop")))
+
+  # Reusing the callback without training should preserve the previous result.
+  bst_unchanged <- xgb.train(
+    params = params,
     data = dtrain,
-    nrounds = 5,
+    nrounds = 0,
     evals = watchlist,
-    early_stopping_rounds = 3,
-    xgb_model = bst_cb,
+    callbacks = list(early_stop),
+    xgb_model = bst_cb_cont,
     verbose = 0
   )
+  expect_identical(attr(bst_unchanged, "early_stop"), attr(bst_cb_cont, "early_stop"))
 
   # Handle NULL niter for continued model with early stopping
   iter_cb <- bst_cb_cont$niter
