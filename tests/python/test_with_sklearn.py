@@ -1194,6 +1194,89 @@ def test_XGBClassifier_resume(tmp_path: Path) -> None:
     assert log_loss1 > log_loss2
 
 
+@pytest.mark.skipif(**tm.no_pandas())
+@pytest.mark.parametrize("model_type", ["path", "str", "bytearray"])
+def test_XGBClassifier_resume_dataframe(tmp_path: Path, model_type: str) -> None:
+    """Test resuming training on a DataFrame with PathLike, str, and bytearray
+    xgb_model."""
+    from sklearn.datasets import load_breast_cancer
+
+    X, Y = load_breast_cancer(return_X_y=True, as_frame=True)
+    model1 = xgb.XGBClassifier(learning_rate=0.3, random_state=0, n_estimators=4)
+    model1.fit(X, Y)
+
+    model_path = tmp_path / "test_XGBClassifier_df.ubj"
+    model1.save_model(model_path)
+
+    if model_type == "path":
+        xgb_model: Union[Path, str, bytearray] = model_path
+    elif model_type == "str":
+        xgb_model = str(model_path)
+    else:
+        xgb_model = model1.get_booster().save_raw("ubj")
+
+    baseline = xgb.XGBClassifier(learning_rate=0.3, random_state=0, n_estimators=4)
+    baseline.fit(X, Y, xgb_model=model1.get_booster())
+
+    resumed = xgb.XGBClassifier(learning_rate=0.3, random_state=0, n_estimators=4)
+    resumed.fit(X, Y, xgb_model=xgb_model)
+
+    assert resumed.get_booster().num_boosted_rounds() == 8
+    np.testing.assert_allclose(resumed.predict_proba(X), baseline.predict_proba(X))
+
+
+@pytest.mark.skipif(**tm.no_pandas())
+@pytest.mark.parametrize("model_type", ["path", "bytearray"])
+def test_XGBRegressor_resume_categorical_dataframe(
+    tmp_path: Path, model_type: str
+) -> None:
+    """Test categorical re-coding on resume when xgb_model is PathLike or bytearray."""
+    import pandas as pd
+
+    rng_local = np.random.default_rng(0)
+    n_samples = 64
+    raw_cats = rng_local.choice(["a", "b", "c"], size=n_samples)
+    x_num = rng_local.normal(size=n_samples)
+    y = (raw_cats == "a").astype(np.float32) + 0.5 * x_num
+
+    df_orig = pd.DataFrame(
+        {
+            "cat": pd.Categorical(raw_cats, categories=["a", "b", "c"]),
+            "num": x_num,
+        }
+    )
+    df_reordered = pd.DataFrame(
+        {
+            "cat": pd.Categorical(raw_cats, categories=["c", "a", "b"]),
+            "num": x_num,
+        }
+    )
+
+    reg1 = xgb.XGBRegressor(enable_categorical=True, n_estimators=2, random_state=0)
+    reg1.fit(df_orig, y)
+    assert not reg1.get_booster().get_categories().empty()
+
+    if model_type == "path":
+        model_path = tmp_path / "cat_reg.ubj"
+        reg1.save_model(model_path)
+        xgb_model: Union[Path, bytearray] = model_path
+    else:
+        xgb_model = reg1.get_booster().save_raw("ubj")
+
+    baseline = xgb.XGBRegressor(enable_categorical=True, n_estimators=2, random_state=0)
+    baseline.fit(df_reordered, y, xgb_model=reg1.get_booster())
+
+    resumed = xgb.XGBRegressor(enable_categorical=True, n_estimators=2, random_state=0)
+    resumed.fit(df_reordered, y, xgb_model=xgb_model)
+
+    assert resumed.get_booster().num_boosted_rounds() == 4
+    assert not resumed.get_booster().get_categories().empty()
+    np.testing.assert_allclose(resumed.predict(df_orig), baseline.predict(df_orig))
+    np.testing.assert_allclose(
+        resumed.predict(df_reordered), baseline.predict(df_reordered)
+    )
+
+
 @pytest.mark.parametrize(
     "name, value, expected",
     [
