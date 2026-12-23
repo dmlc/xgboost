@@ -1231,6 +1231,13 @@ def test_XGBClassifier_resume(tmp_path: Path) -> None:
             id="monotone-array",
             marks=pytest.mark.skipif(**tm.no_pandas()),
         ),
+        pytest.param(
+            "monotone_constraints",
+            list(np.array([0, 1, 0, 0, -1])),
+            "(0,1,0,0,-1)",
+            id="monotone-numpy-scalars",
+            marks=pytest.mark.skipif(**tm.no_pandas()),
+        ),
     ],
 )
 def test_constraint_parameters(

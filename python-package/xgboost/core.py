@@ -1904,7 +1904,8 @@ class Booster:
         if isinstance(value, np.ndarray):
             return tuple(value.tolist())
         if isinstance(value, (list, tuple)):
-            return tuple(value)
+            # A NumPy scalar would be printed as `np.int64(1)`.
+            return tuple(v.item() if isinstance(v, np.generic) else v for v in value)
 
         constrained_features = set(value.keys())
         feature_names = self.feature_names or []
