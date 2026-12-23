@@ -329,6 +329,25 @@ def test_ranking_metric(multiple: bool, weighted: bool, n_jobs: Optional[int]) -
         np.testing.assert_allclose(results[metric.__name__], expected, atol=1e-6)
 
 
+@pytest.mark.parametrize("weighted", [False, True])
+def test_ranking_metric_singleton_group(weighted: bool) -> None:
+    from sklearn.metrics import roc_auc_score
+
+    # The middle query has no pairs. Its fallback score must retain its
+    # position when combining query scores with unequal weights.
+    data = xgb.DMatrix(np.arange(5).reshape(-1, 1), label=[0, 1, 0, 0, 1])
+    data.set_group([2, 1, 2])
+    if weighted:
+        data.set_weight([1.0, 2.0, 4.0])
+    metric = xgb.sklearn.ltr_metric_decorator(roc_auc_score, n_jobs=2)
+    name, score = metric(np.array([0.4, 0.4, 0.5, 0.8, 0.2]), data)
+
+    # A tie, the singleton fallback, and a reversed ranking score 0.5, 1, and 0.
+    # Distinct scores make swapping any two query weights observable.
+    assert name == "roc_auc_score"
+    assert score == pytest.approx(5 / 14 if weighted else 1 / 2)
+
+
 @pytest.mark.skipif(**tm.no_pandas())
 @pytest.mark.parametrize("n_estimators, early_stopping_rounds", [(3, None), (64, 4)])
 def test_ranking_multiple_metrics_score(
