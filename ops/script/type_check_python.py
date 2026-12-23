@@ -30,6 +30,7 @@ class TypeCheckPaths:
         "tests/python/test_openmp.py",
         "tests/python/with_omp_limit.py",
         "tests/python/test_with_scipy.py",
+        "tests/python/test_with_arrow.py",
         "tests/python/test_with_shap.py",
         "tests/python/test_with_polars.py",
         "tests/python/test_with_modin.py",
