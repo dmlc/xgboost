@@ -1895,12 +1895,16 @@ class Booster:
             )
 
     def _transform_monotone_constrains(
-        self, value: Union[Dict[str, int], str, Tuple[int, ...]]
+        self,
+        value: Union[Dict[str, int], str, List[int], Tuple[int, ...], np.ndarray],
     ) -> Union[Tuple[int, ...], str]:
         if isinstance(value, str):
             return value
-        if isinstance(value, tuple):
-            return value
+        # The native parser only accepts the tuple notation.
+        if isinstance(value, np.ndarray):
+            return tuple(value.tolist())
+        if isinstance(value, (list, tuple)):
+            return tuple(value)
 
         constrained_features = set(value.keys())
         feature_names = self.feature_names or []
