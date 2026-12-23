@@ -61,18 +61,52 @@ class RabitTracker:
     Examples
     --------
 
+    Save this example as a Python script and run it on one machine. The driver
+    starts a tracker and passes its connection details to two worker processes.
+    Both workers must run concurrently. If the driver waits for the first worker
+    before launching the second, the first will wait for its peer.
+
     .. code-block:: python
 
-        from xgboost.tracker import RabitTracker
+        import multiprocessing as mp
+        from concurrent.futures import ProcessPoolExecutor
+
+        import numpy as np
+        import xgboost as xgb
         from xgboost import collective as coll
+        from xgboost.tracker import RabitTracker
 
-        tracker = RabitTracker(host_ip="127.0.0.1", n_workers=2)
-        tracker.start()
 
-        with coll.CommunicatorContext(**tracker.worker_args()):
-            ret = coll.broadcast("msg", 0)
-            assert str(ret) == "msg"
+        def train_worker(args):
+            with coll.CommunicatorContext(**args):
+                rank = coll.get_rank()
+                assert coll.get_world_size() == 2
+                # Each worker owns a different slice of the rows.
+                x = np.arange(8, dtype=np.float32) + 8 * rank
+                data = xgb.QuantileDMatrix(x[:, None], label=x, nthread=1)
+                params = {"tree_method": "hist", "nthread": 1}
+                model = xgb.train(params, data, num_boost_round=3)
+                return rank, model.save_raw()
 
+
+        if __name__ == "__main__":
+            tracker = RabitTracker(host_ip="127.0.0.1", n_workers=2, timeout=30)
+            tracker.start()
+            args = tracker.worker_args()
+            ctx = mp.get_context("spawn")
+            with ProcessPoolExecutor(max_workers=2, mp_context=ctx) as pool:
+                workers = [pool.submit(train_worker, args) for _ in range(2)]
+                models = dict(worker.result() for worker in workers)
+            tracker.wait_for()
+            assert set(models) == {0, 1}
+            assert models[0] == models[1]
+
+    In a custom scheduler, replace the process pool with one task per worker.
+    Use a tracker address reachable from every worker and allow workers to
+    connect to each other. Construct the quantile matrix inside the communicator
+    so workers can agree on cut points. All workers must call collective
+    operations in the same order. The example returns both models for comparison.
+    In an application, only one worker needs to save the trained model.
     """
 
     @unique
