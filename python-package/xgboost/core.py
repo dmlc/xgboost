@@ -1901,9 +1901,7 @@ class Booster:
         if isinstance(value, str):
             return value
         # The native parser only accepts the tuple notation.
-        if isinstance(value, np.ndarray):
-            return tuple(value.tolist())
-        if isinstance(value, (list, tuple)):
+        if isinstance(value, (list, tuple, np.ndarray)):
             # A NumPy scalar would be printed as `np.int64(1)`.
             return tuple(v.item() if isinstance(v, np.generic) else v for v in value)
 
