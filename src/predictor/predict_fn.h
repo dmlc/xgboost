@@ -1,11 +1,12 @@
 /**
- * Copyright 2021-2025, XGBoost Contributors
+ * Copyright 2021-2026, XGBoost Contributors
  */
 #ifndef XGBOOST_PREDICTOR_PREDICT_FN_H_
 #define XGBOOST_PREDICTOR_PREDICT_FN_H_
 
-#include <memory>  // for unique_ptr
-#include <vector>  // for vector
+#include <cstdint>  // for uint8_t
+#include <memory>   // for unique_ptr
+#include <vector>   // for vector
 
 #include "../common/categorical.h"  // for IsCat, Decision
 #include "../common/math.h"         // for CheckNAN
@@ -38,6 +39,15 @@ XGBOOST_DEVICE bool GetDecision(TreeView const &tree, bst_node_t nid, float fval
 template <bool has_missing, bool has_categorical, typename TreeView>
 XGBOOST_DEVICE bst_node_t GetNextNode(TreeView const &tree, const bst_node_t nid, float fvalue,
                                       RegTree::CategoricalSplitMatrix const &cats) {
+  if constexpr (has_missing && !has_categorical) {
+    std::uint8_t const is_less = fvalue < tree.SplitCond(nid);
+    std::uint8_t const is_nan = common::CheckNAN(fvalue);
+    std::uint8_t const default_left = tree.DefaultLeft(nid);
+    bool const go_left = (is_less | (is_nan & default_left)) != 0;
+    bst_node_t const left = tree.LeftChild(nid);
+    bst_node_t const right = tree.RightChild(nid);
+    return go_left ? left : right;
+  }
   if constexpr (has_missing) {
     if (common::CheckNAN(fvalue)) {
       return tree.DefaultChild(nid);

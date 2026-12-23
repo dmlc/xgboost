@@ -3,7 +3,10 @@
  */
 #include <gtest/gtest.h>
 
+#include <array>
+#include <cmath>
 #include <limits>
+#include <vector>
 
 #include "../../../src/collective/communicator-inl.h"
 #include "../../../src/common/kernel.h"
@@ -12,6 +15,7 @@
 #include "../../../src/gbm/gbtree.h"
 #include "../../../src/gbm/gbtree_model.h"
 #include "../../../src/predictor/array_tree_layout.h"
+#include "../../../src/predictor/predict_fn.h"
 #include "../../../src/predictor/prediction_kernel.h"
 #include "../../../src/tree/tree_view.h"
 #include "../collective/test_worker.h"  // for TestDistributedGlobal
@@ -138,6 +142,54 @@ TEST(CpuPredictor, ArrayTreeLayout) {
     constexpr bst_node_t kDepth = 5;
     LayoutForTest<kDepth> buffer{sc_tree, sc_tree.GetCategoriesMatrix()};
     CheckArrayLayout(tree, buffer, kDepth, 0, 0, 0);
+  }
+}
+
+TEST(CpuPredictor, ArrayTreeLayoutMissingValues) {
+  Context ctx;
+  RegTree tree;
+  // Build an unbalanced tree (depth 3 with a shallow leaf at depth 1) and mixed default_left.
+  tree.Expand({{0, 0, 0.5f, true}, {0, 0}, {0, 0}, {0, 0}, 0});
+  tree.Expand({{1, 1, 0.0f, false}, {0, 0}, {0, 0}, {0, 0}, 0});
+  tree.Expand({{4, 2, -1.0f, true}, {0, 0}, {0, 0}, {0, 0}, 0});
+
+  auto sc_tree = tree::ScalarTreeView{ctx.Device(), false, &tree};
+  auto const& cats = sc_tree.GetCategoriesMatrix();
+
+  auto const qnan = std::numeric_limits<float>::quiet_NaN();
+  auto const snan = std::numeric_limits<float>::signaling_NaN();
+  auto const inf = std::numeric_limits<float>::infinity();
+  std::array<float, 9> const vals{-inf, -1.0f, -0.0f, 0.0f, 0.5f, inf, qnan, -qnan, snan};
+
+  std::vector<RegTree::FVec> fvecs;
+  fvecs.reserve(vals.size() * vals.size());
+  for (float v0 : vals) {
+    for (float v1 : vals) {
+      RegTree::FVec fvec;
+      fvec.Init(3);
+      fvec.Data()[0] = v0;
+      fvec.Data()[1] = v1;
+      fvec.Data()[2] = (v0 == v1) ? -snan : v0;
+      fvecs.push_back(std::move(fvec));
+    }
+  }
+
+  constexpr bst_node_t kDepth = 4;
+  LayoutForTest<kDepth> buffer{sc_tree, cats};
+  std::vector<bst_node_t> layout_nidx(fvecs.size(), 0);
+  buffer.Process(fvecs, fvecs.size(), layout_nidx.data());
+
+  for (std::size_t i = 0; i < fvecs.size(); ++i) {
+    bst_node_t expected = RegTree::kRoot;
+    while (!sc_tree.IsLeaf(expected)) {
+      auto fval = fvecs[i].GetFvalue(sc_tree.SplitIndex(expected));
+      bool const go_left =
+          std::isnan(fval) ? sc_tree.DefaultLeft(expected) : (fval < sc_tree.SplitCond(expected));
+      bst_node_t const next = go_left ? sc_tree.LeftChild(expected) : sc_tree.RightChild(expected);
+      ASSERT_EQ((predictor::GetNextNode<true, false>(sc_tree, expected, fval, cats)), next);
+      expected = next;
+    }
+    ASSERT_EQ(layout_nidx[i], expected) << "Mismatch at row " << i;
   }
 }
 
