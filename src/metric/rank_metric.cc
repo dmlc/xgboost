@@ -96,16 +96,18 @@ double EvalCoxCpu(Context const* ctx, HostDeviceVector<float> const& preds, Meta
   const auto ndata = static_cast<bst_omp_uint>(info.labels.Size());
   const auto& label_order = info.LabelAbsSort(ctx);
 
-  // pre-compute a sum for the denominator
-  double exp_p_sum = 0;  // we use double because we might need the precision with large datasets
-
+  // Pre-compute the denominators: the sum over the rows from i on. Adding from the last row backwards
+  // keeps the small sums exact, subtracting from the total leaves only rounding error after a
+  // dominant row.
   const auto& h_preds = preds.ConstHostVector();
-  for (std::size_t i = 0; i < ndata; ++i) {
-    exp_p_sum += h_preds[i];
+  std::vector<double> suffix_sum(ndata);
+  double exp_p_sum = 0;  // we use double because we might need the precision with large datasets
+  for (std::size_t i = ndata; i > 0; --i) {
+    exp_p_sum += h_preds[label_order[i - 1]];
+    suffix_sum[i - 1] = exp_p_sum;
   }
 
   double out = 0;
-  double accumulated_sum = 0;
   bst_omp_uint num_events = 0;
   const auto& labels = info.labels.HostView();
   for (bst_omp_uint i = 0; i < ndata; ++i) {
@@ -117,10 +119,8 @@ double EvalCoxCpu(Context const* ctx, HostDeviceVector<float> const& preds, Meta
     }
 
     // only update the denominator after we move forward in time (labels are sorted)
-    accumulated_sum += h_preds[ind];
-    if (i == ndata - 1 || std::abs(label) < std::abs(labels(label_order[i + 1]))) {
-      exp_p_sum -= accumulated_sum;
-      accumulated_sum = 0;
+    if (i + 1 < ndata && std::abs(label) < std::abs(labels(label_order[i + 1]))) {
+      exp_p_sum = suffix_sum[i + 1];
     }
   }
 

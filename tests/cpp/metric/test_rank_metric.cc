@@ -42,6 +42,9 @@ TEST(Metric, CoxKernel) {
     EXPECT_NEAR(GetMetricEval(metric.get(), {2, 1, 4, 3}, {1, -1, 2, 3}), expected, 1e-6);
     EXPECT_NEAR(GetMetricEval(metric.get(), {2, 1, 4, 3}, {1, -1, 2, 3}, {1, 2, 3, 4}), expected,
                 1e-6);
+    // The risk sets after a dominant hazard keep their precision.
+    expected = std::log(2.0) / 3.0;
+    EXPECT_NEAR(GetMetricEval(metric.get(), {1e20f, 1, 1}, {1, 2, 3}), expected, 1e-6);
   }
 }
 

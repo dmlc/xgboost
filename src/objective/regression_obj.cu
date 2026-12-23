@@ -92,19 +92,20 @@ class CoxRegression : public ObjFunction {
           << "Number of weights should be equal to number of data points.";
     }
 
-    // pre-compute a sum
+    // Pre-compute the sum over the rows from i on. Adding from the last row backwards keeps the small
+    // sums exact, subtracting from the total leaves only rounding error after a dominant row.
+    std::vector<double> suffix_sum(ndata);
     double exp_p_sum = 0;  // we use double because we might need the precision with large datasets
-    for (omp_ulong i = 0; i < ndata; ++i) {
-      exp_p_sum += std::exp(preds_h[label_order[i]]);
+    for (omp_ulong i = ndata; i > 0; --i) {
+      exp_p_sum += std::exp(static_cast<double>(preds_h[label_order[i - 1]]));
+      suffix_sum[i - 1] = exp_p_sum;
     }
 
     // start calculating grad and hess
     const auto& labels = info.labels.HostView();
     double r_k = 0;
     double s_k = 0;
-    double last_exp_p = 0.0;
     double last_abs_y = 0.0;
-    double accumulated_sum = 0;
     for (omp_ulong i = 0; i < ndata; ++i) {  // NOLINT(*)
       const size_t ind = label_order[i];
       const double p = preds_h[ind];
@@ -115,10 +116,8 @@ class CoxRegression : public ObjFunction {
 
       // only update the denominator after we move forward in time (labels are sorted)
       // this is Breslow's method for ties
-      accumulated_sum += last_exp_p;
       if (last_abs_y < abs_y) {
-        exp_p_sum -= accumulated_sum;
-        accumulated_sum = 0;
+        exp_p_sum = suffix_sum[i];
       } else {
         CHECK(last_abs_y <= abs_y) << "CoxRegression: labels must be in sorted order, "
                                    << "MetaInfo::LabelArgsort failed!";
@@ -134,7 +133,6 @@ class CoxRegression : public ObjFunction {
       gpair(ind) = GradientPair(grad * w, hess * w);
 
       last_abs_y = abs_y;
-      last_exp_p = exp_p;
     }
   }
   std::vector<bst_ulong> PredTransform(HostDeviceVector<bst_float>* io_preds,
