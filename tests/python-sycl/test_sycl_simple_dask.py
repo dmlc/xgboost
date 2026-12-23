@@ -1,3 +1,5 @@
+from typing import Any, Dict
+
 import dask.array as da
 import dask.distributed
 
@@ -5,7 +7,12 @@ from xgboost import dask as dxgb
 from xgboost import testing as tm
 
 
-def train_result(client, param, dtrain, num_rounds):
+def train_result(
+    client: dask.distributed.Client,
+    param: Dict[str, Any],
+    dtrain: dxgb.DaskDMatrix,
+    num_rounds: int,
+) -> dxgb.TrainReturnT:
     result = dxgb.train(
         client,
         param,
@@ -19,11 +26,11 @@ def train_result(client, param, dtrain, num_rounds):
 
 class TestSYCLDask:
     # The simplest test verify only one node training.
-    def test_simple(self):
+    def test_simple(self) -> None:
         cluster = dask.distributed.LocalCluster(n_workers=1)
         client = dask.distributed.Client(cluster)
 
-        param = {}
+        param: Dict[str, Any] = {}
         param["tree_method"] = "hist"
         param["device"] = "sycl"
         param["verbosity"] = 0

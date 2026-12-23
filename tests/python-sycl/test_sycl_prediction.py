@@ -1,4 +1,5 @@
 import unittest
+from typing import Any, Dict
 
 import numpy as np
 import pytest
@@ -12,7 +13,7 @@ rng = np.random.RandomState(1994)
 
 
 class TestSYCLPredict(unittest.TestCase):
-    def test_predict(self):
+    def test_predict(self) -> None:
         iterations = 10
         np.random.seed(1)
         test_num_rows = [10, 1000, 5000]
@@ -32,7 +33,7 @@ class TestSYCLPredict(unittest.TestCase):
                     label=[0, 1] * int(num_rows / 2),
                 )
                 watchlist = [(dtrain, "train"), (dval, "validation")]
-                res = {}
+                res: Dict[str, Any] = {}
                 param = {
                     "objective": "binary:logistic",
                     "eval_metric": "logloss",
@@ -59,7 +60,7 @@ class TestSYCLPredict(unittest.TestCase):
                 np.testing.assert_allclose(cpu_pred_test, sycl_pred_test, rtol=1e-6)
 
     @pytest.mark.skipif(**tm.no_sklearn())
-    def test_multi_predict(self):
+    def test_multi_predict(self) -> None:
         from sklearn.datasets import make_regression
         from sklearn.model_selection import train_test_split
 
@@ -85,7 +86,7 @@ class TestSYCLPredict(unittest.TestCase):
         assert np.allclose(predict0, cpu_predict)
 
     @pytest.mark.skipif(**tm.no_sklearn())
-    def test_sklearn(self):
+    def test_sklearn(self) -> None:
         m, n = 15000, 14
         tr_size = 2500
         X = np.random.rand(m, n)
@@ -119,7 +120,9 @@ class TestSYCLPredict(unittest.TestCase):
         strategies.integers(1, 10), tm.make_dataset_strategy(), shap_parameter_strategy
     )
     @settings(deadline=None)
-    def test_shap(self, num_rounds, dataset, param):
+    def test_shap(
+        self, num_rounds: int, dataset: tm.TestDataset, param: Dict[str, Any]
+    ) -> None:
         param.update({"tree_method": "hist", "device": "cpu"})
         param = dataset.set_params(param)
         dmat = dataset.get_dmat()
@@ -135,7 +138,9 @@ class TestSYCLPredict(unittest.TestCase):
         strategies.integers(1, 10), tm.make_dataset_strategy(), shap_parameter_strategy
     )
     @settings(deadline=None, max_examples=20)
-    def test_shap_interactions(self, num_rounds, dataset, param):
+    def test_shap_interactions(
+        self, num_rounds: int, dataset: tm.TestDataset, param: Dict[str, Any]
+    ) -> None:
         param.update({"tree_method": "hist", "device": "cpu"})
         param = dataset.set_params(param)
         dmat = dataset.get_dmat()

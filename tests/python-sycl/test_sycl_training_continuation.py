@@ -1,4 +1,5 @@
 import json
+from typing import Any
 
 import numpy as np
 
@@ -8,7 +9,7 @@ rng = np.random.RandomState(1994)
 
 
 class TestSYCLTrainingContinuation:
-    def run_training_continuation(self, use_json):
+    def run_training_continuation(self, use_json: bool) -> None:
         kRows = 64
         kCols = 32
         X = rng.randn(kRows, kCols)
@@ -28,7 +29,7 @@ class TestSYCLTrainingContinuation:
         bst_1 = xgb.train(params, dtrain, num_boost_round=32, xgb_model=bst_1)
         dump_1 = bst_1.get_dump(dump_format="json")
 
-        def recursive_compare(obj_0, obj_1):
+        def recursive_compare(obj_0: Any, obj_1: Any) -> None:
             if isinstance(obj_0, float):
                 assert np.isclose(obj_0, obj_1, atol=1e-6)
             elif isinstance(obj_0, str):
@@ -54,8 +55,8 @@ class TestSYCLTrainingContinuation:
             obj_1 = json.loads(dump_1[i])
             recursive_compare(obj_0, obj_1)
 
-    def test_sycl_training_continuation_binary(self):
+    def test_sycl_training_continuation_binary(self) -> None:
         self.run_training_continuation(False)
 
-    def test_sycl_training_continuation_json(self):
+    def test_sycl_training_continuation_json(self) -> None:
         self.run_training_continuation(True)
