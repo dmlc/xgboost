@@ -340,11 +340,12 @@ def test_ranking_metric_singleton_group(weighted: bool) -> None:
     if weighted:
         data.set_weight([1.0, 2.0, 4.0])
     metric = xgb.sklearn.ltr_metric_decorator(roc_auc_score, n_jobs=2)
-    name, score = metric(np.array([0.1, 0.9, 0.5, 0.8, 0.2]), data)
+    name, score = metric(np.array([0.4, 0.4, 0.5, 0.8, 0.2]), data)
 
-    # Query AUCs are 1, the singleton fallback of 1, and 0.
+    # A tie, the singleton fallback, and a reversed ranking score 0.5, 1, and 0.
+    # Distinct scores make swapping any two query weights observable.
     assert name == "roc_auc_score"
-    assert score == pytest.approx(3 / 7 if weighted else 2 / 3)
+    assert score == pytest.approx(5 / 14 if weighted else 1 / 2)
 
 
 @pytest.mark.skipif(**tm.no_pandas())
