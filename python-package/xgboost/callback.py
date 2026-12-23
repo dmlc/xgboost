@@ -615,7 +615,8 @@ class TrainingCheckPoint(TrainingCallback):
         When set to True, all training parameters will be saved in pickle format,
         instead of saving only the model.
     interval :
-        Interval of checkpointing.  Checkpointing is slow so setting a larger number can
+        Number of boosting rounds between checkpoints. The first checkpoint is saved
+        after this many rounds. Checkpointing is slow so setting a larger number can
         reduce performance hit.
 
     """
@@ -642,6 +643,7 @@ class TrainingCheckPoint(TrainingCallback):
         return model
 
     def after_iteration(self, model: _Model, epoch: int, evals_log: EvalsLog) -> bool:
+        self._epoch += 1
         if self._epoch == self._iterations:
             path = os.path.join(
                 self._path,
@@ -658,5 +660,4 @@ class TrainingCheckPoint(TrainingCallback):
                         pickle.dump(model, fd)
                 else:
                     model.save_model(path)
-        self._epoch += 1
         return False

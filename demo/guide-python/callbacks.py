@@ -97,15 +97,13 @@ def check_point_callback() -> None:
     rounds = 2
 
     def check(as_pickle: bool) -> None:
-        for i in range(0, 10, rounds):
-            if i == 0:
-                continue
+        for i in range(rounds, 11, rounds):
             if as_pickle:
-                path = os.path.join(tmpdir, "model_" + str(i) + ".pkl")
+                path = os.path.join(tmpdir, "model_" + str(i - 1) + ".pkl")
             else:
                 path = os.path.join(
                     tmpdir,
-                    f"model_{i}.{xgb.callback.TrainingCheckPoint.default_format}",
+                    f"model_{i - 1}.{xgb.callback.TrainingCheckPoint.default_format}",
                 )
             assert os.path.exists(path)
 
