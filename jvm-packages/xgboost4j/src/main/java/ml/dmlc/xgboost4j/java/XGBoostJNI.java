@@ -142,6 +142,9 @@ public class XGBoostJNI {
   public final static native int XGBoosterDumpModelExWithFeatures(
       long handle, String[] feature_names, int with_stats, String format, String[][] out_strings);
 
+  public final static native int XGBoosterFeatureScore(long handle, String config,
+      String[][] features, float[][] scores);
+
   public final static native int XGBoosterGetAttrNames(long handle, String[][] out_strings);
 
   public final static native int XGBoosterGetAttr(long handle, String key, String[] out_string);

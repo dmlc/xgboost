@@ -22,10 +22,12 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.Files;
 import java.util.*;
 import java.util.concurrent.*;
 
 import static org.junit.Assert.assertArrayEquals;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.fail;
 
 /**
@@ -720,63 +722,57 @@ public class BoosterImplTest {
   }
 
   @Test
-  public void testGetFeatureScore() throws XGBoostError {
-    DMatrix trainMat = new DMatrix(this.train_uri);
-    DMatrix testMat = new DMatrix(this.test_uri);
+  public void testGetFeatureScore() throws XGBoostError, IOException {
+    Booster booster = trainBooster(new DMatrix(train_uri), new DMatrix(test_uri));
+    String featureMap = "../../demo/data/featmap.txt";
+    String[] names = Files.readAllLines(new File(featureMap).toPath()).stream()
+        .map(line -> line.split("\\t")[1]).toArray(String[]::new);
 
-    Booster booster = trainBooster(trainMat, testMat);
-    String[] featureNames = new String[126];
-    for(int i = 0; i < 126; i++) featureNames[i] = "test_feature_name_" + i;
-    Map<String, Integer> scoreMap = booster.getFeatureScore(featureNames);
-    for (String fName: scoreMap.keySet()) TestCase.assertTrue(fName.startsWith("test_feature_name_"));
+    Map<String, Integer> counts = booster.getFeatureScore(featureMap);
+    TestCase.assertFalse(counts.isEmpty());
+    TestCase.assertEquals(booster.getFeatureScore(names), counts);
+    Map<String, Double> weights = booster.getScore(featureMap, "weight");
+    TestCase.assertEquals(counts.keySet(), weights.keySet());
+    counts.forEach((name, count) ->
+        TestCase.assertEquals(count.doubleValue(), weights.get(name), 0));
+    assertThrows(XGBoostError.class, () -> booster.getFeatureScore(new String[]{"too_few"}));
   }
 
   @Test
-  public void testGetFeatureImportanceGain() throws XGBoostError {
-    DMatrix trainMat = new DMatrix(this.train_uri);
-    DMatrix testMat = new DMatrix(this.test_uri);
+  public void testCategoricalFeatureScores() throws XGBoostError {
+    DMatrix train = new DMatrix(new float[]{0, 0, 0, 0, 1, 0, 1, 0}, 4, 2);
+    train.setLabel(new float[]{0, 0, 2, 2});
+    train.setFeatureNames(new String[]{"category", "unused"});
+    train.setFeatureTypes(new String[]{"c", "q"});
+    Map<String, Object> params = new HashMap<>();
+    params.put("tree_method", "hist");
+    params.put("max_depth", 1);
+    params.put("lambda", 0);
+    params.put("eta", 0.5);
+    Booster booster = XGBoost.train(train, params, 2, Collections.emptyMap(), null, null);
 
-    Booster booster = trainBooster(trainMat, testMat);
-    String[] featureNames = new String[126];
-    for(int i = 0; i < 126; i++) featureNames[i] = "test_feature_name_" + i;
-    Map<String, Double> scoreMap = booster.getScore(featureNames, "gain");
-    for (String fName: scoreMap.keySet()) TestCase.assertTrue(fName.startsWith("test_feature_name_"));
+    // Each split covers four rows. Halving the residuals reduces gain from 4 to 1.
+    TestCase.assertEquals(Collections.singletonMap("category", 2),
+        booster.getFeatureScore((String) null));
+    TestCase.assertEquals(Collections.singletonMap("category", 4.0),
+        booster.getScore((String) null, "cover"));
+    TestCase.assertEquals(Collections.singletonMap("category", 8.0),
+        booster.getScore((String) null, "total_cover"));
+    String[] names = {"custom", "unused"};
+    TestCase.assertEquals(Collections.singletonMap("custom", 2), booster.getFeatureScore(names));
+    TestCase.assertEquals(Collections.singletonMap("custom", 2.5), booster.getScore(names, "gain"));
+    TestCase.assertEquals(Collections.singletonMap("custom", 5.0),
+        booster.getScore(names, "total_gain"));
   }
 
   @Test
-  public void testGetFeatureImportanceTotalGain() throws XGBoostError {
-    DMatrix trainMat = new DMatrix(this.train_uri);
-    DMatrix testMat = new DMatrix(this.test_uri);
-
-    Booster booster = trainBooster(trainMat, testMat);
-    String[] featureNames = new String[126];
-    for(int i = 0; i < 126; i++) featureNames[i] = "test_feature_name_" + i;
-    Map<String, Double> scoreMap = booster.getScore(featureNames, "total_gain");
-    for (String fName: scoreMap.keySet()) TestCase.assertTrue(fName.startsWith("test_feature_name_"));
-  }
-
-  @Test
-  public void testGetFeatureImportanceCover() throws XGBoostError {
-    DMatrix trainMat = new DMatrix(this.train_uri);
-    DMatrix testMat = new DMatrix(this.test_uri);
-
-    Booster booster = trainBooster(trainMat, testMat);
-    String[] featureNames = new String[126];
-    for(int i = 0; i < 126; i++) featureNames[i] = "test_feature_name_" + i;
-    Map<String, Double> scoreMap = booster.getScore(featureNames, "cover");
-    for (String fName: scoreMap.keySet()) TestCase.assertTrue(fName.startsWith("test_feature_name_"));
-  }
-
-  @Test
-  public void testGetFeatureImportanceTotalCover() throws XGBoostError {
-    DMatrix trainMat = new DMatrix(this.train_uri);
-    DMatrix testMat = new DMatrix(this.test_uri);
-
-    Booster booster = trainBooster(trainMat, testMat);
-    String[] featureNames = new String[126];
-    for(int i = 0; i < 126; i++) featureNames[i] = "test_feature_name_" + i;
-    Map<String, Double> scoreMap = booster.getScore(featureNames, "total_cover");
-    for (String fName: scoreMap.keySet()) TestCase.assertTrue(fName.startsWith("test_feature_name_"));
+  public void testNoFeatureScores() throws XGBoostError {
+    DMatrix train = new DMatrix(new float[]{1, 1}, 2, 1);
+    train.setLabel(new float[]{0, 1});
+    Booster booster = XGBoost.train(train, Collections.emptyMap(), 1, Collections.emptyMap(),
+        null, null);
+    TestCase.assertTrue(booster.getFeatureScore((String) null).isEmpty());
+    TestCase.assertTrue(booster.getScore((String) null, "gain").isEmpty());
   }
 
   @Test
