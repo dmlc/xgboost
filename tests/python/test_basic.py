@@ -303,6 +303,23 @@ class TestBasic:
         assert isinstance(cv, dict)
         assert len(cv) == (4)
 
+    @pytest.mark.skipif(**tm.no_sklearn())
+    def test_cv_splitter_label_bounds(self) -> None:
+        from sklearn.model_selection import KFold
+
+        rng = np.random.default_rng(0)
+        X = rng.normal(size=(64, 3))
+        y = rng.uniform(1.0, 2.0, size=64)
+        dm = xgb.DMatrix(X, label_lower_bound=y, label_upper_bound=y + 1.0)
+        params = {"objective": "survival:aft"}
+
+        kf = KFold(n_splits=4)
+        res = xgb.cv(params, dm, num_boost_round=2, folds=kf, as_pandas=False)
+        expected = xgb.cv(
+            params, dm, num_boost_round=2, folds=list(kf.split(X)), as_pandas=False
+        )
+        assert res == expected
+
     def test_cv_explicit_fold_indices_labels(self):
         params = {"max_depth": 2, "eta": 1, "objective": "reg:squarederror"}
         N = 100
