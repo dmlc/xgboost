@@ -32,8 +32,6 @@
 #include "xgboost/logging.h"        // for CHECK_EQ
 
 namespace xgboost::data {
-void TryDeleteCacheFile(const std::string& file);
-
 std::string MakeCachePrefix(std::string cache_prefix);
 
 auto constexpr InvalidPageSize() { return std::numeric_limits<bst_idx_t>::max(); }
@@ -42,24 +40,20 @@ auto constexpr InvalidPageSize() { return std::numeric_limits<bst_idx_t>::max();
  * @brief Information about the cache including path and page offsets.
  */
 struct Cache {
-  // whether the write to the cache is complete
-  bool written;
-  bool on_host;
-  std::string name;
-  std::string format;
-  // offset into binary cache file.
-  std::vector<bst_idx_t> offset;
+  bool written{false};  // Whether the write to the cache is complete.
+  bool const on_host;
+  bool file_created{false};
+  std::string const name;
+  // Offset into binary cache file.
+  std::vector<bst_idx_t> offset{0};
 
-  Cache(bool w, std::string n, std::string fmt, bool on_host)
-      : written{w}, on_host{on_host}, name{std::move(n)}, format{std::move(fmt)}, offset{0} {}
+  Cache(std::string name, bool on_host) : on_host{on_host}, name{std::move(name)} {}
+  Cache(Cache const&) = delete;
+  Cache& operator=(Cache const&) = delete;
+  ~Cache();
 
-  [[nodiscard]] static std::string ShardName(std::string name, std::string format) {
-    CHECK_EQ(format.front(), '.');
-    return name + format;
-  }
-
-  [[nodiscard]] std::string ShardName() const { return ShardName(this->name, this->format); }
-  [[nodiscard]] bool OnHost() const { return on_host; }
+  // Start a new set of offsets for the same file.
+  [[nodiscard]] std::shared_ptr<Cache> Regenerate();
   /**
    * @brief Record a page with size of n_bytes.
    */
@@ -86,17 +80,6 @@ struct Cache {
   [[nodiscard]] bst_idx_t Size() const { return this->offset.size() - 1; }
 };
 
-inline void DeleteCacheFiles(std::map<std::string, std::shared_ptr<Cache>> const& cache_info) {
-  for (auto const& kv : cache_info) {
-    CHECK(kv.second);
-    auto n = kv.second->ShardName();
-    if (kv.second->OnHost()) {
-      continue;
-    }
-    TryDeleteCacheFile(n);
-  }
-}
-
 [[nodiscard]] inline std::string MakeId(std::string prefix, void const* ptr) {
   std::stringstream ss;
   ss << ptr;
@@ -110,13 +93,13 @@ inline void DeleteCacheFiles(std::map<std::string, std::shared_ptr<Cache>> const
                                            std::string prefix,
                                            std::map<std::string, std::shared_ptr<Cache>>* out) {
   auto& cache_info = *out;
-  auto name = MakeId(std::move(prefix), ptr);
-  auto id = name + format;
+  CHECK_EQ(format.front(), '.');
+  auto id = MakeId(std::move(prefix), ptr) + format;
   auto it = cache_info.find(id);
   if (it == cache_info.cend()) {
-    cache_info[id].reset(new Cache{false, name, format, on_host});
+    cache_info.emplace(id, std::make_shared<Cache>(id, on_host));
     if (!on_host) {
-      LOG(INFO) << "Make cache:" << cache_info[id]->ShardName();
+      LOG(INFO) << "Make cache:" << id;
     }
   }
   return id;
@@ -254,6 +237,8 @@ class SparsePageSourceImpl : public BatchIteratorImpl<S>, public FormatStreamPol
  protected:
   // Prevents calling this iterator from multiple places(or threads).
   std::mutex single_threaded_;
+  // Release mapped pages and prefetch workers before the cache file.
+  std::shared_ptr<Cache> cache_info_;
   // The current page.
   std::shared_ptr<S> page_;
   bool at_end_{false};
@@ -265,8 +250,6 @@ class SparsePageSourceImpl : public BatchIteratorImpl<S>, public FormatStreamPol
   std::uint32_t count_{0};
   // How we pre-fetch the data.
   BatchParam param_;
-
-  std::shared_ptr<Cache> cache_info_;
 
   using Ring = std::vector<std::future<std::shared_ptr<S>>>;
   // A ring storing futures to data.  Since the DMatrix iterator is forward only, we can
@@ -321,7 +304,7 @@ class SparsePageSourceImpl : public BatchIteratorImpl<S>, public FormatStreamPol
         auto page = std::make_shared<S>();
         this->exce_.Run([&] {
           std::unique_ptr<typename FormatStreamPolicy::FormatT> fmt{self->CreatePageFormat(p)};
-          auto name = self->cache_info_->ShardName();
+          auto const& name = self->cache_info_->name;
           auto [offset, length] = self->cache_info_->View(fetch_it);
           std::unique_ptr<typename FormatStreamPolicy::ReaderT> fi{
               self->CreateReader(name, offset, length)};
@@ -352,9 +335,10 @@ class SparsePageSourceImpl : public BatchIteratorImpl<S>, public FormatStreamPol
     timer.Start();
     auto fmt{this->CreatePageFormat(this->param_)};
 
-    auto name = cache_info_->ShardName();
     std::unique_ptr<typename FormatStreamPolicy::WriterT> fo{
-        this->CreateWriter(StringView{name}, this->Iter())};
+        this->CreateWriter(StringView{cache_info_->name}, this->Iter())};
+    // A failed first write can leave a partial file even before we record any offsets.
+    cache_info_->file_created = !cache_info_->on_host;
     auto bytes = fmt->Write(*page_, fo.get());
 
     timer.Stop();
@@ -371,10 +355,10 @@ class SparsePageSourceImpl : public BatchIteratorImpl<S>, public FormatStreamPol
  public:
   SparsePageSourceImpl(float missing, int nthreads, bst_feature_t n_features,
                        std::shared_ptr<Cache> cache)
-      : missing_{missing},
+      : cache_info_{std::move(cache)},
+        missing_{missing},
         nthreads_{nthreads},
         n_features_{n_features},
-        cache_info_{std::move(cache)},
         workers_{StringView{"ext-mem"}, std::max(2, std::min(nthreads, 16)), InitNewThread{}} {
     monitor_.Init(typeid(S).name());  // not pretty, but works for basic profiling
   }

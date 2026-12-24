@@ -1,5 +1,5 @@
 /**
- * Copyright 2014-2025, XGBoost Contributors
+ * Copyright 2014-2026, XGBoost Contributors
  * \file sparse_page_dmatrix.cc
  *
  * \brief The external memory version of Page Iterator.
@@ -11,7 +11,6 @@
 #include <memory>     // for make_shared
 #include <string>     // for string
 #include <utility>    // for move
-#include <variant>    // for visit
 
 #include "../common/error_msg.h"  // for InconsistentCategories, CacheHostRatio
 #include "batch_utils.h"          // for RegenGHist
@@ -87,17 +86,6 @@ SparsePageDMatrix::SparsePageDMatrix(DataIterHandle iter_handle, DMatrixHandle p
   SyncCategories(&ctx, info_.Cats(), info_.num_row_ == 0);
 }
 
-SparsePageDMatrix::~SparsePageDMatrix() {
-  // Clear out all resources before deleting the cache file.
-  sparse_page_source_.reset();
-  std::visit([](auto &&ptr) { ptr.reset(); }, ellpack_page_source_);
-  column_source_.reset();
-  sorted_column_source_.reset();
-  ghist_index_source_.reset();
-
-  DeleteCacheFiles(cache_info_);
-}
-
 void SparsePageDMatrix::InitializeSparsePage(Context const *ctx) {
   auto id = MakeCache(this, ".row.page", false, cache_prefix_, &cache_info_);
   // Don't use proxy DMatrix once this is already initialized, this allows users to
@@ -165,8 +153,7 @@ BatchSet<GHistIndexMatrix> SparsePageDMatrix::GetGradientIndex(Context const *ct
   auto id = MakeCache(this, ".gradient_index.page", false, cache_prefix_, &cache_info_);
   if (!cache_info_.at(id)->written || detail::RegenGHist(batch_param_, param)) {
     this->InitializeSparsePage(ctx);
-    cache_info_.erase(id);
-    id = MakeCache(this, ".gradient_index.page", false, cache_prefix_, &cache_info_);
+    cache_info_.at(id) = cache_info_.at(id)->Regenerate();
     LOG(INFO) << "Generating new Gradient Index.";
     // Use sorted sketch for approx.
     auto sorted_sketch = param.regen;

@@ -31,7 +31,6 @@ class ExtMemQuantileDMatrix : public QuantileDMatrix {
   ExtMemQuantileDMatrix(DataIterHandle iter_handle, DMatrixHandle proxy,
                         std::shared_ptr<DMatrix> ref, DataIterResetCallback *reset,
                         XGDMatrixCallbackNext *next, bst_bin_t max_bin, ExtMemConfig const &config);
-  ~ExtMemQuantileDMatrix() override;
 
   [[nodiscard]] std::int32_t NumBatches() const override { return n_batches_; }
   [[nodiscard]] std::vector<bst_idx_t> BatchPtr() const override { return this->batch_ptr_; }
