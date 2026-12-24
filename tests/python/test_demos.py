@@ -2,7 +2,9 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from runpy import run_path
 
+import numpy as np
 import pytest
 
 import xgboost
@@ -114,8 +116,10 @@ def test_generalized_linear_model_demo() -> None:
 
 def test_cross_validation_demo() -> None:
     script = os.path.join(PYTHON_DEMO_DIR, "cross_validation.py")
-    cmd = [PYTHON, script]
-    subprocess.check_call(cmd)
+    demo = run_path(script)
+    margins = np.array([-2.0, 0.0, 2.0, -1.0])
+    data = xgboost.DMatrix(margins[:, None], label=[0, 0, 1, 1])
+    assert demo["evalerror"](margins, data) == ("error", 0.25)
 
 
 def test_external_memory_demo() -> None:
