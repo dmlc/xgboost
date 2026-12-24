@@ -1190,6 +1190,50 @@ def test_predict_all_empty_dask_dmatrix(client: "Client") -> None:
         np.testing.assert_array_equal(result.compute(), ref)
 
 
+@pytest.mark.parametrize("client_kwargs", [{"threads_per_worker": 1}], indirect=True)
+@pytest.mark.parametrize(
+    "as_dataframe, strict_shape", [(False, False), (False, True), (True, False)]
+)
+@pytest.mark.parametrize("iteration_range", [(0, 0), (0, 2), (0, 3)])
+def test_predict_iteration_range_direct(
+    client: "Client",
+    as_dataframe: bool,
+    strict_shape: bool,
+    iteration_range: Tuple[int, int],
+) -> None:
+    import pandas as pd
+
+    data = np.arange(32, dtype=np.float32).reshape(16, 2)
+    train = xgb.DMatrix(data, label=data[:, 0] > 15, nthread=1)
+    booster = xgb.train({"tree_method": "hist", "nthread": 1}, train, 4)
+    if as_dataframe:
+        collection = dd.from_pandas(pd.DataFrame(data), npartitions=2)
+    else:
+        collection = da.from_array(data, chunks=(8, 2))
+
+    ref = booster.predict(
+        train,
+        pred_leaf=True,
+        iteration_range=iteration_range,
+        strict_shape=strict_shape,
+    )
+    result = dxgb.predict(
+        client,
+        booster,
+        collection,
+        pred_leaf=True,
+        iteration_range=iteration_range,
+        strict_shape=strict_shape,
+    )
+    if as_dataframe:
+        actual = result.compute()
+        assert list(result.columns) == list(range(ref.shape[1]))
+    else:
+        assert result.shape == ref.shape
+        actual = result.compute()
+    np.testing.assert_array_equal(actual, ref)
+
+
 def test_predict_with_meta(client: "Client") -> None:
     X, y, w = generate_array(with_weights=True)
     assert w is not None
