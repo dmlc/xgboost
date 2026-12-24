@@ -14,7 +14,7 @@ https://scikit-learn.org/stable/auto_examples/ensemble/plot_gradient_boosting_qu
 
 This example also trains ``reg:expectileerror``. Expectiles are asymmetric means,
 not percentiles, but they can be used to construct tail-sensitive bands around the
-conditional mean.
+conditional mean. The 0.05 and 0.95 expectiles do not imply 90% coverage.
 
     .. versionadded:: 3.3.0
 
@@ -149,7 +149,7 @@ def plot_prediction_intervals(
     fig, axes = plt.subplots(2, 1, figsize=(10, 12), sharex=True, sharey=True)
 
     def plot_band(
-        ax: "plt.Axes", pred: np.ndarray, title: str, center_label: str
+        ax: "plt.Axes", pred: np.ndarray, title: str, center_label: str, band_label: str
     ) -> None:
         ax.plot(grid, f(grid), "g:", linewidth=3, label=r"$f(x) = x\,\sin(x)$")
         ax.plot(
@@ -165,7 +165,7 @@ def plot_prediction_intervals(
         ax.plot(grid, pred[:, 0], "k-")
         ax.plot(grid, pred[:, 2], "k-")
         ax.fill_between(
-            grid.ravel(), pred[:, 0], pred[:, 2], alpha=0.3, label="90% band"
+            grid.ravel(), pred[:, 0], pred[:, 2], alpha=0.3, label=band_label
         )
         ax.set_title(title)
         ax.set_ylabel("$y$")
@@ -177,12 +177,14 @@ def plot_prediction_intervals(
         predictions["quantile"],
         "Quantile regression interval",
         "Predicted median",
+        "0.05 and 0.95 quantiles",
     )
     plot_band(
         axes[1],
         predictions["expectile"],
         "Expectile regression band",
         "Predicted 0.5 expectile",
+        "0.05 and 0.95 expectiles",
     )
     axes[1].set_xlabel("$x$")
     fig.tight_layout()
