@@ -87,8 +87,8 @@ def logregobj(preds: np.ndarray, dtrain: xgb.DMatrix) -> Tuple[np.ndarray, np.nd
 
 def evalerror(preds: np.ndarray, dtrain: xgb.DMatrix) -> Tuple[str, float]:
     labels = dtrain.get_label()
-    preds = 1.0 / (1.0 + np.exp(-preds))
-    return "error", float(sum(labels != (preds > 0.0))) / len(labels)
+    # With a custom objective, a raw margin of zero corresponds to probability 0.5.
+    return "error", float(np.mean(labels != (preds > 0.0)))
 
 
 param = {"max_depth": 2, "eta": 1}

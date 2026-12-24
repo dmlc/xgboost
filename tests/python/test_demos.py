@@ -114,8 +114,9 @@ def test_generalized_linear_model_demo() -> None:
 
 def test_cross_validation_demo() -> None:
     script = os.path.join(PYTHON_DEMO_DIR, "cross_validation.py")
-    cmd = [PYTHON, script]
-    subprocess.check_call(cmd)
+    # The demo calls xgb.cv, which seeds NumPy's global RNG.
+    check = Path(__file__).with_name("check_cross_validation.py")
+    subprocess.check_call([PYTHON, check, script])
 
 
 def test_external_memory_demo() -> None:
