@@ -6,6 +6,7 @@
 #ifndef XGBOOST_METRIC_ERROR_METRIC_H_
 #define XGBOOST_METRIC_ERROR_METRIC_H_
 
+#include <cmath>    // for fpclassify
 #include <limits>   // for numeric_limits
 #include <locale>   // for locale
 #include <sstream>  // for istringstream, ostringstream
@@ -64,20 +65,11 @@ struct EvalError {
     }
     std::istringstream in{value};
     in.imbue(std::locale::classic());
-    if (in >> *threshold) {
-      return in.eof();
-    }
-    // libc++ sets failbit for representable subnormal floats. Retry those
-    // values at double precision without changing normal float rounding.
-    in.clear();
-    in.seekg(0);
-    double parsed;
-    constexpr auto kMin = std::numeric_limits<bst_float>::min();
-    if (!(in >> parsed) || !in.eof() || !(parsed > -kMin && parsed < kMin)) {
-      return false;
-    }
-    *threshold = static_cast<bst_float>(parsed);
-    return *threshold != 0.0f;
+    *threshold = 0.0f;
+    in >> *threshold;
+    // libc++ can set failbit for underflow while still storing the correctly
+    // rounded subnormal. Parsing again through double can round it twice.
+    return in.eof() && (in || std::fpclassify(*threshold) == FP_SUBNORMAL);
   }
 
   bst_float threshold_;

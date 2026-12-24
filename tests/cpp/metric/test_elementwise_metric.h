@@ -236,6 +236,10 @@ inline void VerifyError(DeviceOrd device) {
               0.45f, 0.001f);
   delete metric;
 
+  // Just below the midpoint between the first two positive subnormal floats.
+  std::unique_ptr<Metric> below{Metric::Create("error@2.1019476964872256e-45", &ctx)};
+  EXPECT_STREQ(below->Name(), "error@1.4013e-45");
+
   std::unique_ptr<Metric> tiny{Metric::Create("error@1e-40", &ctx)};
   std::unique_ptr<Metric> restored{Metric::Create(tiny->Name(), &ctx)};
   EXPECT_STREQ(restored->Name(), "error@9.99995e-41");
