@@ -397,8 +397,28 @@ def test_categorical_ohe(tree_method: str) -> None:
     )
 
 
-def test_invalid_cat_batches() -> None:
+def test_invalid_cat_batches(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
     check_invalid_cat_batches("cpu")
+    assert not list(tmp_path.glob("*.page"))
+
+
+@pytest.mark.parametrize("dmatrix", [xgb.DMatrix, xgb.ExtMemQuantileDMatrix])
+def test_cache_cleanup_on_iterator_error(
+    tmp_path: Path, dmatrix: type[xgb.DMatrix]
+) -> None:
+    class FailingIter(SingleBatch):
+        def next(self, input_data: Callable) -> bool:
+            # Fail after writing the first page, even for multi-pass iterators.
+            if list(tmp_path.glob("*.page")):
+                raise ValueError("iteration failed")
+            return super().next(input_data)
+
+    it = FailingIter(data=np.ones((4, 2)))
+    it.cache_prefix = str(tmp_path)
+    with pytest.raises(ValueError, match="iteration failed"):
+        dmatrix(it)
+    assert not list(tmp_path.glob("*.page"))
 
 
 def test_uneven_sizes() -> None:

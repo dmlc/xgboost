@@ -713,6 +713,19 @@ class SingleBatchInternalIter(DataIter):  # pylint: disable=R0902
         self.it = 0
 
 
+def _check_iter(it: DataIter, ret: int, handle: ctypes.c_void_p) -> ctypes.c_void_p:
+    # A callback error looks like end-of-data to C++, which can return a valid
+    # matrix. Free it before propagating the original Python exception.
+    try:
+        it.reraise()
+    except Exception:
+        if handle:
+            _check_call(_LIB.XGDMatrixFree(handle))
+        raise
+    _check_call(ret)
+    return handle
+
+
 class DMatrix:  # pylint: disable=too-many-instance-attributes,too-many-public-methods
     """Data Matrix used in XGBoost.
 
@@ -929,10 +942,7 @@ class DMatrix:  # pylint: disable=too-many-instance-attributes,too-many-public-m
             args,
             ctypes.byref(handle),
         )
-        it.reraise()
-        # delay check_call to throw intermediate exception first
-        _check_call(ret)
-        self.handle = handle
+        self.handle = _check_iter(it, ret, handle)
 
     def __del__(self) -> None:
         if hasattr(self, "handle"):
@@ -1639,10 +1649,7 @@ class QuantileDMatrix(DMatrix, _RefMixIn):
             config,
             ctypes.byref(handle),
         )
-        it.reraise()
-        # delay check_call to throw intermediate exception first
-        _check_call(ret)
-        self.handle = handle
+        self.handle = _check_iter(it, ret, handle)
 
         if ref is not None:
             self.ref = weakref.ref(ref)
@@ -1745,10 +1752,7 @@ class ExtMemQuantileDMatrix(DMatrix, _RefMixIn):
             args,  # config
             ctypes.byref(handle),  # out
         )
-        it.reraise()
-        # delay check_call to throw intermediate exception first
-        _check_call(ret)
-        self.handle = handle
+        self.handle = _check_iter(it, ret, handle)
 
         if ref is not None:
             self.ref = weakref.ref(ref)

@@ -54,14 +54,6 @@ ExtMemQuantileDMatrix::ExtMemQuantileDMatrix(DataIterHandle iter_handle, DMatrix
   SyncCategories(&fmat_ctx_, info_.Cats(), info_.num_row_ == 0);
 }
 
-ExtMemQuantileDMatrix::~ExtMemQuantileDMatrix() {
-  // Clear out all resources before deleting the cache file.
-  ghist_index_source_.reset();
-  std::visit([](auto &&ptr) { ptr.reset(); }, ellpack_page_source_);
-
-  DeleteCacheFiles(cache_info_);
-}
-
 BatchSet<ExtSparsePage> ExtMemQuantileDMatrix::GetExtBatches(Context const *, BatchParam const &) {
   LOG(FATAL) << "Not implemented for `ExtMemQuantileDMatrix`.";
   auto begin_iter =

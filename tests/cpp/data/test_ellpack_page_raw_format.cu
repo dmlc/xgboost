@@ -150,7 +150,7 @@ TEST_P(TestEllpackPageRawFormat, HostIO) {
 
     EllpackCacheStreamPolicy<EllpackPage, EllpackFormatPolicy> policy;
     std::unique_ptr<EllpackPageRawFormat> format{};
-    Cache cache{false, "name", "ellpack", true};
+    Cache cache{"name.ellpack", true};
     for (std::size_t i = 0; i < 3; ++i) {
       auto p_fmat = RandomDataGenerator{100, 14, 0.5}.Seed(i).GenerateDMatrix();
       for (auto const &page : p_fmat->GetBatches<EllpackPage>(&ctx, param)) {
