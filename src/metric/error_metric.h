@@ -6,8 +6,10 @@
 #ifndef XGBOOST_METRIC_ERROR_METRIC_H_
 #define XGBOOST_METRIC_ERROR_METRIC_H_
 
-#include <cstdio>  // for snprintf, sscanf
-#include <limits>  // for numeric_limits
+#include <limits>   // for numeric_limits
+#include <locale>   // for locale
+#include <sstream>  // for istringstream, ostringstream
+#include <string>   // for string
 
 #include "elementwise_metric.h"  // for elementwise kernels
 #include "xgboost/base.h"        // for bst_float
@@ -16,7 +18,7 @@ namespace xgboost::metric {
 struct EvalError {
   explicit EvalError(const char* param) {
     if (param != nullptr) {
-      CHECK_EQ(sscanf(param, "%f", &threshold_), 1)
+      CHECK(ParseThreshold(param, &threshold_))
           << "unable to parse the threshold value for the error metric";
       has_param_ = true;
     } else {
@@ -30,16 +32,21 @@ struct EvalError {
     }
     // The metric name is also its saved configuration. Keep the usual six significant
     // digits when possible, but add enough digits to recover the threshold exactly.
-    static thread_local char name[32];
+    static thread_local std::string name;
     constexpr auto kMaxDigits = std::numeric_limits<bst_float>::max_digits10;
     for (int digits = 6; digits <= kMaxDigits; ++digits) {
-      std::snprintf(name, sizeof(name), "error@%.*g", digits, threshold_);
+      std::ostringstream out;
+      out.imbue(std::locale::classic());
+      out.precision(digits);
+      out << threshold_;
+      auto value = out.str();
       bst_float parsed;
-      if (std::sscanf(name, "error@%f", &parsed) == 1 && parsed == threshold_) {
+      if (digits == kMaxDigits || (ParseThreshold(value, &parsed) && parsed == threshold_)) {
+        name = "error@" + value;
         break;
       }
     }
-    return name;
+    return name.c_str();
   }
 
   [[nodiscard]] XGBOOST_DEVICE bst_float operator()(bst_float label, bst_float pred) const {
@@ -50,6 +57,16 @@ struct EvalError {
   static double GetFinal(double esum, double wsum) { return wsum == 0 ? esum : esum / wsum; }
 
  private:
+  static bool ParseThreshold(std::string value, bst_float* threshold) {
+    // Preserve the optional float suffix accepted by error@0.5f.
+    if (!value.empty() && (value.back() == 'f' || value.back() == 'F')) {
+      value.pop_back();
+    }
+    std::istringstream in{value};
+    in.imbue(std::locale::classic());
+    return (in >> *threshold) && in.eof();
+  }
+
   bst_float threshold_;
   bool has_param_;
 };

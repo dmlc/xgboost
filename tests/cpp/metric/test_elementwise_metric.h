@@ -210,6 +210,7 @@ inline void VerifyError(DeviceOrd device) {
               0.55f, 0.001f);
 
   EXPECT_ANY_THROW(xgboost::Metric::Create("error@abc", &ctx));
+  EXPECT_ANY_THROW(xgboost::Metric::Create("error@0,1", &ctx));
   delete metric;
 
   metric = xgboost::Metric::Create("error@0.5f", &ctx);
