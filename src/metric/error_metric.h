@@ -64,7 +64,20 @@ struct EvalError {
     }
     std::istringstream in{value};
     in.imbue(std::locale::classic());
-    return (in >> *threshold) && in.eof();
+    if (in >> *threshold) {
+      return in.eof();
+    }
+    // libc++ sets failbit for representable subnormal floats. Retry those
+    // values at double precision without changing normal float rounding.
+    in.clear();
+    in.seekg(0);
+    double parsed;
+    constexpr auto kMin = std::numeric_limits<bst_float>::min();
+    if (!(in >> parsed) || !in.eof() || !(parsed > -kMin && parsed < kMin)) {
+      return false;
+    }
+    *threshold = static_cast<bst_float>(parsed);
+    return *threshold != 0.0f;
   }
 
   bst_float threshold_;

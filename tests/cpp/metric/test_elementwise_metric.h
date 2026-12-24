@@ -236,6 +236,10 @@ inline void VerifyError(DeviceOrd device) {
               0.45f, 0.001f);
   delete metric;
 
+  std::unique_ptr<Metric> tiny{Metric::Create("error@1e-40", &ctx)};
+  std::unique_ptr<Metric> restored{Metric::Create(tiny->Name(), &ctx)};
+  EXPECT_STREQ(restored->Name(), "error@9.99995e-41");
+
   std::unique_ptr<Metric> original{Metric::Create("error@0.5000004", &ctx)};
   original->Configure({});
   Json config{Object{}};
