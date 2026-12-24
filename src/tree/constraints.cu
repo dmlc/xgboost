@@ -1,10 +1,11 @@
 /**
  * Copyright 2019-2026, XGBoost contributors
  */
-#include <algorithm>  // for clamp, max, min
-#include <limits>     // for numeric_limits
-#include <string>     // for string
-#include <vector>     // for vector
+#include <algorithm>     // for clamp, max
+#include <cuda/std/bit>  // for bit_ceil
+#include <limits>        // for numeric_limits
+#include <string>        // for string
+#include <vector>        // for vector
 
 #include "../common/cuda_context.cuh"  // for CUDAContext
 #include "../common/cuda_rt_utils.h"   // for GetMpCnt
@@ -73,10 +74,7 @@ void FeatureInteractionConstraintDevice::Reset(Context const* ctx, tree::TrainPa
     state_.emplace(ctx, spec, n_features);
   }
 
-  state_->n_nodes = param.MaxNodes();
-  auto n_words = LBitField64::ComputeStorageSize(this->Features());
   state_->node_constraints.clear();
-  state_->node_constraints.resize(state_->n_nodes * n_words, 0, ctx->CUDACtx()->Stream());
   state_->node_groups.clear();
 }
 
@@ -92,13 +90,13 @@ __global__ void UpdateInteractionConstraints(
     return;
   }
   auto feature = winner.findex;
-  auto parent = inputs[blockIdx.x].parent;
-  auto features_out = feature_masks[winner.nidx];
+  auto parent = inputs[blockIdx.x].parent_work_id;
+  auto features_out = feature_masks[winner.work_id];
   if (blockIdx.y == 0 && threadIdx.x == 0) {
     // A feature outside all groups can still be used repeatedly.
     features_out.Set(feature);
   }
-  auto groups_out = group_masks[winner.nidx];
+  auto groups_out = group_masks[winner.work_id];
   constexpr auto kWarpSize = dh::WarpThreads();
   auto lane = threadIdx.x % kWarpSize;
   auto warps_per_block = blockDim.x / kWarpSize;
@@ -120,22 +118,25 @@ __global__ void UpdateInteractionConstraints(
 
 void FeatureInteractionConstraintDevice::Update(
     Context const* ctx, common::Span<tree::EvaluateSplitInputs const> inputs,
-    common::Span<tree::GPUExpandEntry const> winners, bst_node_t max_nidx) {
+    common::Span<tree::GPUExpandEntry const> winners, bst_node_t max_work_id) {
   if (!state_ || inputs.empty()) {
     return;
   }
   auto& state = *state_;
   CHECK_EQ(inputs.size(), winners.size());
-  CHECK_LT(max_nidx, state.n_nodes);
+  // Work IDs can exceed the final model's node count.
+  auto n_nodes = static_cast<std::size_t>(max_work_id) + 1;
+  auto capacity = cuda::std::bit_ceil(n_nodes);
+  auto feature_words = LBitField64::ComputeStorageSize(this->Features());
+  auto group_words = LBitField64::ComputeStorageSize(state.group_ptr.size() - 1);
   auto stream = ctx->CUDACtx()->Stream();
-  auto n_words = LBitField64::ComputeStorageSize(state.group_ptr.size() - 1);
-  auto required = (static_cast<std::size_t>(max_nidx) + 1) * n_words;
-  if (state.node_groups.size() < required) {
-    auto max_words = static_cast<std::size_t>(state.n_nodes) * n_words;
-    state.node_groups.resize(std::clamp(state.node_groups.size() * 2, required, max_words), 0,
-                             stream);
+  if (state.node_constraints.size() < n_nodes * feature_words) {
+    state.node_constraints.resize(capacity * feature_words, 0, stream);
   }
-  detail::NodeBitFields group_masks{dh::ToSpan(state.node_groups), n_words};
+  if (state.node_groups.size() < n_nodes * group_words) {
+    state.node_groups.resize(capacity * group_words, 0, stream);
+  }
+  detail::NodeBitFields group_masks{dh::ToSpan(state.node_groups), group_words};
   constexpr std::size_t kThreads = 256;
   auto group_tiles = common::DivRoundUp(state.max_groups_per_feature, kThreads / dh::WarpThreads());
   // Spread small batches over the GPU without multiplying large batches by the maximum overlap.
