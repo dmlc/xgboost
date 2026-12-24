@@ -31,6 +31,25 @@ TEST(SplitGain, CalcGainWithL1AndMaxDeltaStep) {
   EXPECT_FLOAT_EQ(CalcGain(param, kGrad, kHess), 2.5f);
 }
 
+TEST(SplitGain, CalcGainPair) {
+  TrainParam param;
+  param.UpdateAllowUnknown(xgboost::Args{{"reg_lambda", "0"}});
+  auto check = [&](GradStats left, GradStats right) {
+    EXPECT_DOUBLE_EQ(CalcGainPair(param, left, right),
+                     CalcGain(param, left) + CalcGain(param, right));
+  };
+  check(GradStats{3, 5}, GradStats{-7, 11});
+  check(GradStats{1, 0}, GradStats{2, 3});
+  check(GradStats{1e100, 1e200}, GradStats{-2e100, 1e200});
+  check(GradStats{1e-100, 1e-200}, GradStats{-2e-100, 1e-200});
+  param.reg_lambda = 1.0f;
+  check(GradStats{3, 5}, GradStats{-7, 11});
+  param.reg_alpha = 0.5f;
+  check(GradStats{3, 5}, GradStats{-7, 11});
+  param.max_delta_step = 0.25f;
+  check(GradStats{3, 5}, GradStats{-7, 11});
+}
+
 TEST(SplitGain, PooledWeight) {
   TrainParam param;
   param.UpdateAllowUnknown(xgboost::Args{{"reg_alpha", "0.5"}, {"reg_lambda", "1"}});
