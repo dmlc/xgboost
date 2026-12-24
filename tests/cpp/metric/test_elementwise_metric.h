@@ -220,6 +220,7 @@ inline void VerifyError(DeviceOrd device) {
               0.55f, 0.001f);
 
   EXPECT_ANY_THROW(xgboost::Metric::Create("error@abc", &ctx));
+  EXPECT_ANY_THROW(xgboost::Metric::Create("error@0,1", &ctx));
   delete metric;
 
   metric = xgboost::Metric::Create("error@0.5f", &ctx);
@@ -244,6 +245,24 @@ inline void VerifyError(DeviceOrd device) {
   EXPECT_NEAR(GetMetricEval(metric, {-0.1f, -0.9f, 0.1f, 0.9f}, {0, 0, 1, 1}, {1, 2, 9, 8}, {}),
               0.45f, 0.001f);
   delete metric;
+
+  // Just below the midpoint between the first two positive subnormal floats.
+  std::unique_ptr<Metric> below{Metric::Create("error@2.1019476964872256e-45", &ctx)};
+  EXPECT_STREQ(below->Name(), "error@1.4013e-45");
+
+  std::unique_ptr<Metric> tiny{Metric::Create("error@1e-40", &ctx)};
+  std::unique_ptr<Metric> restored{Metric::Create(tiny->Name(), &ctx)};
+  EXPECT_STREQ(restored->Name(), "error@9.99995e-41");
+
+  std::unique_ptr<Metric> original{Metric::Create("error@0.5000004", &ctx)};
+  original->Configure({});
+  Json config{Object{}};
+  original->SaveConfig(&config);
+  std::unique_ptr<Metric> loaded{Metric::Create(get<String>(config["name"]), &ctx)};
+  loaded->LoadConfig(config);
+  loaded->Configure({});
+  EXPECT_EQ(GetMetricEval(original.get(), {0.5000002f}, {1}, {}, {}), 1.0);
+  EXPECT_EQ(GetMetricEval(loaded.get(), {0.5000002f}, {1}, {}, {}), 1.0);
 
   CheckDeterministicMetricElementWise(StringView{"error@0.5"}, device.ordinal);
 }
