@@ -1217,10 +1217,40 @@ def test_XGBClassifier_resume(tmp_path: Path) -> None:
             id="monotone-names",
             marks=pytest.mark.skipif(**tm.no_pandas()),
         ),
+        pytest.param(
+            "monotone_constraints",
+            [0, 1, 0, 0, -1],
+            "(0,1,0,0,-1)",
+            id="monotone-list",
+            marks=pytest.mark.skipif(**tm.no_pandas()),
+        ),
+        pytest.param(
+            "monotone_constraints",
+            np.array([0, 1, 0, 0, -1]),
+            "(0,1,0,0,-1)",
+            id="monotone-array",
+            marks=pytest.mark.skipif(**tm.no_pandas()),
+        ),
+        pytest.param(
+            "monotone_constraints",
+            list(np.array([0, 1, 0, 0, -1])),
+            "(0,1,0,0,-1)",
+            id="monotone-numpy-scalars",
+            marks=pytest.mark.skipif(**tm.no_pandas()),
+        ),
+        pytest.param(
+            "monotone_constraints",
+            np.array(list(np.array([0, 1, 0, 0, -1])), dtype=object),
+            "(0,1,0,0,-1)",
+            id="monotone-object-array",
+            marks=pytest.mark.skipif(**tm.no_pandas()),
+        ),
     ],
 )
 def test_constraint_parameters(
-    name: str, value: Union[str, dict[str, int], list[list[str]]], expected: str
+    name: str,
+    value: Union[str, dict[str, int], list[list[str]], list[int], np.ndarray],
+    expected: str,
 ) -> None:
     rng = np.random.default_rng(2025)
     X = rng.normal(size=(32, 5))
