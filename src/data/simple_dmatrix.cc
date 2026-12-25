@@ -30,6 +30,16 @@ MetaInfo& SimpleDMatrix::Info() { return info_; }
 
 const MetaInfo& SimpleDMatrix::Info() const { return info_; }
 
+void SimpleDMatrix::SetInfo(const char* key, std::string const& interface_str) {
+  DMatrix::SetInfo(key, interface_str);
+  // The quantile sketch uses the sample weights. For ranking, there is one weight per query group.
+  StringView name{key};
+  if (name == "weight" || name == "group" || name == "qid") {
+    this->ellpack_weights_changed_ = true;
+    this->gradient_index_weights_changed_ = true;
+  }
+}
+
 DMatrix* SimpleDMatrix::Slice(common::Span<int32_t const> ridxs) {
   auto out = new SimpleDMatrix;
   SparsePage& out_page = *out->sparse_page_;
@@ -101,7 +111,7 @@ BatchSet<EllpackPage> SimpleDMatrix::GetEllpackBatches(Context const* ctx,
     }
     CHECK(!detail::RegenGHist(batch_param_, param));
   }
-  if (!ellpack_page_ || detail::RegenGHist(batch_param_, param)) {
+  if (!ellpack_page_ || detail::RegenGHist(batch_param_, param, ellpack_weights_changed_)) {
     // ELLPACK page doesn't exist, generate it
     LOG(INFO) << "Generating new Ellpack page.";
     // These places can ask for a ellpack page:
@@ -119,6 +129,7 @@ BatchSet<EllpackPage> SimpleDMatrix::GetEllpackBatches(Context const* ctx,
       fmat_ctx_ = ctx->MakeCUDA();
     }
     ellpack_page_.reset(new EllpackPage(&fmat_ctx_, this, param));
+    ellpack_weights_changed_ = false;
 
     batch_param_ = param.MakeCache();
   }
@@ -138,7 +149,8 @@ BatchSet<GHistIndexMatrix> SimpleDMatrix::GetGradientIndex(Context const* ctx,
     }
     CHECK(!detail::RegenGHist(batch_param_, param)) << "Inconsistent sparse threshold.";
   }
-  if (!gradient_index_ || detail::RegenGHist(batch_param_, param)) {
+  if (!gradient_index_ ||
+      detail::RegenGHist(batch_param_, param, gradient_index_weights_changed_)) {
     // GIDX page doesn't exist, generate it
     LOG(DEBUG) << "Generating new Gradient Index.";
     // These places can ask for a CSR gidx:
@@ -164,6 +176,7 @@ BatchSet<GHistIndexMatrix> SimpleDMatrix::GetGradientIndex(Context const* ctx,
       gradient_index_.reset(new GHistIndexMatrix{&cpu_ctx, this, param.max_bin, param.sparse_thresh,
                                                  sorted_sketch, param.hess});
     }
+    gradient_index_weights_changed_ = false;
 
     batch_param_ = param.MakeCache();
     CHECK_EQ(batch_param_.hess.data(), param.hess.data());

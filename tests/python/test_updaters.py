@@ -18,6 +18,7 @@ from xgboost.testing.updater import (
     check_categorical_ohe,
     check_get_quantile_cut,
     check_quantile_loss,
+    check_retrain_with_new_weights,
     check_scalar_base_weights,
     check_split_gain_extremes,
     run_invalid_category,
@@ -358,3 +359,7 @@ class TestTreeMethod:
     @pytest.mark.parametrize("tree_method", ["hist"])
     def test_get_quantile_cut(self, tree_method: str) -> None:
         check_get_quantile_cut(tree_method, "cpu")
+
+    @pytest.mark.parametrize("ranking", [True, False])
+    def test_retrain_with_new_weights(self, ranking: bool) -> None:
+        check_retrain_with_new_weights("cpu", ranking)

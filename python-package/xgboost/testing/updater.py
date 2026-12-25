@@ -403,6 +403,35 @@ def check_extmem_qdm(  # pylint: disable=too-many-arguments
     np.testing.assert_allclose(predt_it, predt)
 
 
+def check_retrain_with_new_weights(device: Device, ranking: bool) -> None:
+    """Test training again after changing the weights of a used DMatrix."""
+    rng = np.random.default_rng(1994)
+    n_samples, n_groups = 4096, 16
+    X = rng.uniform(size=(n_samples, 2))
+    params: Dict[str, Any] = {"device": device, "max_bin": 16, "tree_method": "hist"}
+    kwargs: Dict[str, Any] = {}
+
+    if ranking:
+        params["objective"] = "rank:ndcg"
+        y = rng.integers(0, 4, size=n_samples)
+        kwargs["qid"] = np.repeat(np.arange(n_groups), n_samples // n_groups)
+        X[:, 0] += kwargs["qid"]
+        weight = np.where(np.arange(n_groups) < 2, 1.0, 1e-3)
+    else:
+        y = np.sin(100 * X[:, 0])
+        weight = np.where(X[:, 0] < 0.1, 1.0, 1e-3)
+
+    Xy = DMatrix(X, y, **kwargs)
+    train(params, Xy, num_boost_round=1)
+    Xy.set_weight(weight)
+    booster = train(params, Xy, num_boost_round=4)
+
+    # Same as using a new DMatrix.
+    fresh = DMatrix(X, y, weight=weight, **kwargs)
+    expected = train(params, fresh, num_boost_round=4)
+    np.testing.assert_allclose(booster.predict(Xy), expected.predict(fresh), rtol=1e-5)
+
+
 def check_cut(
     n_entries: int, indptr: np.ndarray, data: np.ndarray, dtypes: Any
 ) -> None:

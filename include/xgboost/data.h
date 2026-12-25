@@ -262,6 +262,11 @@ struct BatchParam {
    */
   bool forbid_regen{false};
   /**
+   * @brief Regenerate the index if the weights have changed since it was generated. Hist sets it at
+   *        the beginning of a training.
+   */
+  bool check_weights{false};
+  /**
    * @brief Parameter used to generate column matrix for hist.
    */
   double sparse_thresh{std::numeric_limits<double>::quiet_NaN()};
@@ -314,6 +319,7 @@ struct BatchParam {
     // first place.
     p.regen = false;
     p.forbid_regen = false;
+    p.check_weights = false;
     return p;
   }
 };

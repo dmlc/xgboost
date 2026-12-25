@@ -31,6 +31,7 @@ class SimpleDMatrix : public DMatrix {
   MetaInfo& Info() override;
   const MetaInfo& Info() const override;
   Context const* Ctx() const override { return &fmat_ctx_; }
+  void SetInfo(const char* key, std::string const& interface_str) override;
 
   DMatrix* Slice(common::Span<int32_t const> ridxs) override;
 
@@ -53,6 +54,9 @@ class SimpleDMatrix : public DMatrix {
   std::shared_ptr<EllpackPage> ellpack_page_{nullptr};
   std::shared_ptr<GHistIndexMatrix> gradient_index_{nullptr};
   BatchParam batch_param_;
+  // Whether the weights have changed since these pages were generated.
+  bool ellpack_weights_changed_{false};
+  bool gradient_index_weights_changed_{false};
 
   bool EllpackExists() const override { return static_cast<bool>(ellpack_page_); }
   bool GHistIndexExists() const override { return static_cast<bool>(gradient_index_); }

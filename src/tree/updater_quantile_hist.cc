@@ -588,6 +588,13 @@ class QuantileHistMaker : public TreeUpdater {
   void Update(TrainParam const *param, GradientContainer *in_gpair, DMatrix *p_fmat,
               common::Span<HostDeviceVector<bst_node_t>> out_position,
               const std::vector<RegTree *> &trees) override {
+    if (!p_impl_ && !p_mtimpl_) {
+      // Beginning of the training. The weights might have changed since the last one.
+      auto batch = HistBatch(param);
+      batch.check_weights = true;
+      p_fmat->GetBatches<GHistIndexMatrix>(ctx_, batch);
+    }
+
     if (trees.front()->IsMultiTarget()) {
       CHECK(hist_param_.GetInitialised());
       if (!p_mtimpl_) {
