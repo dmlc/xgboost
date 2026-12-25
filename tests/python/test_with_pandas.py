@@ -281,6 +281,13 @@ class TestPandas:
         data = xgb.DMatrix(X, qid=qid.to_frame() if as_frame else qid)
         np.testing.assert_array_equal(data.get_uint_info("group_ptr"), [0, 2, 4, 6, 8])
 
+        # IDs that need more than 32 bits are handled like the ones in a NumPy array.
+        qid = pd.Series([2**32 + 1, 2**32], dtype="Int64")
+        X = np.arange(len(qid)).reshape(-1, 1)
+        for ids in (qid.to_numpy(np.int64), qid.to_frame() if as_frame else qid):
+            with pytest.raises(ValueError, match="non_dec"):
+                xgb.DMatrix(X, qid=ids)
+
     def test_base_margin(self):
         run_base_margin_info(pd.DataFrame, xgb.DMatrix, "cpu")
 
