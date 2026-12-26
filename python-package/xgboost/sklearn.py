@@ -1245,6 +1245,9 @@ class XGBModel(XGBModelBase):
             # Stage the model with the current configuration until its type is checked.
             booster = Booster()
             booster.load_config(current_booster.save_config())
+            # Like an in-place load, retain feature info omitted by older models.
+            booster.feature_names = current_booster.feature_names
+            booster.feature_types = current_booster.feature_types
             booster.load_model(fname)
 
         meta_str = booster.attr("scikit_learn")

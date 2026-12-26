@@ -1477,6 +1477,32 @@ def test_load_model_preserves_runtime_configuration(tmp_path: Path) -> None:
     assert int(config["learner"]["generic_param"]["nthread"]) == 2
 
 
+def test_load_model_legacy_feature_info(tmp_path: Path) -> None:
+    pd = pytest.importorskip("pandas")
+    X = pd.DataFrame({"a": [1, 2, 3, 4], "b": [2.0, 4.0, 6.0, 9.0]})
+    source = xgb.XGBRegressor(n_estimators=1, n_jobs=1).fit(X, X["a"])
+    path = tmp_path / "legacy.json"
+    source.save_model(path)
+    model = json.loads(path.read_text())
+    # Models saved before 1.4 omitted both fields.
+    del model["learner"]["feature_names"]
+    del model["learner"]["feature_types"]
+    path.write_text(json.dumps(model))
+
+    reg = xgb.XGBRegressor(n_estimators=1, n_jobs=1).fit(X, X["a"] + 10)
+    booster = reg.get_booster()
+    reg.load_model(path)
+
+    assert reg.get_booster() is booster
+    np.testing.assert_array_equal(reg.predict(X), source.predict(X))
+    reordered = X[["b", "a"]]
+    with pytest.raises(ValueError, match="feature_names mismatch"):
+        reg.predict(reordered)
+    with pytest.raises(ValueError, match="feature_names mismatch"):
+        booster.predict(xgb.DMatrix(reordered))
+    assert reg.feature_types == booster.feature_types == ["int", "float"]
+
+
 def test_multilabel_classification() -> None:
     from sklearn.datasets import make_multilabel_classification
 
