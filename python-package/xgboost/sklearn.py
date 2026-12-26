@@ -1140,6 +1140,9 @@ class XGBModel(XGBModelBase):
             # Configure the evaluation metrics and the feature constraints the same
             # way as `fit`.
             _, _, parameters = self._configure_fit(None, self.get_xgb_params())
+            if "base_score" not in params:
+                # The booster might come from `load_model`, keep its own intercept.
+                parameters.pop("base_score", None)
             booster = self.get_booster()
             booster.set_param(
                 booster._configure_constraints(  # pylint: disable=protected-access
@@ -1269,9 +1272,6 @@ class XGBModel(XGBModelBase):
 
         self.objective = config["learner"]["objective"]["name"]
         self.booster = config["learner"]["gradient_booster"]["name"]
-        self.base_score = json.loads(
-            config["learner"]["learner_model_param"]["base_score"]
-        )
         self.feature_types = booster.feature_types
         self.enable_categorical = self.feature_types is not None and any(
             ft == CAT_T for ft in self.feature_types
@@ -1297,6 +1297,10 @@ class XGBModel(XGBModelBase):
             model: Optional[Union[Booster, str]] = booster.get_booster()
         else:
             model = booster
+
+        if model is not None:
+            # The existing trees were built on top of the intercept of this model.
+            params.pop("base_score", None)
 
         # - configure callable evaluation metric
         metric: Optional[Metric] = None

@@ -1435,6 +1435,81 @@ def test_estimator_type(tmp_path: Path) -> None:
     cls.load_model(path)  # no error
 
 
+@pytest.mark.parametrize("base_score", [None, 0.5])
+def test_load_model_base_score(tmp_path: Path, base_score: Optional[float]) -> None:
+    X, y, _ = tm.make_regression(256, 4, use_cupy=False)
+    source = xgb.XGBRegressor(n_estimators=4).fit(X, y + 100)
+    path = tmp_path / "model.ubj"
+    source.save_model(path)
+
+    reg = xgb.XGBRegressor(n_estimators=4, base_score=base_score)
+    reg.load_model(path)
+    # `base_score` is a user parameter, the loaded intercept belongs to the booster.
+    assert reg.get_params()["base_score"] == base_score
+    np.testing.assert_allclose(reg.intercept_, source.intercept_)
+
+    # Setting an unrelated parameter must not replace the loaded intercept.
+    reg.set_params(n_jobs=1)
+    np.testing.assert_allclose(reg.intercept_, source.intercept_)
+    np.testing.assert_allclose(reg.predict(X), source.predict(X))
+
+    # A refit starts from scratch, with a different target and number of outputs.
+    for label in (y - 100, np.stack([y, y + 10], axis=1)):
+        reg.load_model(path)
+        reg.fit(X, label)
+        fresh = xgb.XGBRegressor(n_estimators=4, base_score=base_score).fit(X, label)
+        np.testing.assert_allclose(reg.intercept_, fresh.intercept_)
+        np.testing.assert_allclose(reg.predict(X), fresh.predict(X))
+
+    reg.set_params(base_score=3.0)
+    np.testing.assert_allclose(reg.intercept_, 3.0)
+
+
+@pytest.mark.parametrize("base_score", [None, 0.5])
+def test_continue_training_base_score(
+    tmp_path: Path, base_score: Optional[float]
+) -> None:
+    X, y, _ = tm.make_regression(256, 4, use_cupy=False)
+    y = y + 100
+    source = xgb.XGBRegressor(n_estimators=4).fit(X, y)
+    path = tmp_path / "model.ubj"
+    source.save_model(path)
+    expected = xgb.XGBRegressor(n_estimators=4).fit(X, y, xgb_model=source)
+
+    # The existing trees need the intercept they were trained with.
+    loaded = xgb.XGBRegressor(n_estimators=4, base_score=base_score)
+    loaded.load_model(path)
+    for reg, model in (
+        (loaded, loaded.get_booster()),
+        (xgb.XGBRegressor(n_estimators=4, base_score=base_score), path),
+        (xgb.XGBRegressor(n_estimators=4, base_score=base_score), source),
+    ):
+        reg.fit(X, y, xgb_model=model)
+        np.testing.assert_allclose(reg.intercept_, source.intercept_)
+        np.testing.assert_allclose(reg.predict(X), expected.predict(X))
+        assert reg.get_params()["base_score"] == base_score
+
+
+def test_load_classifier_base_score(tmp_path: Path) -> None:
+    from sklearn.datasets import load_iris
+
+    X, y = load_iris(return_X_y=True)
+    source = xgb.XGBClassifier(n_estimators=4).fit(X, y)
+    path = tmp_path / "model.ubj"
+    source.save_model(path)
+
+    clf = xgb.XGBClassifier(n_estimators=4)
+    clf.load_model(path)
+    clf.set_params(n_jobs=1)
+    np.testing.assert_allclose(clf.predict_proba(X), source.predict_proba(X))
+
+    # Refit with imbalanced classes, which have a different intercept
+    X, y = X[40:], y[40:]
+    clf.fit(X, y)
+    fresh = xgb.XGBClassifier(n_estimators=4).fit(X, y)
+    np.testing.assert_allclose(clf.predict_proba(X), fresh.predict_proba(X))
+
+
 def test_multilabel_classification() -> None:
     from sklearn.datasets import make_multilabel_classification
 
