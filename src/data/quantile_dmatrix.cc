@@ -21,7 +21,6 @@ void GetCutsFromRef(Context const* ctx, std::shared_ptr<DMatrix> ref, bst_featur
   CHECK(ref);
   CHECK(p_cuts);
   p.forbid_regen = true;
-  p.check_weights = true;
   // Fetch cuts from GIDX
   auto csr = [&] {
     for (auto const& page : ref->GetBatches<GHistIndexMatrix>(ctx, p)) {

@@ -263,7 +263,8 @@ struct BatchParam {
   bool forbid_regen{false};
   /**
    * @brief Regenerate the gradient index if the weights have changed since it was generated. CPU hist
-   *        sets it at the beginning of a training. All workers must set it at the same time.
+   *        sets it at the beginning of a training. All workers must set it at the same time. Only
+   *        the in-memory DMatrix supports it, the others keep their index.
    */
   bool check_weights{false};
   /**

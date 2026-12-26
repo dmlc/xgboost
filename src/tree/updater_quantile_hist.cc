@@ -177,7 +177,10 @@ class MultiTargetHistBuilder {
     p_last_fmat_ = p_fmat;
     bst_bin_t n_total_bins = 0;
     size_t page_idx = 0;
-    for (auto const &page : p_fmat->GetBatches<GHistIndexMatrix>(ctx_, HistBatch(param_))) {
+    auto batch = HistBatch(param_);
+    // First tree of the training. The weights might have changed since the last one.
+    batch.check_weights = partitioner_.empty();
+    for (auto const &page : p_fmat->GetBatches<GHistIndexMatrix>(ctx_, batch)) {
       if (n_total_bins == 0) {
         n_total_bins = page.cut.TotalBins();
       } else {
@@ -435,7 +438,10 @@ class HistUpdater {
     monitor_->Start(__func__);
     bst_bin_t n_total_bins{0};
     size_t page_idx = 0;
-    for (auto const &page : fmat->GetBatches<GHistIndexMatrix>(ctx_, HistBatch(param_))) {
+    auto batch = HistBatch(param_);
+    // First tree of the training. The weights might have changed since the last one.
+    batch.check_weights = partitioner_.empty();
+    for (auto const &page : fmat->GetBatches<GHistIndexMatrix>(ctx_, batch)) {
       if (n_total_bins == 0) {
         n_total_bins = page.cut.TotalBins();
       } else {
@@ -588,13 +594,6 @@ class QuantileHistMaker : public TreeUpdater {
   void Update(TrainParam const *param, GradientContainer *in_gpair, DMatrix *p_fmat,
               common::Span<HostDeviceVector<bst_node_t>> out_position,
               const std::vector<RegTree *> &trees) override {
-    if (!p_impl_ && !p_mtimpl_) {
-      // Beginning of the training. The weights might have changed since the last one.
-      auto batch = HistBatch(param);
-      batch.check_weights = true;
-      p_fmat->GetBatches<GHistIndexMatrix>(ctx_, batch);
-    }
-
     if (trees.front()->IsMultiTarget()) {
       CHECK(hist_param_.GetInitialised());
       if (!p_mtimpl_) {

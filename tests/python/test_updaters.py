@@ -359,7 +359,7 @@ class TestTreeMethod:
     def test_get_quantile_cut(self, tree_method: str) -> None:
         check_get_quantile_cut(tree_method, "cpu")
 
-    @pytest.mark.parametrize("field", ["weight", "group_weight", "qid"])
+    @pytest.mark.parametrize("field", ["weight", "multi_output", "group_weight", "qid"])
     def test_retrain_with_new_weights(self, field: str) -> None:
         """Train again after changing the weights or the query groups."""
         rng = np.random.default_rng(1994)
@@ -369,8 +369,11 @@ class TestTreeMethod:
         old: Dict[str, np.ndarray]
         new: Dict[str, np.ndarray]
 
-        if field == "weight":
+        if field in ("weight", "multi_output"):
             y = np.sin(100 * X[:, 0])
+            if field == "multi_output":
+                params["multi_strategy"] = "multi_output_tree"
+                y = np.column_stack([y, 2.0 * y])
             old = {"weight": np.ones(n_samples)}
             new = {"weight": np.where(X[:, 0] < 0.1, 1.0, 1e-3)}
         else:
@@ -406,7 +409,7 @@ class TestTreeMethod:
         X = rng.uniform(size=(4096, 2))
         params = {"max_bin": 16, "tree_method": "hist"}
         Xy = xgb.DMatrix(X, np.sin(100 * X[:, 0]))
-        xgb.train(params, Xy, num_boost_round=1)
+        boosters = [xgb.train(params, Xy, num_boost_round=4)]
 
         # Change the weights before and after creating the validation set.
         Xy.set_weight(np.where(X[:, 0] < 0.1, 1.0, 1e-3))
@@ -414,7 +417,10 @@ class TestTreeMethod:
         valid = xgb.QuantileDMatrix(X_valid, ref=Xy, max_bin=16)
         for upper in (0.1, 0.5):
             Xy.set_weight(np.where(X[:, 0] < upper, 1.0, 1e-3))
-            booster = xgb.train(params, Xy, num_boost_round=4)
+            boosters.append(xgb.train(params, Xy, num_boost_round=4))
+
+        # The first booster was trained before the weights were changed.
+        for booster in boosters:
             np.testing.assert_allclose(
                 booster.predict(valid), booster.predict(xgb.DMatrix(X_valid)), rtol=1e-5
             )
