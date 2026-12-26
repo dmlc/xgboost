@@ -358,3 +358,69 @@ class TestTreeMethod:
     @pytest.mark.parametrize("tree_method", ["hist"])
     def test_get_quantile_cut(self, tree_method: str) -> None:
         check_get_quantile_cut(tree_method, "cpu")
+
+    @pytest.mark.parametrize("field", ["weight", "multi_output", "group_weight", "qid"])
+    def test_retrain_with_new_weights(self, field: str) -> None:
+        """Train again after changing the weights or the query groups."""
+        rng = np.random.default_rng(1994)
+        n_samples, n_groups = 4096, 16
+        X = rng.uniform(size=(n_samples, 2))
+        params: Dict[str, Any] = {"max_bin": 16, "tree_method": "hist"}
+        old: Dict[str, np.ndarray]
+        new: Dict[str, np.ndarray]
+
+        if field in ("weight", "multi_output"):
+            y = np.sin(100 * X[:, 0])
+            if field == "multi_output":
+                params["multi_strategy"] = "multi_output_tree"
+                y = np.column_stack([y, 2.0 * y])
+            old = {"weight": np.ones(n_samples)}
+            new = {"weight": np.where(X[:, 0] < 0.1, 1.0, 1e-3)}
+        else:
+            params["objective"] = "rank:ndcg"
+            y = rng.integers(0, 4, size=n_samples)
+            qid = np.repeat(np.arange(n_groups), n_samples // n_groups)
+            X[:, 0] += qid
+            weight = np.where(np.arange(n_groups) < 2, 1.0, 1e-3)
+            if field == "group_weight":
+                old = {"qid": qid, "weight": np.ones(n_groups)}
+                new = {"weight": weight}
+            else:
+                # Nearly all the samples are in the first group.
+                one_group = np.maximum(np.arange(n_samples) - n_samples + n_groups, 0)
+                old = {"qid": one_group, "weight": weight}
+                new = {"qid": qid}
+
+        Xy = xgb.DMatrix(X, y, **old)
+        xgb.train(params, Xy, num_boost_round=1)
+        Xy.set_info(**new)
+        booster = xgb.train(params, Xy, num_boost_round=4)
+
+        # Same as using a new DMatrix.
+        fresh = xgb.DMatrix(X, y, **{**old, **new})
+        expected = xgb.train(params, fresh, num_boost_round=4)
+        np.testing.assert_allclose(
+            booster.predict(Xy), expected.predict(fresh), rtol=1e-5
+        )
+
+    def test_retrain_with_new_weights_ref(self) -> None:
+        """A QuantileDMatrix must keep matching the bins of its reference."""
+        rng = np.random.default_rng(1994)
+        X = rng.uniform(size=(4096, 2))
+        params = {"max_bin": 16, "tree_method": "hist"}
+        Xy = xgb.DMatrix(X, np.sin(100 * X[:, 0]))
+        boosters = [xgb.train(params, Xy, num_boost_round=4)]
+
+        # Change the weights before and after creating the validation set.
+        Xy.set_weight(np.where(X[:, 0] < 0.1, 1.0, 1e-3))
+        X_valid = rng.uniform(size=(1024, 2))
+        valid = xgb.QuantileDMatrix(X_valid, ref=Xy, max_bin=16)
+        for upper in (0.1, 0.5):
+            Xy.set_weight(np.where(X[:, 0] < upper, 1.0, 1e-3))
+            boosters.append(xgb.train(params, Xy, num_boost_round=4))
+
+        # The first booster was trained before the weights were changed.
+        for booster in boosters:
+            np.testing.assert_allclose(
+                booster.predict(valid), booster.predict(xgb.DMatrix(X_valid)), rtol=1e-5
+            )

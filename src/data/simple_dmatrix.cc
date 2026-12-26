@@ -7,12 +7,15 @@
 #include "simple_dmatrix.h"
 
 #include <algorithm>
+#include <array>
+#include <cstdint>
 #include <limits>
 #include <numeric>  // for accumulate
 #include <type_traits>
 #include <vector>
 
 #include "../collective/allgather.h"
+#include "../collective/allreduce.h"
 #include "../collective/communicator-inl.h"  // for GetWorldSize, GetRank, Allgather
 #include "../common/error_msg.h"             // for InconsistentMaxBin
 #include "./simple_batch_iterator.h"
@@ -29,6 +32,27 @@ namespace xgboost::data {
 MetaInfo& SimpleDMatrix::Info() { return info_; }
 
 const MetaInfo& SimpleDMatrix::Info() const { return info_; }
+
+void SimpleDMatrix::SetInfo(const char* key, std::string const& interface_str) {
+  // The quantile sketch uses the sample weights. For ranking, there is one weight per query group.
+  StringView name{key};
+  if (name == "weight" || name == "group" || name == "qid") {
+    this->weights_changed_ = true;
+  }
+  DMatrix::SetInfo(key, interface_str);
+}
+
+bool SimpleDMatrix::CheckWeights(Context const* ctx, BatchParam const& param) const {
+  if (!param.check_weights) {
+    return false;
+  }
+  // Generating the index is a collective operation, all workers need to make the same decision.
+  std::array<std::int32_t, 2> status{this->weights_changed_, this->is_ref_};
+  auto rc = collective::Allreduce(ctx, linalg::MakeVec(status.data(), status.size()),
+                                  collective::Op::kMax);
+  collective::SafeColl(rc);
+  return status[0] && !status[1];
+}
 
 DMatrix* SimpleDMatrix::Slice(common::Span<int32_t const> ridxs) {
   auto out = new SimpleDMatrix;
@@ -138,7 +162,8 @@ BatchSet<GHistIndexMatrix> SimpleDMatrix::GetGradientIndex(Context const* ctx,
     }
     CHECK(!detail::RegenGHist(batch_param_, param)) << "Inconsistent sparse threshold.";
   }
-  if (!gradient_index_ || detail::RegenGHist(batch_param_, param)) {
+  auto check_weights = this->CheckWeights(ctx, param);
+  if (!gradient_index_ || detail::RegenGHist(batch_param_, param) || check_weights) {
     // GIDX page doesn't exist, generate it
     LOG(DEBUG) << "Generating new Gradient Index.";
     // These places can ask for a CSR gidx:
@@ -164,9 +189,14 @@ BatchSet<GHistIndexMatrix> SimpleDMatrix::GetGradientIndex(Context const* ctx,
       gradient_index_.reset(new GHistIndexMatrix{&cpu_ctx, this, param.max_bin, param.sparse_thresh,
                                                  sorted_sketch, param.hess});
     }
+    weights_changed_ = false;
 
     batch_param_ = param.MakeCache();
     CHECK_EQ(batch_param_.hess.data(), param.hess.data());
+  }
+  if (param.forbid_regen) {
+    // Used only when creating a QuantileDMatrix with this one as the reference.
+    this->is_ref_ = true;
   }
   auto begin_iter = BatchIterator<GHistIndexMatrix>(
       new SimpleBatchIteratorImpl<GHistIndexMatrix>(gradient_index_));
