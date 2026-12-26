@@ -528,7 +528,6 @@ class GPUHistMaker : public TreeUpdater {
     p_fmat->Info().feature_types.SetDevice(ctx_->Device());
 
     auto batch = HistBatch(*param);
-    batch.check_weights = true;
     auto [cuts, dense_compressed] = InitBatchCuts(ctx_, p_fmat, batch);
     auto batch_ptr = p_fmat->BatchPtr();
 

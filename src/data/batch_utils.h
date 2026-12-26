@@ -25,16 +25,15 @@ inline void CheckEmpty(BatchParam const& l, BatchParam const& r) {
  *
  * \param old Parameter stored in DMatrix.
  * \param p   New parameter passed in by caller.
- * \param weights_changed Whether the weights have changed since the index was generated.
  */
-inline bool RegenGHist(BatchParam old, BatchParam p, bool weights_changed = false) {
+inline bool RegenGHist(BatchParam old, BatchParam p) {
   // Parameter is renewed or caller requests a regen
   if (!p.Initialized()) {
     // Empty parameter is passed in, don't regenerate so that we can use gindex in
     // predictor, which doesn't have any training parameter.
     return false;
   }
-  return p.regen || old.ParamNotEqual(p) || (p.check_weights && weights_changed);
+  return p.regen || old.ParamNotEqual(p);
 }
 
 /**

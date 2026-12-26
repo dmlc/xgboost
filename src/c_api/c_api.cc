@@ -818,7 +818,6 @@ XGB_DLL int XGDMatrixSetDenseInfo(DMatrixHandle handle, const char *field, void 
   CHECK(type >= 1 && type <= 4);
   xgboost_CHECK_C_ARG_PTR(field);
 
-  Context ctx;
   auto dtype = static_cast<DataType>(type);
   auto p_fmat = CastDMatrixHandle(handle);
 
@@ -834,7 +833,7 @@ XGB_DLL int XGDMatrixSetDenseInfo(DMatrixHandle handle, const char *field, void 
     Json iface{linalg::ArrayInterface(t)};
     CHECK(ArrayInterface<1>{iface}.is_contiguous);
     std::string str = Json::Dump(iface);
-    p_fmat->Info().SetInfo(ctx, field, StringView{str});
+    p_fmat->SetInfo(field, str);
   });
   API_END();
 }

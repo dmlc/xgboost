@@ -54,9 +54,13 @@ class SimpleDMatrix : public DMatrix {
   std::shared_ptr<EllpackPage> ellpack_page_{nullptr};
   std::shared_ptr<GHistIndexMatrix> gradient_index_{nullptr};
   BatchParam batch_param_;
-  // Whether the weights have changed since these pages were generated.
-  bool ellpack_weights_changed_{false};
-  bool gradient_index_weights_changed_{false};
+  // Whether the weights have changed since the gradient index was generated.
+  bool weights_changed_{false};
+  // Whether a QuantileDMatrix has copied the cuts. They must stay the same to match its bins.
+  bool is_ref_{false};
+
+  // Whether the gradient index must be generated again because of the weights.
+  [[nodiscard]] bool CheckWeights(Context const* ctx, BatchParam const& param) const;
 
   bool EllpackExists() const override { return static_cast<bool>(ellpack_page_); }
   bool GHistIndexExists() const override { return static_cast<bool>(gradient_index_); }

@@ -262,8 +262,8 @@ struct BatchParam {
    */
   bool forbid_regen{false};
   /**
-   * @brief Regenerate the index if the weights have changed since it was generated. Hist sets it at
-   *        the beginning of a training.
+   * @brief Regenerate the gradient index if the weights have changed since it was generated. CPU hist
+   *        sets it at the beginning of a training. All workers must set it at the same time.
    */
   bool check_weights{false};
   /**

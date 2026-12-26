@@ -18,7 +18,6 @@ from xgboost.testing.updater import (
     check_categorical_ohe,
     check_get_quantile_cut,
     check_quantile_loss,
-    check_retrain_with_new_weights,
     check_scalar_base_weights,
     check_split_gain_extremes,
     run_invalid_category,
@@ -372,7 +371,3 @@ class TestGPUUpdaters:
     @pytest.mark.skipif(**tm.no_cudf())
     def test_get_quantile_cut(self) -> None:
         check_get_quantile_cut("hist", "cuda")
-
-    @pytest.mark.parametrize("ranking", [True, False])
-    def test_retrain_with_new_weights(self, ranking: bool) -> None:
-        check_retrain_with_new_weights("cuda", ranking)
