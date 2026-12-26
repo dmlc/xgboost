@@ -387,6 +387,33 @@ test_that("xgb.DMatrix: data.frame", {
   expect_equal(getinfo(m, "feature_type"), c("c", "c"))
 })
 
+test_that("xgb.DMatrix: Arrow tables and record batches", {
+  skip_if_not_installed("arrow")
+  df <- data.frame(
+    value = c(0.5, NA, 2.5, 4),
+    count = c(1L, 2L, NA, 4L),
+    flag = c(TRUE, FALSE, NA, TRUE),
+    category = factor(c("b", "a", "b", NA))
+  )
+  batch <- arrow::RecordBatch$create(df)
+  tab <- arrow::Table$create(
+    arrow::RecordBatch$create(df[1:2, ]),
+    arrow::RecordBatch$create(df[3:4, ])
+  )
+  y <- c(0, 1, 0, 1)
+
+  for (constructor in list(xgb.DMatrix, xgb.QuantileDMatrix)) {
+    expected <- constructor(df, label = y, nthread = 1)
+    for (input in list(batch, tab)) {
+      dm <- constructor(input, label = y, nthread = 1)
+      expect_equal(colnames(dm), names(df))
+      expect_equal(getinfo(dm, "feature_type"), c("float", "int", "i", "c"))
+      expect_equal(getinfo(dm, "label"), y)
+      expect_equal(xgb.get.DMatrix.data(dm), xgb.get.DMatrix.data(expected))
+    }
+  }
+})
+
 test_that("xgb.DMatrix: can take multi-dimensional 'base_margin'", {
   set.seed(123)
   x <- matrix(rnorm(100 * 10), nrow = 100)

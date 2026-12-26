@@ -50,6 +50,8 @@ Supported input types are as follows:
 \itemize{
 \item \code{matrix} objects, with types \code{numeric}, \code{integer}, or \code{logical}.
 \item \code{data.frame} objects, with columns of types \code{numeric}, \code{integer}, \code{logical}, or \code{factor}
+\item Apache Arrow \code{Table} and \code{RecordBatch} objects from the \code{arrow} package. These are
+materialized as a data frame in memory, with the same column type restrictions as above.
 }
 
 Note that xgboost uses base-0 encoding for categorical types, hence \code{factor} types (which use base-1
