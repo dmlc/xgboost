@@ -52,7 +52,7 @@ sections for a brief history.
 Data Iterator
 *************
 
-To start using the external memory, users need define a data iterator. The data iterator
+To use external memory, define a data iterator. The data iterator
 interface was added to the Python and C interfaces in 1.5, and to the R interface in
 3.0.0. Like the :py:class:`~xgboost.QuantileDMatrix` with :py:class:`~xgboost.DataIter`,
 XGBoost loads data batch-by-batch using the custom iterator supplied by the user. However,
@@ -62,89 +62,137 @@ on-demand. Go to the end of the document to see a comparison between
 :py:class:`~xgboost.QuantileDMatrix` and the external memory version of
 :py:class:`~xgboost.ExtMemQuantileDMatrix`.
 
-Some examples are in the ``demo`` directory for a quick start. To enable external memory
-training, the custom data iterator needs to have two class methods: ``next`` and
-``reset``.
+The iterator needs two operations: supply the next batch and reset to the beginning.
+XGBoost can make multiple passes over the data, so each pass must return the batches
+in the same order. The Python example reads a pair of NumPy files per batch. The R
+example reads a single RDS file containing both the predictors and the labels.
 
-.. code-block:: python
+.. tabs::
 
-    import os
-    from typing import List, Callable
+    .. code-tab:: python
 
-    import numpy as np
-    import xgboost
+        import os
+        import tempfile
+        from typing import Callable, List, Literal, Tuple
 
-    class Iterator(xgboost.DataIter):
-        """A custom iterator for loading files in batches."""
+        import numpy as np
+        import xgboost
 
-        def __init__(
-            self, device: Literal["cpu", "cuda"], file_paths: List[Tuple[str, str]]
-        ) -> None:
-            self.device = device
+        class Iterator(xgboost.DataIter):
+            """A custom iterator for loading files in batches."""
 
-            self._file_paths = file_paths
-            self._it = 0
-            # XGBoost will generate some cache files under the current directory with the
-            # prefix "cache"
-            super().__init__(cache_prefix=os.path.join(".", "cache"))
+            def __init__(
+                self,
+                device: Literal["cpu", "cuda"],
+                file_paths: List[Tuple[str, str]],
+                cache_prefix: str,
+            ) -> None:
+                self.device = device
 
-        def load_file(self) -> Tuple[np.ndarray, np.ndarray]:
-            """Load a single batch of data."""
-            X_path, y_path = self._file_paths[self._it]
-            # When the `ExtMemQuantileDMatrix` is used, the device must match. GPU cannot
-            # consume CPU input data and vice-versa.
-            if self.device == "cpu":
-                X = np.load(X_path)
-                y = np.load(y_path)
-            else:
-                import cupy as cp
+                self._file_paths = file_paths
+                self._it = 0
+                super().__init__(cache_prefix=cache_prefix)
 
-                X = cp.load(X_path)
-                y = cp.load(y_path)
+            def load_file(self) -> Tuple[np.ndarray, np.ndarray]:
+                """Load a single batch of data."""
+                X_path, y_path = self._file_paths[self._it]
+                # When the `ExtMemQuantileDMatrix` is used, the device must match. GPU cannot
+                # consume CPU input data and vice-versa.
+                if self.device == "cpu":
+                    X = np.load(X_path)
+                    y = np.load(y_path)
+                else:
+                    import cupy as cp
 
-            assert X.shape[0] == y.shape[0]
-            return X, y
+                    X = cp.load(X_path)
+                    y = cp.load(y_path)
 
-        def next(self, input_data: Callable) -> bool:
-            """Advance the iterator by 1 step and pass the data to XGBoost.  This function
-            is called by XGBoost during the construction of ``DMatrix``
+                assert X.shape[0] == y.shape[0]
+                return X, y
 
-            """
-            if self._it == len(self._file_paths):
-                # return False to let XGBoost know this is the end of iteration
-                return False
+            def next(self, input_data: Callable) -> bool:
+                """Pass one batch to XGBoost, or return False at the end."""
+                if self._it == len(self._file_paths):
+                    return False
 
-            # input_data is a keyword-only function passed in by XGBoost and has the similar
-            # signature to the ``DMatrix`` constructor.
-            X, y = self.load_file()
-            input_data(data=X, label=y)
-            self._it += 1
-            return True
+                X, y = self.load_file()
+                input_data(data=X, label=y)
+                self._it += 1
+                return True
 
-        def reset(self) -> None:
-            """Reset the iterator to its beginning"""
-            self._it = 0
+            def reset(self) -> None:
+                """Reset the iterator to its beginning"""
+                self._it = 0
 
-After defining the iterator, we can to pass it into the :py:class:`~xgboost.DMatrix` or
-the :py:class:`~xgboost.ExtMemQuantileDMatrix` constructor:
+    .. code-tab:: r R
 
-.. code-block:: python
+        library(xgboost)
 
-  it = Iterator(device="cpu", file_paths=["file_0.npy", "file_1.npy", "file_2.npy"])
+        next_batch <- function(env) {
+          if (env$i > length(env$files)) {
+            return(NULL)
+          }
+          batch <- readRDS(env$files[env$i])
+          env$i <- env$i + 1L
+          xgb.DataBatch(data = batch$x, label = batch$y)
+        }
 
-  # Use the ``ExtMemQuantileDMatrix`` for the hist tree method, recommended.
-  Xy = xgboost.ExtMemQuantileDMatrix(it)
-  booster = xgboost.train({"tree_method": "hist"}, Xy)
+        reset <- function(env) {
+          env$i <- 1L
+        }
 
-  # The ``approx`` tree method also works, but with lower performance and cannot be used
-  # with the quantile DMatrix.
-  Xy = xgboost.DMatrix(it)
-  booster = xgboost.train({"tree_method": "approx"}, Xy)
+The following examples write three small batches to temporary files so you can run
+them locally. For a larger dataset, supply the paths to your existing batches.
+In R, use ``xgb.ExtMemDMatrix`` for disk caching. The similarly named
+``xgb.QuantileDMatrix.from_iterator`` keeps the quantized batches in memory.
 
-The above snippet is a simplified version of :ref:`sphx_glr_python_examples_external_memory.py`.
-For an example in C, please see ``demo/c-api/external-memory/``. The iterator is the
-common interface for using external memory with XGBoost, you can pass the resulting
-:py:class:`~xgboost.DMatrix` object for training, prediction, and evaluation.
+.. tabs::
+
+    .. code-tab:: python
+
+        rng = np.random.default_rng(0)
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = []
+            for i in range(3):
+                x_path = os.path.join(tmp, f"x_{i}.npy")
+                y_path = os.path.join(tmp, f"y_{i}.npy")
+                X = rng.normal(size=(256, 4))
+                np.save(x_path, X)
+                np.save(y_path, X[:, 0] + X[:, 1])
+                paths.append((x_path, y_path))
+
+            it = Iterator("cpu", paths, os.path.join(tmp, "cache"))
+            # Use ExtMemQuantileDMatrix for the hist tree method.
+            Xy = xgboost.ExtMemQuantileDMatrix(it)
+            booster = xgboost.train({"tree_method": "hist"}, Xy)
+            del Xy  # Release the cache files before reusing the iterator.
+
+            # The approx tree method requires a regular DMatrix.
+            Xy = xgboost.DMatrix(it)
+            booster = xgboost.train({"tree_method": "approx"}, Xy)
+            del Xy
+
+    .. code-tab:: r R
+
+        set.seed(0)
+        env <- new.env()
+        env$files <- tempfile(pattern = paste0("batch", 1:3), fileext = ".rds")
+        for (path in env$files) {
+          x <- matrix(rnorm(256 * 4), ncol = 4)
+          saveRDS(list(x = x, y = x[, 1] + x[, 2]), path)
+        }
+
+        reset(env)
+        it <- xgb.DataIter(env = env, f_next = next_batch, f_reset = reset)
+        dtrain <- xgb.ExtMemDMatrix(it, cache_prefix = tempfile())
+        model <- xgb.train(
+          params = list(tree_method = "hist"), data = dtrain, nrounds = 10
+        )
+        unlink(env$files)
+
+For the full Python example, see :ref:`sphx_glr_python_examples_external_memory.py`.
+For an example in C, see ``demo/c-api/external-memory/``. You can use the resulting
+matrix for training, prediction, and evaluation.
 
 The :py:class:`~xgboost.ExtMemQuantileDMatrix` is an external memory version of the
 :py:class:`~xgboost.QuantileDMatrix`. These two classes are specifically designed for the
