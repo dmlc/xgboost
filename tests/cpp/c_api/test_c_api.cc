@@ -712,6 +712,23 @@ TEST(CAPI, PredictReuseProxy) {
 
     // Same result
     ASSERT_EQ(vec_0, vec_1);
+
+    auto values = storage.ConstHostVector().data();
+    for (DMatrixHandle proxy : {DMatrixHandle{nullptr}, proxy_hdl}) {
+      ASSERT_EQ(XGBoosterPredictFromMat(booster_hdl, values, n_samples, 256, scfg.c_str(), proxy,
+                                        &outshape, &outdim, &result),
+                0);
+      ASSERT_EQ(outdim, 2);
+      ASSERT_EQ(outshape[0], n_samples);
+      ASSERT_EQ(outshape[1], 1);
+      ASSERT_EQ(vec_0, std::vector<float>(result, result + n_samples));
+    }
+    ASSERT_EQ(XGBoosterPredictFromMat(booster_hdl, nullptr, n_samples, 256, scfg.c_str(), proxy_hdl,
+                                      &outshape, &outdim, &result),
+              -1);
+    ASSERT_EQ(XGBoosterPredictFromMat(booster_hdl, values, n_samples, 0, scfg.c_str(), proxy_hdl,
+                                      &outshape, &outdim, &result),
+              -1);
   }
 
   {
