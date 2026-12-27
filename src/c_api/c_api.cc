@@ -1435,6 +1435,7 @@ Json DispatchModelType(Buffer const &buffer, StringView ext, bool warn) {
   };
 
   Json model;
+  CHECK(!buffer.empty()) << "Invalid model format. The model is empty.";
   auto it = first_non_space(buffer.cbegin() + 1, buffer.cend());
   if (it != buffer.cend() && *it == '"') {
     if (warn) {

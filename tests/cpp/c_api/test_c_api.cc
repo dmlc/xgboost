@@ -210,6 +210,7 @@ TEST(CAPI, JsonModelIO) {
 
   ASSERT_EQ(XGBoosterSaveModelToBuffer(handle, R"({})", &len, &data), -1);
   ASSERT_EQ(XGBoosterSaveModelToBuffer(handle, R"({"format": "foo"})", &len, &data), -1);
+  ASSERT_EQ(XGBoosterLoadModelFromBuffer(handle, model_str_0.data(), 0), -1);
 }
 
 TEST(CAPI, CatchDMLCError) {

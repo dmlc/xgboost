@@ -212,6 +212,8 @@ class TestBoosterIO:
         booster = xgb.train({}, xgb.QuantileDMatrix(X, y, weight=w), num_boost_round=3)
         with pytest.raises(ValueError, match="Unknown model format"):
             booster.save_raw(raw_format="deprecated")
+        with pytest.raises(xgb.core.XGBoostError, match="model is empty"):
+            xgb.Booster().load_model(bytearray(b""))
 
         path = tmp_path / "model.deprecated"
         with pytest.warns(UserWarning, match="Saving model in the UBJSON format"):
