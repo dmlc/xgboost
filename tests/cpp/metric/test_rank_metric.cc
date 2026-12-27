@@ -57,4 +57,23 @@ TEST(Metric, AMSWeightedKernel) {
     EXPECT_NEAR(GetMetricEval(metric.get(), {0, 1}, {0, 1}, {2, 3}), expected, 1e-6);
   }
 }
+
+TEST(Metric, RankMetaInfoChange) {
+  auto ctx = MakeCUDACtx(GPUIDX);
+  for (auto name : {"ndcg@1", "map@1", "pre@1"}) {
+    auto p_fmat = EmptyDMatrix();
+    auto& info = p_fmat->Info();
+    info.num_row_ = 6;
+    info.labels = linalg::Matrix<float>{{1, 0, 1, 0, 1, 0}, {6, 1}, ctx.Device()};
+    info.group_ptr_ = {0, 3, 6};
+    HostDeviceVector<float> preds{3, 2, 1, 3, 2, 1};
+    std::unique_ptr<Metric> metric{Metric::Create(name, &ctx)};
+    EXPECT_NEAR(metric->Evaluate(preds, p_fmat), 0.5, 1e-6) << name;
+
+    // Changing the meta info must reset the cached data.
+    std::vector<bst_group_t> groups{4, 2};
+    p_fmat->SetInfo("group", linalg::Make1dInterface(groups.data(), groups.size()));
+    EXPECT_NEAR(metric->Evaluate(preds, p_fmat), 1.0, 1e-6) << name;
+  }
+}
 }  // namespace xgboost::metric

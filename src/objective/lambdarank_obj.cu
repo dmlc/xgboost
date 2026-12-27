@@ -51,7 +51,6 @@ void MinBias(Context const* ctx, std::shared_ptr<ltr::RankingCache> p_cache,
 
   auto k = t_plus.Size();
   CHECK_GT(k, 0);
-  CHECK_EQ(k, p_cache->MaxPositionSize());
 
   auto key_it = dh::MakeTransformIterator<std::size_t>(
       dh::make_counting_iterator(0ul), [=] XGBOOST_DEVICE(std::size_t i) { return i * k; });
@@ -558,9 +557,9 @@ void LambdaRankUpdatePositionBias(Context const* ctx, linalg::VectorView<double 
 
   auto const& param = p_cache->Param();
   auto regularizer = param.Regularizer();
-  std::size_t k = p_cache->MaxPositionSize();
+  // The groups can change between iterations while li and lj keep their initial size.
+  std::size_t k = li.Size();
 
-  CHECK_EQ(li.Size(), k);
   CHECK_EQ(lj.Size(), k);
   // reduce li_full to li for each group.
   auto make_iter = [&](linalg::VectorView<double const> l_full) {
