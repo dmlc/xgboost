@@ -24,6 +24,11 @@ else
   cmake_source=../..
 fi
 
+is_macos=no
+if test "$(uname -s)" = Darwin; then
+  is_macos=yes
+fi
+
 escape_sed_replacement() {
   printf '%s' "$1" | sed 's/[\\&|]/\\&/g'
 }
@@ -35,6 +40,7 @@ makevars=${XGBOOST_MAKEVARS:-src/Makevars}
 sed \
   -e "s|@CMAKE@|${cmake_escaped}|g" \
   -e "s|@XGBOOST_CMAKE_SOURCE@|${source_escaped}|g" \
+  -e "s|@XGBOOST_MACOS@|${is_macos}|g" \
   src/Makevars.in > "${makevars}"
 
 echo "Using CMake: ${cmake_bin}"

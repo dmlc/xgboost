@@ -2,7 +2,7 @@
  * Copyright 2017-2025, XGBoost contributors
  */
 #pragma once
-#include <algorithm>                                 // for max, min
+#include <algorithm>                                 // for max, min, sort
 #include <array>                                     // for array
 #include <cstddef>                                   // for size_t
 #include <cstdint>                                   // for int32_t, uint32_t
@@ -15,9 +15,11 @@
 #include "../../common/cuda_compat.cuh"     // for CUDA compatibility
 #include "../../common/cuda_context.cuh"    // for CUDAContext
 #include "../../common/device_helpers.cuh"  // for MakeTransformIterator
+#include "expand_entry.cuh"                 // for GPUExpandEntry
 #include "xgboost/base.h"                   // for bst_idx_t
 #include "xgboost/context.h"                // for Context
 #include "xgboost/span.h"                   // for Span
+#include "xgboost/tree_model.h"             // for RegTree
 
 namespace xgboost::tree {
 namespace cuda_impl {
@@ -379,39 +381,12 @@ struct LeafInfo {
   NodePositionInfo node;
 };
 
-XGBOOST_DEV_INLINE int GetPositionFromSegments(std::size_t idx,
-                                               const NodePositionInfo* d_node_info) {
-  int position = 0;
-  NodePositionInfo node = d_node_info[position];
-  while (!node.IsLeaf()) {
-    NodePositionInfo left = d_node_info[node.left_child];
-    NodePositionInfo right = d_node_info[node.right_child];
-    if (idx >= left.segment.begin && idx < left.segment.end) {
-      position = node.left_child;
-      node = left;
-    } else if (idx >= right.segment.begin && idx < right.segment.end) {
-      position = node.right_child;
-      node = right;
-    } else {
-      KERNEL_CHECK(false);
-    }
-  }
-  return position;
-}
-
-template <int kBlockSize, typename OpT>
-__global__ __launch_bounds__(kBlockSize) void FinalisePositionKernel(
-    common::Span<const NodePositionInfo> d_node_info, bst_idx_t base_ridx,
-    RowBuffers<const cuda_impl::RowIndexT> ridx, common::Span<bst_node_t> d_out_position, OpT op) {
-  for (auto idx : dh::GridStrideRange<std::size_t>(0, ridx[0].size())) {
-    auto position = GetPositionFromSegments(idx, d_node_info.data());
-    // Read from the buffer holding the rows of the leaf.
-    auto global_ridx = ridx[d_node_info[position].buffer][idx];
-    auto local_ridx = global_ridx - base_ridx;
-    bst_node_t new_position = op(global_ridx, position);
-    d_out_position[local_ridx] = new_position;
-  }
-}
+/** @brief Start of the rows of a leaf, and the buffer holding them. */
+struct LeafStart {
+  cuda_impl::RowIndexT begin;
+  bst_node_t nidx;
+  std::int32_t buffer;
+};
 
 /** \brief Class responsible for tracking subsets of rows as we add splits and
  * partition training rows into different leaf nodes. */
@@ -502,50 +477,37 @@ class RowPartitioner {
    * into left and right child nodes. Accepts a user-defined lambda specifying
    * which branch each training instance should go down.
    *
-   * \tparam  UpdatePositionOpT
-   * \tparam  OpDataT
-   * \param nidx        The index of the nodes being split.
-   * \param left_nidx   The left child indices.
-   * \param right_nidx  The right child indices.
-   * \param op_data     User-defined data provided as the second argument to op
-   * \param op          Device lambda with the row index as the first argument and op_data as the
-   * second. Returns true if this training instance goes on the left partition.
+   * \param tree Tree containing the committed splits.
+   * \param splits Entries identifying the parents and how to route their rows.
+   * \param op Device predicate returning whether a row goes to the left child.
    */
-  template <typename UpdatePositionOpT, typename OpDataT>
-  void UpdatePositionBatch(Context const* ctx, std::vector<bst_node_t> const& nidx,
-                           std::vector<bst_node_t> const& left_nidx,
-                           std::vector<bst_node_t> const& right_nidx,
-                           std::vector<OpDataT> const& op_data, UpdatePositionOpT op) {
-    if (nidx.empty()) {
+  template <typename UpdatePositionOpT>
+  void UpdatePositionBatch(Context const* ctx, RegTree const& tree,
+                           common::Span<GPUExpandEntry const> splits, UpdatePositionOpT op) {
+    if (splits.empty()) {
       return;
     }
-
-    CHECK_EQ(nidx.size(), left_nidx.size());
-    CHECK_EQ(nidx.size(), right_nidx.size());
-    CHECK_EQ(nidx.size(), op_data.size());
-    this->n_nodes_ += (left_nidx.size() + right_nidx.size());
-    common::Span<PerNodeData<OpDataT>> h_batch_info =
-        pinned2_.GetSpan<PerNodeData<OpDataT>>(nidx.size());
-    dh::TemporaryArray<PerNodeData<OpDataT>> d_batch_info(nidx.size());
-
+    this->n_nodes_ += 2 * splits.size();
+    auto h_batch_info = pinned2_.GetSpan<PerNodeData<GPUExpandEntry>>(splits.size());
+    dh::TemporaryArray<PerNodeData<GPUExpandEntry>> d_batch_info(splits.size());
     std::size_t n_tiles = 0;
-    for (std::size_t i = 0; i < nidx.size(); i++) {
-      auto const& node = ridx_segments_.at(nidx[i]);
-      h_batch_info[i] = {node.segment, op_data[i], static_cast<RowIndexT>(n_tiles), node.buffer};
+    for (std::size_t i = 0; i < splits.size(); ++i) {
+      auto const& node = ridx_segments_.at(splits[i].nidx);
+      h_batch_info[i] = {node.segment, splits[i], static_cast<RowIndexT>(n_tiles), node.buffer};
       n_tiles += common::DivRoundUp(node.segment.Size(), cuda_impl::kPartitionTileRows);
     }
     dh::safe_cuda(cudaMemcpyAsync(d_batch_info.data().get(), h_batch_info.data(),
                                   h_batch_info.size_bytes(), cudaMemcpyDefault,
                                   ctx->CUDACtx()->Stream()));
     // Temporary arrays
-    auto h_counts = pinned_.GetSpan<RowIndexT>(nidx.size());
+    auto h_counts = pinned_.GetSpan<RowIndexT>(splits.size());
     // Written for every node by the kernel.
-    dh::TemporaryArray<RowIndexT> d_counts(nidx.size());
+    dh::TemporaryArray<RowIndexT> d_counts(splits.size());
 
     // Partition the rows of all nodes according to the operator
-    SortPositionBatch<UpdatePositionOpT, OpDataT>(ctx, dh::ToSpan(d_batch_info), this->Buffers(),
-                                                  dh::ToSpan(d_counts), n_tiles, op,
-                                                  &this->partition_state_);
+    SortPositionBatch<UpdatePositionOpT, GPUExpandEntry>(ctx, dh::ToSpan(d_batch_info),
+                                                         this->Buffers(), dh::ToSpan(d_counts),
+                                                         n_tiles, op, &this->partition_state_);
 
     dh::safe_cuda(cudaMemcpyAsync(h_counts.data(), d_counts.data().get(), h_counts.size_bytes(),
                                   cudaMemcpyDefault, ctx->CUDACtx()->Stream()));
@@ -554,18 +516,23 @@ class RowPartitioner {
     ctx->CUDACtx()->Stream().Sync();
 
     // Update segments
-    for (std::size_t i = 0; i < nidx.size(); i++) {
-      auto segment = ridx_segments_.at(nidx[i]).segment;
-      auto buffer = ridx_segments_.at(nidx[i]).buffer;
+    auto split_types = tree.GetSplitTypes(DeviceOrd::CPU());
+    for (std::size_t i = 0; i < splits.size(); i++) {
+      auto const& split = splits[i];
+      auto left = tree.LeftChild(split.nidx);
+      auto right = tree.RightChild(split.nidx);
+      CHECK_EQ(split_types[split.nidx] == FeatureType::kCategorical, split.split.IsCategorical());
+      auto segment = ridx_segments_.at(split.nidx).segment;
+      auto buffer = ridx_segments_.at(split.nidx).buffer;
       auto left_count = h_counts[i];
       CHECK_LE(left_count, segment.Size());
-      ridx_segments_.resize(std::max(static_cast<bst_node_t>(ridx_segments_.size()),
-                                     std::max(left_nidx[i], right_nidx[i]) + 1));
-      ridx_segments_[nidx[i]] = NodePositionInfo{segment, left_nidx[i], right_nidx[i], buffer};
+      ridx_segments_.resize(
+          std::max(static_cast<bst_node_t>(ridx_segments_.size()), std::max(left, right) + 1));
+      ridx_segments_[split.nidx] = NodePositionInfo{segment, left, right, buffer};
       // The children are in the other buffer.
-      ridx_segments_[left_nidx[i]] =
+      ridx_segments_[left] =
           NodePositionInfo{Segment{segment.begin, segment.begin + left_count}, -1, -1, 1 - buffer};
-      ridx_segments_[right_nidx[i]] =
+      ridx_segments_[right] =
           NodePositionInfo{Segment{segment.begin + left_count, segment.end}, -1, -1, 1 - buffer};
     }
   }
@@ -582,18 +549,38 @@ class RowPartitioner {
   template <typename FinalisePositionOpT>
   void FinalisePosition(Context const* ctx, common::Span<bst_node_t> d_out_position,
                         bst_idx_t base_ridx, FinalisePositionOpT op) const {
-    dh::TemporaryArray<NodePositionInfo> d_node_info_storage(ridx_segments_.size());
-    dh::safe_cuda(cudaMemcpyAsync(d_node_info_storage.data().get(), ridx_segments_.data(),
-                                  sizeof(NodePositionInfo) * ridx_segments_.size(),
-                                  cudaMemcpyDefault, ctx->CUDACtx()->Stream()));
+    CHECK_GE(d_out_position.size(), this->Size());
+    // The leaves with rows, ordered by their segments, which cover all rows.
+    std::vector<LeafStart> h_leaves;
+    for (bst_node_t nidx = 0, n = ridx_segments_.size(); nidx < n; ++nidx) {
+      auto const& node = ridx_segments_[nidx];
+      if (node.IsLeaf() && node.segment.Size() != 0) {
+        h_leaves.push_back({node.segment.begin, nidx, node.buffer});
+      }
+    }
+    if (h_leaves.empty()) {
+      return;
+    }
+    std::sort(h_leaves.begin(), h_leaves.end(),
+              [](LeafStart const& l, LeafStart const& r) { return l.begin < r.begin; });
+    dh::TemporaryArray<LeafStart> d_leaves_storage(h_leaves.size());
+    dh::safe_cuda(cudaMemcpyAsync(d_leaves_storage.data().get(), h_leaves.data(),
+                                  sizeof(LeafStart) * h_leaves.size(), cudaMemcpyDefault,
+                                  ctx->CUDACtx()->Stream()));
 
-    constexpr std::uint32_t kBlockSize = 512;
-    const int kItemsThread = 8;
-    const std::uint32_t grid_size =
-        xgboost::common::DivRoundUp(this->Size(), kBlockSize * kItemsThread);
-    dh::LaunchKernel{grid_size, kBlockSize, 0, ctx->CUDACtx()->Stream()}(
-        FinalisePositionKernel<kBlockSize, FinalisePositionOpT>, dh::ToSpan(d_node_info_storage),
-        base_ridx, this->GetBuffers(), d_out_position, op);
+    // Scatter the leaf of each row into the output, searching the leaf of each row.
+    auto d_leaves = dh::ToSpan(d_leaves_storage);
+    auto ridx = this->GetBuffers();
+    dh::LaunchN<1>(this->Size(), ctx->CUDACtx()->Stream(), [=] __device__(std::size_t i) {
+      auto begin = dh::MakeTransformIterator<cuda_impl::RowIndexT>(
+          d_leaves.data(), [] XGBOOST_DEVICE(LeafStart const& leaf) { return leaf.begin; });
+      auto leaf = d_leaves[dh::SegmentId(begin, begin + d_leaves.size(), i)];
+      d_out_position[ridx[leaf.buffer][i] - base_ridx] = leaf.nidx;
+    });
+    // Then finalise the positions in row order, so the reads by `op` are contiguous.
+    dh::LaunchN<1>(this->Size(), ctx->CUDACtx()->Stream(), [=] __device__(std::size_t i) {
+      d_out_position[i] = op(i + base_ridx, d_out_position[i]);
+    });
   }
 };
 
@@ -634,14 +621,5 @@ class RowPartitionerBatches {
 
   [[nodiscard]] decltype(auto) Front() { return this->partitioners_.front(); }
   [[nodiscard]] bool Empty() const { return this->partitioners_.empty(); }
-
-  template <typename UpdatePositionOpT, typename OpDataT>
-  void UpdatePositionBatch(Context const* ctx, std::int32_t batch_idx,
-                           std::vector<bst_node_t> const& nidx,
-                           std::vector<bst_node_t> const& left_nidx,
-                           std::vector<bst_node_t> const& right_nidx,
-                           std::vector<OpDataT> const& op_data, UpdatePositionOpT op) {
-    this->At(batch_idx)->UpdatePositionBatch(ctx, nidx, left_nidx, right_nidx, op_data, op);
-  }
 };
 };  // namespace xgboost::tree

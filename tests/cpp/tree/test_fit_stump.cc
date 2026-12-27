@@ -1,6 +1,8 @@
 /**
- * Copyright 2022-2024, XGBoost Contributors
+ * Copyright 2022-2026, XGBoost Contributors
  */
+#include "test_fit_stump.h"
+
 #include <gtest/gtest.h>
 #include <xgboost/linalg.h>
 
@@ -10,7 +12,6 @@
 #include "../helpers.h"
 
 namespace xgboost::tree {
-namespace {
 void TestFitStump(Context const *ctx) {
   std::size_t constexpr kRows = 16, kTargets = 2;
   linalg::Matrix<GradientPair> gpair;
@@ -32,7 +33,6 @@ void TestFitStump(Context const *ctx) {
     ASSERT_EQ(static_cast<float>(-sum_grad / n), *it);
   }
 }
-}  // anonymous namespace
 
 TEST(InitEstimation, FitStump) {
   Context ctx;

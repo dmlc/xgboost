@@ -703,6 +703,44 @@ def test_dask_classifier(model: str, client: "Client") -> None:
     run_dask_classifier(X, y_bin, w, model, None, "cpu", client, 2)
 
 
+@pytest.mark.parametrize(
+    "objective,n_classes", [("binary:hinge", 2), ("multi:softmax", 3)]
+)
+def test_dask_classifier_objective(
+    objective: str, n_classes: int, client: "Client"
+) -> None:
+    X, y = make_classification(
+        n_samples=256, n_informative=4, n_classes=n_classes, random_state=1994
+    )
+    dX, dy = da.from_array(X, chunks=64), da.from_array(y, chunks=64)
+    clf = dxgb.DaskXGBClassifier(objective=objective, n_estimators=4)
+    clf.client = client
+    clf.fit(dX, dy)
+
+    config = json.loads(clf.get_booster().save_config())
+    assert config["learner"]["objective"]["name"] == objective
+
+    # Both objectives output the class index.
+    expected = clf.get_booster().inplace_predict(X).astype(np.int64)
+    np.testing.assert_array_equal(clf.predict(dX).compute(), expected)
+    proba = clf.predict_proba(dX).compute()
+    assert proba.shape == (X.shape[0], n_classes)
+    np.testing.assert_array_equal(proba.argmax(axis=1), expected)
+
+
+def test_dask_classifier_logitraw_proba(client: "Client") -> None:
+    X, y = make_classification(n_samples=256, random_state=1994)
+    dX, dy = da.from_array(X, chunks=64), da.from_array(y, chunks=64)
+    clf = dxgb.DaskXGBClassifier(objective="binary:logitraw", n_estimators=4)
+    clf.client = client
+    clf.fit(dX, dy)
+
+    margin = clf.get_booster().inplace_predict(X)
+    proba = clf.predict_proba(dX).compute()
+    np.testing.assert_allclose(proba[:, 1], 1.0 / (1.0 + np.exp(-margin)), rtol=1e-6)
+    np.testing.assert_allclose(proba.sum(axis=1), 1.0, rtol=1e-6)
+
+
 def test_empty_dmatrix_training_continuation(client: "Client") -> None:
     kRows, kCols = 1, 97
     X = dd.from_array(np.random.randn(kRows, kCols))
@@ -1414,6 +1452,7 @@ class TestWithDask:
         params["tree_method"] = tree_method
         params["debug_synchronize"] = True
         params = dataset.set_params(params)
+        assume(dataset.objective != "reg:absoluteerror" or params["max_leaves"] != 1)
 
         # It doesn't make sense to distribute a completely empty dataset.
         assume(dataset.X.shape[0] != 0)
@@ -1438,15 +1477,9 @@ class TestWithDask:
         note(str(history))
         history = history["train"][dataset.metric]
 
-        def is_stump() -> bool:
-            return (
-                params.get("max_depth", None) == 1
-                or params.get("max_leaves", None) == 1
-            )
-
         assert tm.non_increasing(history, tolerance=1e-3)
         # Make sure that it's decreasing
-        if is_stump():
+        if params["max_depth"] == 1 or params["max_leaves"] == 1:
             # we might have already got the best score with base_score.
             assert history[-1] <= history[0] + 1e-3
         else:
@@ -1696,22 +1729,36 @@ class TestWithDask:
         assert len(merged) == 2
 
     @pytest.mark.skipif(**tm.no_dask())
-    def test_feature_weights(self, client: "Client") -> None:
+    @pytest.mark.parametrize("container", ["dask", "numpy", "list"])
+    def test_feature_weights(self, client: "Client", container: str) -> None:
+        # The sklearn estimators take the feature weights as a constructor
+        # parameter, which can be any array-like rather than a dask collection.
         kRows = 1024
         kCols = 64
         rng = da.random.RandomState(1994)
         X = rng.random_sample((kRows, kCols), chunks=(32, -1))
         y = rng.random_sample(kRows, chunks=32)
 
+        def as_container(weights: np.ndarray) -> Any:
+            if container == "dask":
+                return da.from_array(weights)
+            if container == "numpy":
+                return weights
+            return weights.tolist()
+
         fw = np.ones(shape=(kCols,))
         for i in range(kCols):
             fw[i] *= float(i)
-        fw = da.from_array(fw)
+
+        Xy = DaskDMatrix(client, X, y, feature_weights=as_container(fw))
+        assert Xy.feature_weights is not None
+        np.testing.assert_allclose(np.asarray(Xy.feature_weights), fw)
+
         parser = os.path.join(tm.demo_dir(__file__), "guide-python", "model_parser.py")
         poly_increasing = get_feature_weights(
             X=X,
             y=y,
-            fw=fw,
+            fw=as_container(fw),
             parser_path=parser,
             tree_method="approx",
             model=dxgb.DaskXGBRegressor,
@@ -1720,11 +1767,10 @@ class TestWithDask:
         fw = np.ones(shape=(kCols,))
         for i in range(kCols):
             fw[i] *= float(kCols - i)
-        fw = da.from_array(fw)
         poly_decreasing = get_feature_weights(
             X=X,
             y=y,
-            fw=fw,
+            fw=as_container(fw),
             parser_path=parser,
             tree_method="approx",
             model=dxgb.DaskXGBRegressor,

@@ -8,7 +8,6 @@ dependencies:
 - pyyaml
 - numpy
 - scipy
-- llvm-openmp
 - scikit-learn>=1.4.1
 - pandas
 - matplotlib

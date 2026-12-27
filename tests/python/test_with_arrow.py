@@ -26,6 +26,34 @@ def test_type_check() -> None:
 
 
 class TestArrowTable:
+    @pytest.mark.parametrize(
+        "string_type,offset_type",
+        [(pa.string(), np.int32), (pa.large_string(), np.int64)],
+    )
+    def test_dictionary_names(self, string_type, offset_type):
+        def make_dmatrix(names):
+            column = pa.DictionaryArray.from_arrays([0], names)
+            return xgb.DMatrix(pa.table({"cat": column}), enable_categorical=True)
+
+        names = pa.array(["a", "b", None], type=string_type)
+        # The prefix retains the validity bitmap, but both names are valid.
+        dmat = make_dmatrix(names.slice(0, 2))
+        categories = dmat.get_categories(export_to_arrow=True).to_arrow()
+        assert categories[0][1].to_pylist() == ["a", "b"]
+
+        with pytest.raises(ValueError, match="missing values"):
+            make_dmatrix(names)
+        with pytest.raises(ValueError, match="non-zero array offset"):
+            make_dmatrix(names.slice(1, 1))
+
+        # The array starts at element zero, but its first string starts at byte one.
+        offsets = pa.py_buffer(np.array([1, 2], dtype=offset_type))
+        names = pa.Array.from_buffers(
+            string_type, 1, [None, offsets, pa.py_buffer(b"_a")]
+        )
+        with pytest.raises(ValueError, match="first byte offset must be zero"):
+            make_dmatrix(names)
+
     def test_arrow_table(self):
         df = pd.DataFrame(
             [[0, 1, 2.0, 3.0], [1, 2, 3.0, 4.0]], columns=["a", "b", "c", "d"]

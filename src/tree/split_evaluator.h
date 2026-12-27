@@ -10,7 +10,7 @@
 
 #include <xgboost/base.h>
 
-#include <algorithm>    // for any_of
+#include <algorithm>    // for max
 #include <cstddef>      // for size_t
 #include <limits>       // for numeric_limits
 #include <tuple>        // for tuple
@@ -72,7 +72,7 @@ class TreeEvaluator {
   HostDeviceVector<float> upper_bounds_;
   HostDeviceVector<int32_t> monotone_;
   DeviceOrd device_;
-  bst_target_t n_targets_;
+  bst_target_t const n_targets_;
   bool has_constraint_;
 
   void EnsureBounds(bst_node_t max_nidx, bst_target_t n_targets) {
@@ -117,6 +117,7 @@ class TreeEvaluator {
       monotone_.ConstDeviceSpan();
     }
   }
+  [[nodiscard]] bst_target_t Targets() const { return this->n_targets_; }
 
   template <typename ParamT>
   struct SplitEvaluator {
@@ -154,6 +155,14 @@ class TreeEvaluator {
       return this->ApplyBounds(nidx, target, pooled_weight);
     }
 
+    // Whether the child weights satisfy the monotone constraint of the feature.
+    [[nodiscard]] XGBOOST_DEVICE bool IsOrdered(bst_feature_t fidx, float wleft,
+                                                float wright) const {
+      auto constraint = constraints[fidx];
+      return constraint == 0 || (constraint > 0 && wleft <= wright) ||
+             (constraint < 0 && wleft >= wright);
+    }
+
     template <typename LeftGradientSumT, typename RightGradientSumT,
               split_impl::EnableScaGrad<LeftGradientSumT, RightGradientSumT> = 0>
     [[nodiscard]] XGBOOST_DEVICE std::tuple<float, float> CalcSplitWeights(
@@ -166,10 +175,7 @@ class TreeEvaluator {
         return {wleft, wright};
       }
 
-      auto constraint = constraints[fidx];
-      bool ordered = constraint == 0 || (constraint > 0 && wleft <= wright) ||
-                     (constraint < 0 && wleft >= wright);
-      if (ordered) {
+      if (this->IsOrdered(fidx, wleft, wright)) {
         return {wleft, wright};
       }
 
@@ -204,6 +210,40 @@ class TreeEvaluator {
       }
     }
 
+    /**
+     * @brief Split gain of a single target, without the hessian validity check.
+     *
+     * @param is_single Whether the split has a single target. Equal scalar leaf weights cannot
+     *                  improve on the parent and are rejected.
+     */
+    template <typename GradientSumT>
+    XGBOOST_DEVICE double CalcTargetSplitGain(ParamT const& param, bst_node_t nidx,
+                                              bst_feature_t fidx, bst_target_t t, bool is_single,
+                                              GradientSumT const& left,
+                                              GradientSumT const& right) const {
+      if (!has_constraint) {
+        return tree::CalcGain(param, left.GetGrad(), left.GetHess()) +
+               tree::CalcGain(param, right.GetGrad(), right.GetHess());
+      }
+      constexpr double kNegInf = -std::numeric_limits<double>::infinity();
+      auto l_w = this->CalcWeight(nidx, t, param, left);
+      auto r_w = this->CalcWeight(nidx, t, param, right);
+      if (!this->IsOrdered(fidx, l_w, r_w)) {
+        // A single target would pool into equal weights.
+        if (is_single) {
+          return kNegInf;
+        }
+        l_w = r_w = this->CalcPooledWeight(param, nidx, t, left, right);
+      }
+      // Reject before score subtraction can turn a zero gain into a positive gain through
+      // rounding.
+      if (is_single && l_w == r_w) {
+        return kNegInf;
+      }
+      return tree::CalcGainGivenWeight(param, left.GetGrad(), left.GetHess(), l_w) +
+             tree::CalcGainGivenWeight(param, right.GetGrad(), right.GetHess(), r_w);
+    }
+
     template <typename LeftGradientSumT, typename RightGradientSumT,
               split_impl::EnableVecGrad<LeftGradientSumT, RightGradientSumT> = 0>
     XGBOOST_DEVICE double CalcSplitGain(ParamT const& param, bst_node_t nidx, bst_feature_t fidx,
@@ -218,31 +258,10 @@ class TreeEvaluator {
         auto const right_t = right(t);
         left_hess += left_t.GetHess();
         right_hess += right_t.GetHess();
-        if (!has_constraint) {
-          gain += tree::CalcGain(param, left_t.GetGrad(), left_t.GetHess());
-          gain += tree::CalcGain(param, right_t.GetGrad(), right_t.GetHess());
-        }
+        gain += this->CalcTargetSplitGain(param, nidx, fidx, t, n_targets == 1, left_t, right_t);
       }
-
-      auto k = static_cast<double>(n_targets);
-      if (!IsValidSplit(param, left_hess / k, right_hess / k)) {
+      if (!IsValidSplit(param, left_hess, right_hess, n_targets)) {
         return -std::numeric_limits<double>::infinity();
-      }
-      if (!has_constraint) {
-        return gain;
-      }
-
-      for (std::size_t t = 0; t < n_targets; ++t) {
-        auto const left_t = left(t);
-        auto const right_t = right(t);
-        auto [l_w, r_w] = this->CalcSplitWeights(param, nidx, fidx, t, left_t, right_t);
-        // Equal scalar leaf weights cannot improve on the parent. Reject before score
-        // subtraction can turn a zero gain into a positive gain through rounding.
-        if (n_targets == 1 && l_w == r_w) {
-          return -std::numeric_limits<double>::infinity();
-        }
-        gain += tree::CalcGainGivenWeight(param, left_t.GetGrad(), left_t.GetHess(), l_w);
-        gain += tree::CalcGainGivenWeight(param, right_t.GetGrad(), right_t.GetHess(), r_w);
       }
       return gain;
     }
@@ -368,39 +387,67 @@ class TreeEvaluator {
     }
   }
 
-  template <bool CompiledWithCuda = WITH_CUDA()>
-  void AddSplit(bst_node_t nodeid, bst_node_t leftid, bst_node_t rightid, bst_feature_t f,
-                float left_weight, float right_weight) {
-    if (!has_constraint_) {
+  [[nodiscard]] bool HasConstraint() const { return has_constraint_; }
+
+  /** @brief Node IDs and unscaled child weights for one split and target. */
+  struct SplitBounds {
+    bst_node_t nidx;
+    bst_node_t left_nidx;
+    bst_node_t right_nidx;
+    bst_feature_t fidx;
+    float left_weight;
+    float right_weight;
+  };
+
+  /**
+   * @brief Propagate monotonic bounds for a batch of independent splits.
+   *
+   * The accessor returns SplitBounds for (split index, target index) on the evaluator's
+   * device. max_nidx is the maximum child node ID.
+   */
+  template <bool CompiledWithCuda = WITH_CUDA(), typename GetSplit>
+  void AddSplits(std::size_t n_splits, bst_node_t max_nidx, GetSplit get_split) {
+    if (!has_constraint_ || n_splits == 0) {
       return;
     }
-
-    auto max_nidx = std::max(leftid, rightid);
-    this->EnsureBounds(max_nidx, 1u);
-
-    common::Transform<>::Init(
-        [=] XGBOOST_DEVICE(size_t, common::Span<float> lower, common::Span<float> upper,
+    auto n_targets = n_targets_;
+    this->EnsureBounds(max_nidx, n_targets);
+    common::Transform<CompiledWithCuda>::Init(
+        [=] XGBOOST_DEVICE(std::size_t i, common::Span<float> lower, common::Span<float> upper,
                            common::Span<int> monotone) {
-          lower[leftid] = lower[nodeid];
-          upper[leftid] = upper[nodeid];
+          auto t = i % n_targets;
+          auto split = get_split(i / n_targets, t);
+          auto parent_idx = static_cast<std::size_t>(split.nidx) * n_targets + t;
+          auto left_idx = static_cast<std::size_t>(split.left_nidx) * n_targets + t;
+          auto right_idx = static_cast<std::size_t>(split.right_nidx) * n_targets + t;
 
-          lower[rightid] = lower[nodeid];
-          upper[rightid] = upper[nodeid];
-          int32_t c = monotone[f];
-          float mid = (left_weight + right_weight) / 2.0f;
+          lower[left_idx] = lower[parent_idx];
+          upper[left_idx] = upper[parent_idx];
+          lower[right_idx] = lower[parent_idx];
+          upper[right_idx] = upper[parent_idx];
 
+          auto mid = split.left_weight + 0.5f * (split.right_weight - split.left_weight);
           SPAN_CHECK(!common::CheckNAN(mid));
-
-          if (c < 0) {
-            lower[leftid] = mid;
-            upper[rightid] = mid;
-          } else if (c > 0) {
-            upper[leftid] = mid;
-            lower[rightid] = mid;
+          auto constraint = monotone[split.fidx];
+          if (constraint < 0) {
+            lower[left_idx] = mid;
+            upper[right_idx] = mid;
+          } else if (constraint > 0) {
+            upper[left_idx] = mid;
+            lower[right_idx] = mid;
           }
         },
-        common::Range(0, 1), 1, device_)
+        common::Range(0, n_splits * n_targets), 1, device_)
         .Eval(&lower_bounds_, &upper_bounds_, &monotone_);
+  }
+
+  template <bool CompiledWithCuda = WITH_CUDA()>
+  void AddSplit(bst_node_t nidx, bst_node_t left_nidx, bst_node_t right_nidx, bst_feature_t f,
+                float left_weight, float right_weight) {
+    this->AddSplits(1, std::max(left_nidx, right_nidx),
+                    [=] XGBOOST_DEVICE(std::size_t, bst_target_t) {
+                      return SplitBounds{nidx, left_nidx, right_nidx, f, left_weight, right_weight};
+                    });
   }
 
   template <bool CompiledWithCuda = WITH_CUDA()>
@@ -412,37 +459,9 @@ class TreeEvaluator {
     }
     CHECK_EQ(left_weight.Size(), n_targets_);
     CHECK_EQ(right_weight.Size(), n_targets_);
-    auto n_targets = n_targets_;
-
-    auto max_nidx = std::max(leftid, rightid);
-    this->EnsureBounds(max_nidx, n_targets);
-
-    common::Transform<>::Init(
-        [=] XGBOOST_DEVICE(size_t t, common::Span<float> lower, common::Span<float> upper,
-                           common::Span<int> monotone) {
-          std::size_t strides[2]{n_targets, 1u};
-          auto parent_idx = linalg::detail::Offset<0>(strides, 0, nodeid, t);
-          auto left_idx = linalg::detail::Offset<0>(strides, 0, leftid, t);
-          auto right_idx = linalg::detail::Offset<0>(strides, 0, rightid, t);
-
-          lower[left_idx] = lower[parent_idx];
-          upper[left_idx] = upper[parent_idx];
-          lower[right_idx] = lower[parent_idx];
-          upper[right_idx] = upper[parent_idx];
-
-          auto mid = left_weight(t) + 0.5f * (right_weight(t) - left_weight(t));
-          SPAN_CHECK(!common::CheckNAN(mid));
-          auto constraint = monotone[f];
-          if (constraint < 0) {
-            lower[left_idx] = mid;
-            upper[right_idx] = mid;
-          } else if (constraint > 0) {
-            upper[left_idx] = mid;
-            lower[right_idx] = mid;
-          }
-        },
-        common::Range(0, n_targets), 1, device_)
-        .Eval(&lower_bounds_, &upper_bounds_, &monotone_);
+    this->AddSplits(1, std::max(leftid, rightid), [=] XGBOOST_DEVICE(std::size_t, bst_target_t t) {
+      return SplitBounds{nodeid, leftid, rightid, f, left_weight(t), right_weight(t)};
+    });
   }
 };
 }  // namespace xgboost::tree

@@ -9,13 +9,10 @@
 #include <algorithm>  // for all_of
 #include <cmath>
 #include <cstdint>  // for int32_t
-#include <memory>   // for unique_ptr
 #include <vector>   // for vector
 
 #include "../common/common.h"
 #include "../common/linalg_op.h"  // for ElementWiseKernel
-#include "../common/math.h"       // for CloseTo
-#include "../common/threading_utils.h"
 #include "../common/transform.h"
 #include "../common/utils.h"  // for NoOp
 #include "xgboost/base.h"
@@ -26,7 +23,6 @@
 #include "xgboost/linalg.h"
 #include "xgboost/logging.h"
 #include "xgboost/objective.h"  // ObjFunction
-#include "xgboost/parameter.h"
 #include "xgboost/span.h"
 
 #if defined(XGBOOST_USE_CUDA)
@@ -151,7 +147,10 @@ class CoxRegression : public ObjFunction {
     return shape;
   }
   void ProbToMargin(linalg::Vector<float>* base_score) const override {
-    ProbToMarginImpl(this->ctx_, base_score, [] XGBOOST_DEVICE(float v) { return std::log(v); });
+    // A zero or negative intercept would give an infinite or NaN margin, and NaN
+    // gradients. Bound it away from zero.
+    ProbToMarginImpl(this->ctx_, base_score,
+                     [] XGBOOST_DEVICE(float v) { return std::log(common::Max(v, kRtEps)); });
   }
   [[nodiscard]] const char* DefaultEvalMetric() const override { return "cox-nloglik"; }
 

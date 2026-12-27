@@ -3,6 +3,7 @@
  */
 #pragma once
 #include <algorithm>           // for max, min
+#include <atomic>              // for atomic
 #include <condition_variable>  // for condition_variable
 #include <cstddef>             // for size_t
 #include <cstdint>             // for int32_t
@@ -28,6 +29,8 @@ namespace xgboost::common {
  * @brief Simple implementation of a thread pool.
  */
 class ThreadPool {
+  friend struct GlobalThreadPoolExecutor;
+
   std::string name_;
   std::function<void()> worker_fn_;
   mutable std::mutex grow_mu_;
@@ -36,6 +39,9 @@ class ThreadPool {
   std::condition_variable cv_;
   std::vector<std::thread> pool_;
   bool stop_{false};
+
+  // Run block 0 on the caller and join the queued blocks before returning or throwing.
+  void RunBlocks(std::int32_t n_blocks, std::function<void(std::int32_t)> const& run);
 
  public:
   /**
@@ -55,14 +61,14 @@ class ThreadPool {
             if (this->stop_) {
               // Drain
               while (!tasks_.empty()) {
-                auto fn = tasks_.front();
+                auto fn = std::move(tasks_.front());
                 tasks_.pop();
                 fn();
               }
               return;
             }
 
-            auto fn = tasks_.front();
+            auto fn = std::move(tasks_.front());
             tasks_.pop();
             lock.unlock();
             fn();
@@ -139,51 +145,61 @@ struct GlobalThreadPoolExecutor {
  public:
   [[nodiscard]] static std::int32_t MaxNumWorkers() noexcept;
 
-  // Scheduling hints currently use contiguous blocks in the pool executor.
+  // Dynamic loops claim chunks as workers finish. Other hints use contiguous blocks.
   template <typename Index, typename Func>
-  static void Execute(Index size, std::int32_t n_threads, Sched, Func&& fn) {
+  static void Execute(Index size, std::int32_t n_threads, Sched sched, Func&& fn) {
     CHECK_GE(n_threads, 1);
     if (size <= 0) {
       return;
     }
     n_threads = in_parallel_ ? 1 : std::min<std::size_t>(n_threads, size);
     auto const length = static_cast<std::size_t>(size);
+
+    std::atomic<std::size_t> next{0};
+    auto dynamic_sched = [&](auto& callback) {
+      auto const chunk = std::max<std::size_t>(1, sched.chunk);
+      auto begin = next.load();
+      while (begin < length) {
+        // Clamp the claim before advancing the cursor so even a large chunk cannot wrap it.
+        auto const end = begin + std::min(chunk, length - begin);
+        if (next.compare_exchange_weak(begin, end)) {
+          for (auto i = begin; i < end; ++i) {
+            callback(static_cast<Index>(i));
+          }
+          begin = next.load();
+        }
+      }
+    };
+
     auto const block_size = length / n_threads + (length % n_threads != 0);
-    auto run = [&](std::int32_t t) {
-      auto&& callback = detail::BindWorker(fn, [t] { return Worker{t}; });
+    auto static_sched = [&](std::int32_t t, auto& callback) {
       auto const begin = t * block_size;
       auto const end = std::min(begin + block_size, length);
       for (auto i = begin; i < end; ++i) {
         callback(static_cast<Index>(i));
       }
     };
+    auto run = [&](std::int32_t t) {
+      auto&& callback = detail::BindWorker(fn, [t] { return Worker{t}; });
+      if (sched.sched == Sched::kDynamic && n_threads > 1) {
+        dynamic_sched(callback);
+        return;
+      }
+      static_sched(t, callback);
+    };
     if (n_threads == 1) {
       run(0);
       return;
     }
-    auto& pool = *GetGlobalThreadPool(n_threads);
-    std::vector<std::future<void>> futures;
-    futures.reserve(n_threads);
-
-    // Keep borrowed callback state alive on either submission or task failure.
-    auto drain = common::MakeCleanup([&] {
-      for (auto& future : futures) {
-        if (future.valid()) {
-          future.wait();
-        }
-      }
+    // Preserve the static block boundaries used by the histogram builder and skip empty blocks.
+    auto const n_blocks = sched.sched == Sched::kDynamic
+                              ? n_threads
+                              : static_cast<std::int32_t>(1 + (length - 1) / block_size);
+    GetGlobalThreadPool(n_blocks - 1)->RunBlocks(n_blocks, [&](std::int32_t t) {
+      in_parallel_ = true;
+      auto reset = common::MakeCleanup([] { in_parallel_ = false; });
+      run(t);
     });
-
-    for (std::int32_t t = 0; t < n_threads; ++t) {
-      futures.emplace_back(pool.Submit([&, t] {
-        in_parallel_ = true;
-        auto reset = common::MakeCleanup([] { in_parallel_ = false; });
-        run(t);
-      }));
-    }
-    for (auto& fut : futures) {
-      fut.get();
-    }
   }
 
   template <typename Space, typename Func>

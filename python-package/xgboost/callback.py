@@ -156,10 +156,12 @@ class CallbackContainer:
         output_margin: bool = True,
         is_cv: bool = False,
     ) -> None:
-        self.callbacks = list(dict.fromkeys(callbacks))
         for cb in callbacks:
             if not isinstance(cb, TrainingCallback):
                 raise TypeError("callback must be an instance of `TrainingCallback`.")
+        # Drop repeats of the same object. Keyed by identity because a callback can
+        # be unhashable, for example a dataclass that defines ``__eq__``.
+        self.callbacks = list({id(cb): cb for cb in callbacks}.values())
 
         msg = (
             "metric must be callable object for monitoring.  For builtin metrics"
@@ -207,9 +209,8 @@ class CallbackContainer:
         evals: Optional[List[Tuple[DMatrix, str]]],
     ) -> bool:
         """Function called before training iteration."""
-        return any(
-            c.before_iteration(model, epoch, self.history) for c in self.callbacks
-        )
+        stops = [c.before_iteration(model, epoch, self.history) for c in self.callbacks]
+        return any(stops)
 
     def _update_history(
         self,
@@ -265,8 +266,8 @@ class CallbackContainer:
             score: str = model.eval_set(evals, epoch, self.metric, self._output_margin)
             metric_score = _parse_eval_str(score)
             self._update_history(metric_score, epoch)
-        ret = any(c.after_iteration(model, epoch, self.history) for c in self.callbacks)
-        return ret
+        stops = [c.after_iteration(model, epoch, self.history) for c in self.callbacks]
+        return any(stops)
 
 
 class LearningRateScheduler(TrainingCallback):
@@ -370,6 +371,8 @@ class EarlyStopping(TrainingCallback):
         save_best: Optional[bool] = False,
         min_delta: float = 0.0,
     ) -> None:
+        if rounds < 0:
+            raise ValueError("rounds must not be negative.")
         self.data = data_name
         self.metric_name = metric_name
         self.rounds = rounds

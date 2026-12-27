@@ -1,11 +1,10 @@
 /**
- * Copyright 2022-2025, XGBoost Contributors
+ * Copyright 2022-2026, XGBoost Contributors
  */
 #ifndef XGBOOST_COMMON_ALGORITHM_CUH_
 #define XGBOOST_COMMON_ALGORITHM_CUH_
 
-#include <thrust/copy.h>                        // for copy
-#include <thrust/sort.h>                        // for stable_sort_by_key
+#include <thrust/copy.h>  // for copy_if
 
 #include <cstddef>                                      // size_t
 #include <cstdint>                                      // int32_t
@@ -16,7 +15,6 @@
 #include <cub/device/dispatch/dispatch_radix_sort.cuh>  // for DispatchSegmentedRadixSort
 #include <cub/device/device_segmented_reduce.cuh>       // for DeviceSegmentedReduce
 #include <cub/util_type.cuh>                            // for NullType, DoubleBuffer
-#include <cuda/std/tuple>                               // for tuple
 #include <functional>                                   // for plus, logical_and
 #include <iterator>                                     // for distance
 #include <limits>                                       // for numeric_limits
@@ -26,7 +24,6 @@
 #include "cuda_context.cuh"    // CUDAContext
 #include "cuda_stream.h"       // for StreamRef
 #include "device_helpers.cuh"  // TemporaryArray,SegmentId,LaunchN,Iota
-#include "device_vector.cuh"   // for device_vector
 #include "xgboost/base.h"      // XGBOOST_DEVICE
 #include "xgboost/context.h"   // Context
 #include "xgboost/logging.h"   // CHECK
@@ -205,41 +202,6 @@ void SegmentedArgSort(Context const *ctx, Span<U> values, Span<V> group_ptr,
   dh::safe_cuda(cudaMemcpyAsync(sorted_idx.data(), sorted_idx_out.data().get(),
                                 sorted_idx.size_bytes(), cudaMemcpyDeviceToDevice,
                                 cuctx->Stream()));
-}
-
-/**
- * \brief Different from the radix-sort-based argsort, this one can handle cases where
- *        segment doesn't start from 0, but as a result it uses comparison sort.
- */
-template <typename SegIt, typename ValIt>
-void SegmentedArgMergeSort(Context const *ctx, SegIt seg_begin, SegIt seg_end, ValIt val_begin,
-                           ValIt val_end, dh::device_vector<std::size_t> *p_sorted_idx) {
-  auto cuctx = ctx->CUDACtx();
-  using Tup = cuda::std::tuple<std::int32_t, float>;
-  auto &sorted_idx = *p_sorted_idx;
-  std::size_t n = std::distance(val_begin, val_end);
-  sorted_idx.resize(n);
-  dh::Iota(dh::ToSpan(sorted_idx), cuctx->Stream());
-  dh::device_vector<Tup> keys(sorted_idx.size());
-  auto key_it = dh::MakeIndexTransformIter([=] XGBOOST_DEVICE(std::size_t i) -> Tup {
-    std::int32_t seg_idx;
-    if (i < *seg_begin) {
-      seg_idx = -1;
-    } else {
-      seg_idx = dh::SegmentId(seg_begin, seg_end, i);
-    }
-    auto residue = val_begin[i];
-    return cuda::std::make_tuple(seg_idx, residue);
-  });
-  thrust::copy(ctx->CUDACtx()->CTP(), key_it, key_it + keys.size(), keys.begin());
-  thrust::stable_sort_by_key(cuctx->TP(), keys.begin(), keys.end(), sorted_idx.begin(),
-                             [=] XGBOOST_DEVICE(Tup const &l, Tup const &r) {
-                               if (cuda::std::get<0>(l) != cuda::std::get<0>(r)) {
-                                 // segment index
-                                 return cuda::std::get<0>(l) < cuda::std::get<0>(r);
-                               }
-                               return cuda::std::get<1>(l) < cuda::std::get<1>(r);  // residue
-                             });
 }
 
 template <bool accending, typename IdxT, typename U>

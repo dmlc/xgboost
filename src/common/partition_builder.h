@@ -1,11 +1,10 @@
 /**
- * Copyright 2021-2024, XGBoost Contributors
+ * Copyright 2021-2026, XGBoost Contributors
  * \file row_set.h
  * \brief Quick Utility to compute subset of rows
  * \author Philip Cho, Tianqi Chen
  */
-#ifndef XGBOOST_COMMON_PARTITION_BUILDER_H_
-#define XGBOOST_COMMON_PARTITION_BUILDER_H_
+#pragma once
 
 #include <xgboost/data.h>
 
@@ -20,7 +19,6 @@
 #include "column_matrix.h"
 #include "row_set.h"  // for RowSetCollection
 #include "xgboost/context.h"
-#include "xgboost/tree_model.h"
 
 namespace xgboost::common {
 // The builder is required for samples partition to left and rights children for set of nodes
@@ -30,8 +28,6 @@ namespace xgboost::common {
 // BlockSize is template to enable memory alignment easily with C++11 'alignas()' feature
 template <size_t BlockSize>
 class PartitionBuilder {
-  using BitVector = RBitField8;
-
  public:
   template <typename Func>
   void Init(const size_t n_tasks, size_t n_nodes, Func funcNTask) {
@@ -75,7 +71,7 @@ class PartitionBuilder {
       if (any_missing && bin_id == ColumnType::kMissingId) {
         go_left = default_left;
       } else {
-        go_left = pred(rid, bin_id);
+        go_left = pred(bin_id);
       }
       // The split decision is data dependent and poorly predicted. Write the row to both
       // buffers and advance only the chosen one; both buffers hold n_samples entries, and
@@ -124,14 +120,11 @@ class PartitionBuilder {
     auto node_cats = tree.NodeCats(nid);
     auto const& cut_values = gmat.cut.Values();
 
-    auto pred_hist = [&](auto ridx, auto bin_id) {
+    auto pred_hist = [&](auto bin_id) {
       if (any_cat && is_cat) {
-        auto gidx = gmat.GetGindex(ridx, fid);
-        bool go_left = default_left;
-        if (gidx > -1) {
-          go_left = Decision(node_cats, cut_values[gidx]);
-        }
-        return go_left;
+        // `bin_id` is the global bin index read from the column: the same value `GetGindex` finds
+        // by searching the row, which is slow on sparse data. Missing values never reach here.
+        return Decision(node_cats, cut_values[bin_id]);
       } else {
         return bin_id <= split_cond;
       }
@@ -176,115 +169,6 @@ class PartitionBuilder {
         }
       }
     }
-
-    const size_t n_left = child_nodes_sizes.first;
-    const size_t n_right = child_nodes_sizes.second;
-
-    SetNLeftElems(node_in_set, range.begin(), n_left);
-    SetNRightElems(node_in_set, range.begin(), n_right);
-  }
-
-  template <bool any_missing, typename ColumnType, typename Predicate>
-  void MaskKernel(ColumnType* p_column, common::Span<bst_idx_t const> row_indices,
-                  bst_idx_t base_rowid, BitVector* decision_bits, BitVector* missing_bits,
-                  Predicate&& pred) {
-    auto& column = *p_column;
-    for (auto const row_id : row_indices) {
-      auto const bin_id = column[row_id - base_rowid];
-      if (any_missing && bin_id == ColumnType::kMissingId) {
-        missing_bits->Set(row_id - base_rowid);
-      } else if (pred(row_id, bin_id)) {
-        decision_bits->Set(row_id - base_rowid);
-      }
-    }
-  }
-
-  /**
-   * @brief When data is split by column, we don't have all the features locally on the current
-   * worker, so we go through all the rows and mark the bit vectors on whether the decision is made
-   * to go right, or if the feature value used for the split is missing.
-   */
-  template <typename BinIdxType, bool any_missing, bool any_cat, typename ExpandEntry,
-            typename TreeView>
-  void MaskRows(const size_t node_in_set, std::vector<ExpandEntry> const& nodes,
-                const common::Range1d range, bst_bin_t split_cond, GHistIndexMatrix const& gmat,
-                const common::ColumnMatrix& column_matrix, TreeView const& tree,
-                bst_idx_t const* rid, BitVector* decision_bits, BitVector* missing_bits) {
-    common::Span<bst_idx_t const> rid_span{rid + range.begin(), rid + range.end()};
-    std::size_t nid = nodes[node_in_set].nid;
-    bst_feature_t fid = tree.SplitIndex(nid);
-    bool is_cat = tree.SplitType(nid) == FeatureType::kCategorical;
-    auto node_cats = tree.NodeCats(nid);
-    auto const& cut_values = gmat.cut.Values();
-
-    if (!column_matrix.IsInitialized()) {
-      for (auto row_id : rid_span) {
-        auto gidx = gmat.GetGindex(row_id, fid);
-        if (gidx > -1) {
-          bool go_left;
-          if (is_cat) {
-            go_left = Decision(node_cats, cut_values[gidx]);
-          } else {
-            go_left = cut_values[gidx] <= nodes[node_in_set].split.split_value;
-          }
-          if (go_left) {
-            decision_bits->Set(row_id - gmat.base_rowid);
-          }
-        } else {
-          missing_bits->Set(row_id - gmat.base_rowid);
-        }
-      }
-    } else {
-      auto pred_hist = [&](auto ridx, auto bin_id) {
-        if (any_cat && is_cat) {
-          auto gidx = gmat.GetGindex(ridx, fid);
-          CHECK_GT(gidx, -1);
-          return Decision(node_cats, cut_values[gidx]);
-        } else {
-          return bin_id <= split_cond;
-        }
-      };
-
-      if (column_matrix.GetColumnType(fid) == xgboost::common::kDenseColumn) {
-        auto column = column_matrix.DenseColumn<BinIdxType, any_missing>(fid);
-        MaskKernel<any_missing>(&column, rid_span, gmat.base_rowid, decision_bits, missing_bits,
-                                pred_hist);
-      } else {
-        CHECK_EQ(any_missing, true);
-        auto column =
-            column_matrix.SparseColumn<BinIdxType>(fid, rid_span.front() - gmat.base_rowid);
-        MaskKernel<any_missing>(&column, rid_span, gmat.base_rowid, decision_bits, missing_bits,
-                                pred_hist);
-      }
-    }
-  }
-
-  /**
-   * @brief Once we've aggregated the decision and missing bits from all the workers, we can then
-   * use them to partition the rows accordingly.
-   */
-  template <typename ExpandEntry, typename TreeView>
-  void PartitionByMask(const size_t node_in_set, std::vector<ExpandEntry> const& nodes,
-                       const common::Range1d range, GHistIndexMatrix const& gmat,
-                       TreeView const& tree, bst_idx_t const* rid, BitVector const& decision_bits,
-                       BitVector const& missing_bits) {
-    common::Span<bst_idx_t const> rid_span(rid + range.begin(), rid + range.end());
-    common::Span<bst_idx_t> left = GetLeftBuffer(node_in_set, range.begin(), range.end());
-    common::Span<bst_idx_t> right = GetRightBuffer(node_in_set, range.begin(), range.end());
-    std::size_t nid = nodes[node_in_set].nid;
-    bool default_left = tree.DefaultLeft(nid);
-
-    auto pred = [&](auto ridx) {
-      bool go_left = default_left;
-      bool is_missing = missing_bits.Check(ridx - gmat.base_rowid);
-      if (!is_missing) {
-        go_left = decision_bits.Check(ridx - gmat.base_rowid);
-      }
-      return go_left;
-    };
-
-    std::pair<size_t, size_t> child_nodes_sizes;
-    child_nodes_sizes = PartitionRangeKernel(rid_span, left, right, pred);
 
     const size_t n_left = child_nodes_sizes.first;
     const size_t n_right = child_nodes_sizes.second;
@@ -408,4 +292,3 @@ class PartitionBuilder {
   size_t max_n_tasks_ = 0;
 };
 }  // namespace xgboost::common
-#endif  // XGBOOST_COMMON_PARTITION_BUILDER_H_

@@ -2,9 +2,10 @@
  * Copyright 2020-2026, XGBoost Contributors
  */
 #pragma once
-#include <vector>  // for vector
+#include <type_traits>  // for is_trivially_copyable_v
+#include <vector>       // for vector
 
-#include "../../common/deterministic.cuh"   // for CreateRoundingFactor
+#include "../../common/deterministic.cuh"   // for PreservePositiveMass
 #include "../../common/device_helpers.cuh"  // for ToSpan
 #include "../../common/device_vector.cuh"   // for device_vector, DeviceUVector
 #include "xgboost/base.h"                   // for GradientPairPrecise, GradientPairInt64
@@ -12,39 +13,6 @@
 #include "xgboost/linalg.h"                 // for VectorView, MatrixView
 
 namespace xgboost::tree {
-
-/**
- * @brief A simple quantiser for single float values to enable deterministic summation.
- *
- * Similar to GradientQuantiser but for a single float channel.
- */
-struct FloatQuantiser {
-  double to_fixed_point;
-  double to_floating_point;
-  FloatQuantiser(double max_abs, bst_idx_t n) {
-    auto rounding = common::CreateRoundingFactor<double>(max_abs, n);
-    // See the gradient quantizer for details.
-    constexpr std::int64_t kMaxInt = static_cast<std::int64_t>(1) << 62;
-    to_floating_point = rounding / static_cast<double>(kMaxInt);
-    to_fixed_point = static_cast<double>(1.0) / to_floating_point;
-  }
-};
-// Functors that can be easily passed into thrust algorithms
-struct ToFixedPointOp {
-  double factor;
-  explicit ToFixedPointOp(FloatQuantiser const& q) : factor{q.to_fixed_point} {}
-  XGBOOST_DEVICE std::int64_t operator()(double val) const {
-    return static_cast<std::int64_t>(val * factor);
-  }
-};
-struct ToFloatingPointOp {
-  double factor;
-  explicit ToFloatingPointOp(FloatQuantiser const& q) : factor{q.to_floating_point} {}
-  XGBOOST_DEVICE double operator()(std::int64_t val) const {
-    return static_cast<double>(val) * factor;
-  }
-};
-
 /**
  * @brief Per-target quantiser for converting gradients between floating-point and
  *        fixed-point representations.
@@ -62,10 +30,7 @@ class GradientQuantiser {
     auto grad = static_cast<GradientPairInt64::ValueT>(gpair.GetGrad() * to_fixed_point_.GetGrad());
     auto hess = static_cast<GradientPairInt64::ValueT>(gpair.GetHess() * to_fixed_point_.GetHess());
     // Preserve positive curvature through fixed-point truncation.
-    if (gpair.GetHess() > 0.0 && hess == 0) {
-      hess = 1;
-    }
-    return {grad, hess};
+    return {grad, common::PreservePositiveMass(gpair.GetHess(), hess)};
   }
 
  public:
@@ -81,12 +46,38 @@ class GradientQuantiser {
     return this->ToFixedPointImpl(gpair);
   }
   [[nodiscard]] XGBOOST_DEVICE GradientPairPrecise
-  ToFloatingPoint(const GradientPairInt64& gpair) const {
+  ToFloatingPoint(GradientPairInt64 const& gpair) const {
     auto g = gpair.GetQuantisedGrad() * to_floating_point_.GetGrad();
     auto h = gpair.GetQuantisedHess() * to_floating_point_.GetHess();
     return {g, h};
   }
 };
+
+/**
+ * @brief Vector gradient sum view over quantised per-target values, for the vector split
+ *        evaluator.
+ *
+ * @tparam kTargets Number of targets if known at compile time. A static count lets the
+ *                  single-target evaluation fold the loops over targets.
+ */
+template <std::size_t kTargets = common::dynamic_extent>
+struct QuantizedGradientSum {
+  GradientPairInt64 const* values;
+  common::Span<GradientQuantiser const, kTargets> roundings;
+
+  [[nodiscard]] XGBOOST_DEVICE std::size_t Size() const {
+    if constexpr (kTargets == common::dynamic_extent) {
+      return roundings.size();
+    } else {
+      return kTargets;
+    }
+  }
+  [[nodiscard]] XGBOOST_DEVICE GradientPairPrecise operator()(std::size_t t) const {
+    return roundings.data()[t].ToFloatingPoint(values[t]);
+  }
+};
+
+static_assert(std::is_trivially_copyable_v<QuantizedGradientSum<>>);
 
 /**
  * @brief Unified quantiser group for single-target and multi-target gradient quantisation.
