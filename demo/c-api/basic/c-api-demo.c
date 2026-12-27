@@ -26,9 +26,9 @@
 static void MakeArrayInterface(size_t data, size_t n, char const* typestr, size_t length,
                                char* out) {
   static char const kTemplate[] =
-      "{\"data\": [%lu, true], \"shape\": [%lu, %lu], \"typestr\": \"%s\", \"version\": 3}";
+      "{\"data\": [%zu, true], \"shape\": [%zu, 1], \"typestr\": \"%s\", \"version\": 3}";
   memset(out, '\0', length);
-  sprintf(out, kTemplate, data, n, 1ul, typestr);
+  sprintf(out, kTemplate, data, n, typestr);
 }
 /* Make Json encoded DMatrix configuration. */
 static void MakeConfig(int n_threads, size_t length, char* out) {

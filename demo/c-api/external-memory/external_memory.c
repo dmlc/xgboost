@@ -110,7 +110,7 @@ int DataIterator_Next(DataIterHandle handle) {
   }
 
   /* A JSON string encoding array interface (standard from numpy). */
-  char array[] = "{\"data\": [%lu, false], \"shape\":[%lu, 1], \"typestr\": "
+  char const array[] = "{\"data\": [%zu, false], \"shape\":[%zu, 1], \"typestr\": "
                  "\"<f4\", \"version\": 3}";
   memset(self->_array, '\0', sizeof(self->_array));
   sprintf(self->_array, array, (size_t)self->data[self->cur_it],

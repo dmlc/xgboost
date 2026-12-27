@@ -6,6 +6,7 @@
  * See more examples in test_c_api.cc on how to reuse a ProxyDMatrix object for reducing
  * the latency of DMatrix creation.
  */
+#include <inttypes.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
@@ -75,7 +76,7 @@ void Matrix_Random(Matrix *self, size_t n_samples, size_t n_features) {
 
 /* Array interface specified by numpy. */
 char const *Matrix_ArrayInterface(Matrix self) {
-  char const template[] = "{\"data\": [%lu, true], \"shape\": [%lu, %lu], "
+  char const template[] = "{\"data\": [%zu, true], \"shape\": [%zu, %zu], "
                           "\"typestr\": \"<f4\", \"version\": 3}";
   memset(self->_array_intrerface, '\0', sizeof(self->_array_intrerface));
   sprintf(self->_array_intrerface, template, (size_t)self->data, self->shape[0],
@@ -191,7 +192,7 @@ int main() {
 
     if (out_dim != 2 || out_shape[0] != N_SAMPLES || out_shape[1] != 1) {
       fprintf(stderr,
-              "Regression model should output prediction as vector, %lu, %lu",
+              "Regression model should output prediction as vector, %" PRIu64 ", %" PRIu64,
               out_dim, out_shape[0]);
       exit(-1);
     }
