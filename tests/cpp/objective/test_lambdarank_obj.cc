@@ -224,20 +224,27 @@ TEST(LambdaRank, UnbiasedMetaInfoChange) {
     }
     info->group_ptr_ = std::move(gptr);
   };
-  auto run = [&](char const* pair_method, MetaInfo const& first, MetaInfo const& second) {
+  auto run = [&](char const* pair_method, std::vector<MetaInfo const*> const& infos) {
     std::unique_ptr<ObjFunction> obj{ObjFunction::Create("rank:ndcg", &ctx)};
     obj->Configure(Args{{"lambdarank_unbiased", "true"}, {"lambdarank_pair_method", pair_method}});
     linalg::Matrix<GradientPair> out_gpair;
-    obj->GetGradient(HostDeviceVector<float>(first.num_row_, 0.0f), first, 0, &out_gpair);
-    obj->GetGradient(HostDeviceVector<float>(second.num_row_, 0.0f), second, 1, &out_gpair);
-    ASSERT_EQ(out_gpair.Size(), second.num_row_);
+    for (std::size_t i = 0; i < infos.size(); ++i) {
+      HostDeviceVector<float> predt(infos[i]->num_row_, 0.0f);
+      obj->GetGradient(predt, *infos[i], i, &out_gpair);
+      ASSERT_EQ(out_gpair.Size(), infos[i]->num_row_);
+    }
   };
 
   // More rows.
   MetaInfo small, large;
   make_info(&small, 4, {0, 2, 4});
   make_info(&large, 240, {0, 2, 240});
-  run("topk", small, large);
+  run("topk", {&small, &large});
+
+  // Empty data between two iterations.
+  MetaInfo empty;
+  make_info(&empty, 0, {});
+  run("topk", {&large, &empty, &large});
 
   // Same rows, a larger group than the number of tracked positions.
   MetaInfo pairs, single;
@@ -247,7 +254,7 @@ TEST(LambdaRank, UnbiasedMetaInfoChange) {
   }
   make_info(&pairs, 240, gptr);
   make_info(&single, 240, {0, 240});
-  run("mean", pairs, single);
+  run("mean", {&pairs, &single});
 }
 
 void InitMakePairTest(Context const* ctx, MetaInfo* out_info, HostDeviceVector<float>* out_predt) {

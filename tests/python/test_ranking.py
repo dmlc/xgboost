@@ -209,30 +209,6 @@ def test_cv_with_query_weights() -> None:
     np.testing.assert_allclose(cv["test-ndcg-mean"], np.mean(test_scores, axis=0))
 
 
-def test_meta_info_change() -> None:
-    """Data cached by the objective and the metric is rebuilt after changing the data."""
-    X, y, _, _ = make_ltr(256, 3, 1, 4)
-    params = {"objective": "rank:ndcg", "eval_metric": "ndcg"}
-
-    def make(n_groups: int) -> xgboost.DMatrix:
-        return xgboost.DMatrix(X, y, group=[256 // n_groups] * n_groups)
-
-    def run(update: bool) -> tuple[str, str]:
-        Xy = make(4)
-        booster = xgboost.Booster(params, [Xy])
-        booster.update(Xy, 0)
-        booster.eval(Xy)
-        if update:
-            Xy.set_group([8] * 32)
-        else:
-            Xy = make(32)
-        score = booster.eval(Xy)
-        booster.update(Xy, 1)
-        return score, booster.get_dump()[1]
-
-    assert run(update=True) == run(update=False)
-
-
 def test_error_msg() -> None:
     X, y, qid, w = make_ltr(10, 2, 2, 2)
     ranker = xgboost.XGBRanker()

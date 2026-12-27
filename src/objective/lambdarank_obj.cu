@@ -43,9 +43,8 @@ namespace {
 /**
  * \brief Calculate minimum value of bias for floating point truncation.
  */
-void MinBias(Context const* ctx, std::shared_ptr<ltr::RankingCache> p_cache,
-             linalg::VectorView<double const> t_plus, linalg::VectorView<double const> tj_minus,
-             common::Span<double> d_min) {
+void MinBias(Context const* ctx, linalg::VectorView<double const> t_plus,
+             linalg::VectorView<double const> tj_minus, common::Span<double> d_min) {
   CHECK_EQ(d_min.size(), 2);
   auto cuctx = ctx->CUDACtx();
 
@@ -235,7 +234,7 @@ void CalcGrad(Context const* ctx, MetaInfo const& info, std::shared_ptr<ltr::Ran
   dh::TemporaryArray<double> min_bias(2);
   auto d_min_bias = dh::ToSpan(min_bias);
   if (unbiased) {
-    MinBias(ctx, p_cache, make_get_grad.Args().ti_plus, make_get_grad.Args().tj_minus, d_min_bias);
+    MinBias(ctx, make_get_grad.Args().ti_plus, make_get_grad.Args().tj_minus, d_min_bias);
   }
   /**
    * Create rounding factors
