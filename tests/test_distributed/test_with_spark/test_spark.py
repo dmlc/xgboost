@@ -311,6 +311,25 @@ class TestRegressor:
             spark_regressor._xgb_sklearn_model.best_score,
         )
 
+    @pytest.mark.parametrize("tree_method", ["hist", "approx"])
+    def test_weight_as_feature(self, spark: SparkSession, tree_method: str) -> None:
+        df = spark.createDataFrame(
+            [(1.0, 3.0, 0.0), (3.0, 1.0, 4.0)], ["weight", "importance", "label"]
+        )
+        # With zero learning rate, predictions equal the (weighted) label mean.
+        for weight_col, expected in [(None, 2.0), ("importance", 1.0)]:
+            model = SparkXGBRegressor(
+                features_col=["weight"],
+                weight_col=weight_col,
+                tree_method=tree_method,
+                n_estimators=1,
+                learning_rate=0.0,
+            ).fit(df)
+            assert model.get_booster().feature_names == ["weight"]
+            np.testing.assert_allclose(
+                model.transform(df).toPandas().prediction, expected
+            )
+
     def test_training_continuation(self, reg_data: RegData) -> None:
         params = {
             "max_depth": 3,
