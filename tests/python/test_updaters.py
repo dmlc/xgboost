@@ -1,3 +1,5 @@
+import subprocess
+import sys
 from typing import Any, Dict
 
 import numpy as np
@@ -125,6 +127,39 @@ class TestTreeMethod:
         result = train_result(param, dataset.get_dmat(), num_rounds)
         note(str(result))
         assert tm.non_increasing(result["train"][dataset.metric])
+
+    @pytest.mark.parametrize("tree_method", [None, "hist"])
+    def test_manual_updater_warning(self, tree_method: str | None) -> None:
+        params = {"updater": "grow_colmaker,prune"}
+        if tree_method is not None:
+            params["tree_method"] = tree_method
+        script = (
+            "import numpy as np\n"
+            "import xgboost as xgb\n"
+            "dtrain = xgb.DMatrix(np.eye(4), label=np.arange(4))\n"
+            f"xgb.train({params}, dtrain, num_boost_round=1)\n"
+        )
+        # The warning is emitted only once per process, hence the new interpreter.
+        out = subprocess.run(
+            [sys.executable, "-c", script], check=True, capture_output=True, text=True
+        )
+        log = out.stdout + out.stderr
+        assert "manually specified the `updater` parameter" in log
+        ignored = "The `tree_method` parameter will be ignored" in log
+        assert ignored == (tree_method is not None)
+
+    def test_manual_updater_warning_set_param(self) -> None:
+        # `tree_method` is set by an earlier call than `updater`.
+        script = (
+            "import xgboost as xgb\n"
+            "booster = xgb.Booster()\n"
+            "booster.set_param({'tree_method': 'hist'})\n"
+            "booster.set_param({'updater': 'grow_colmaker,prune'})\n"
+        )
+        out = subprocess.run(
+            [sys.executable, "-c", script], check=True, capture_output=True, text=True
+        )
+        assert "The `tree_method` parameter will be ignored" in out.stdout + out.stderr
 
     @pytest.mark.skipif(**tm.no_sklearn())
     def test_pruner(self) -> None:

@@ -103,7 +103,8 @@ std::set<std::string> GBTree::Configure(Args const& cfg) {
   specified_updater_ =
       std::any_of(cfg.cbegin(), cfg.cend(), [](auto const& arg) { return arg.first == "updater"; });
   if (specified_updater_) {
-    error::WarnManualUpdater();
+    // `tree_method` might be set by an earlier call, check the stored value.
+    error::WarnManualUpdater(tparam_.tree_method != TreeMethod::kAuto);
   }
   LOG(DEBUG) << "Using tree method: " << static_cast<int>(tparam_.tree_method);
 
