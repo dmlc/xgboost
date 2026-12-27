@@ -1,5 +1,8 @@
 import socket
+import sys
 from dataclasses import asdict
+from pathlib import Path
+from types import ModuleType
 
 import numpy as np
 import pytest
@@ -40,6 +43,31 @@ def test_rabit_communicator() -> None:
 
         for worker in workers:
             assert worker.result() == 0
+
+
+def test_find_nccl_namespace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    lib = ModuleType("nvidia.nccl.lib")
+    lib.__path__ = [str(first), str(second)]
+    nccl = ModuleType("nvidia.nccl")
+    monkeypatch.setattr(nccl, "lib", lib, raising=False)
+    monkeypatch.setitem(sys.modules, "nvidia.nccl", nccl)
+
+    assert xgb.collective._find_nccl() is None
+    library = second / "libnccl.so.2"
+    library.touch()
+    assert xgb.collective._find_nccl() == str(library)
+
+    lib.__file__ = None
+    preferred = first / "libnccl.so"
+    preferred.touch()
+    assert xgb.collective._find_nccl() == str(preferred)
+
+    del lib.__path__
+    lib.__file__ = str(second / "__init__.py")
+    assert xgb.collective._find_nccl() == str(library)
 
 
 def test_config_serialization() -> None:

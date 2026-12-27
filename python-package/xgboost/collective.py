@@ -320,30 +320,14 @@ def _find_nccl() -> Optional[str]:
     # nvidia-pyindex. We support only the first one as the second one is too old (2.9.8
     # as of writing).
     #
-    # nccl 2.28 doesn't have the __file__ attribute, we use the namespace path instead.
-    if lib.__file__ is not None:
-        dirname: Optional[str] = os.path.dirname(lib.__file__)
-    elif hasattr(lib, "__path__") and len(lib.__path__) > 0:
-        dirname = lib.__path__[0]
-    else:
-        dirname = None
-    if not dirname:
-        return None
-
-    # Find the first shared object in the lib directory.
-    files = os.listdir(dirname)
-    if not files:
-        return None
-
-    libname: Optional[str] = None
-    for name in files:
-        if name.startswith("libnccl.so"):
-            libname = name
-            break
-
-    if libname is not None:
-        path = os.path.join(dirname, libname)
-        return path
+    # The NCCL 2.28 wheel uses a namespace package. Its __file__ can be absent
+    # and the shared library need not be in the first directory on __path__.
+    filename = getattr(lib, "__file__", None)
+    paths = [os.path.dirname(filename)] if filename else getattr(lib, "__path__", ())
+    for dirname in paths:
+        for name in os.listdir(dirname):
+            if name.startswith("libnccl.so"):
+                return os.path.join(dirname, name)
     return None
 
 
