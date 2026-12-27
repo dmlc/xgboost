@@ -50,7 +50,8 @@ def test_find_nccl_namespace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     first.mkdir()
     second.mkdir()
     lib = ModuleType("nvidia.nccl.lib")
-    lib.__path__ = [str(first), str(second)]
+    # A namespace directory can disappear after import.
+    lib.__path__ = [str(first), str(tmp_path / "missing"), str(second)]
     nccl = ModuleType("nvidia.nccl")
     monkeypatch.setattr(nccl, "lib", lib, raising=False)
     monkeypatch.setitem(sys.modules, "nvidia.nccl", nccl)

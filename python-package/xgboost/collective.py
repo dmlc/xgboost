@@ -325,7 +325,11 @@ def _find_nccl() -> Optional[str]:
     filename = getattr(lib, "__file__", None)
     paths = [os.path.dirname(filename)] if filename else getattr(lib, "__path__", ())
     for dirname in paths:
-        for name in os.listdir(dirname):
+        try:
+            names = os.listdir(dirname)
+        except OSError:
+            continue
+        for name in names:
             if name.startswith("libnccl.so"):
                 return os.path.join(dirname, name)
     return None
