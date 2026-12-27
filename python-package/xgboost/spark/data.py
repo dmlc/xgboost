@@ -235,7 +235,7 @@ def create_dmatrix_from_partitions(  # pylint: disable=too-many-arguments
                 and part[feature_cols].shape[0] > 0  # guard against empty partition
             ):
                 array: Any = part[feature_cols]
-            elif part[name].shape[0] > 0:
+            elif part.shape[0] > 0:
                 array = part[name]
                 if name == alias.data:
                     # For the array/vector typed case.
