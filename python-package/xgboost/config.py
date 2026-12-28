@@ -8,7 +8,7 @@ from functools import wraps
 from typing import Any, Callable, Dict, Iterator, Optional, cast
 
 from ._typing import _F
-from .core import _LIB, _check_call, c_str, py_str
+from .core import _LIB, _check_call, make_jcargs, py_str
 
 
 def config_doc(
@@ -129,8 +129,7 @@ def set_config(**new_config: Any) -> None:
     for k, v in new_config.items():
         if v is not None:
             not_none[k] = v
-    config = json.dumps(not_none)
-    _check_call(_LIB.XGBSetGlobalConfig(c_str(config)))
+    _check_call(_LIB.XGBSetGlobalConfig(make_jcargs(**not_none)))
 
 
 @config_doc(

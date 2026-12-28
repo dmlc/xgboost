@@ -394,6 +394,14 @@ class TestQuantileDMatrix:
         with pytest.raises(ValueError, match="consistent"):
             xgb.train({}, Xy, num_boost_round=2, xgb_model=booster)
 
+    def test_numpy_scalar_args(self) -> None:
+        X, y = make_sparse_regression(128, 4, 0.0, as_dense=True)
+        Xy = xgb.QuantileDMatrix(X, y, max_bin=np.int64(16), nthread=np.int32(1))
+        expected = xgb.QuantileDMatrix(X, y, max_bin=16, nthread=1)
+        assert predictor_equal(Xy, expected)
+        for lhs, rhs in zip(Xy.get_quantile_cut(), expected.get_quantile_cut()):
+            np.testing.assert_array_equal(lhs, rhs)
+
     def test_mixed_sparsity(self) -> None:
         run_mixed_sparsity("cpu")
 

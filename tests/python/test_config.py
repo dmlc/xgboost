@@ -2,6 +2,7 @@ import multiprocessing
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import List
 
+import numpy as np
 import pytest
 
 import xgboost as xgb
@@ -18,6 +19,11 @@ def test_global_config_verbosity(verbosity_level: int) -> None:
         new_verbosity = get_current_verbosity()
         assert new_verbosity == verbosity_level
     assert old_verbosity == get_current_verbosity()
+
+
+def test_numpy_scalar_verbosity() -> None:
+    with xgb.config_context(verbosity=np.int64(2)):
+        assert xgb.get_config()["verbosity"] == 2
 
 
 @pytest.mark.parametrize("use_rmm", [False, True])

@@ -4,7 +4,6 @@
 
 import ctypes
 import functools
-import json
 import os
 import warnings
 from typing import (
@@ -1147,7 +1146,7 @@ def _from_cupy_array(
     data = _transform_cupy_array(data)
     interface_str = cuda_array_interface(data)
     handle = ctypes.c_void_p()
-    config = bytes(json.dumps({"missing": missing, "nthread": nthread}), "utf-8")
+    config = make_jcargs(missing=missing, nthread=nthread)
     _check_call(
         _LIB.XGDMatrixCreateFromCudaArrayInterface(
             interface_str, config, ctypes.byref(handle)
