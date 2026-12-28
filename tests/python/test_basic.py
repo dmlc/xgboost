@@ -289,6 +289,24 @@ class TestBasic:
             np.testing.assert_array_equal(train, expected_train)
             np.testing.assert_array_equal(test, expected_test)
 
+    @pytest.mark.skipif(**tm.no_sklearn())
+    def test_cv_stratified_requires_label(self):
+        rng = np.random.default_rng(0)
+        X = rng.normal(size=(64, 3))
+        y = rng.uniform(1.0, 2.0, size=64)
+        dm = xgb.DMatrix(X, label_lower_bound=y, label_upper_bound=y + 1.0)
+        params = {"objective": "survival:aft"}
+
+        with pytest.raises(xgb.core.XGBoostError, match="requires a label"):
+            xgb.cv(
+                params,
+                dm,
+                num_boost_round=2,
+                nfold=4,
+                stratified=True,
+                as_pandas=False,
+            )
+
     def test_cv_explicit_fold_indices(self):
         dm, _ = tm.load_agaricus(__file__)
         params = {"max_depth": 2, "eta": 1, "objective": "binary:logistic"}
