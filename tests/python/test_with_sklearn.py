@@ -1449,12 +1449,14 @@ def test_multilabel_classification() -> None:
 
     np.testing.assert_allclose(clf.predict(X), y)
     predt = (clf.predict_proba(X) > 0.5).astype(np.int64)
-    np.testing.assert_allclose(clf.predict(X), predt)
-    assert predt.dtype == np.int64
+    # labels have the same integer dtype as in the binary and multi-class cases
+    assert clf.predict(X).dtype == np.int64
+    np.testing.assert_array_equal(clf.predict(X), predt)
 
     y = y.tolist()
     clf.fit(X, y)
-    np.testing.assert_allclose(clf.predict(X), predt)
+    assert clf.predict(X).dtype == np.int64
+    np.testing.assert_array_equal(clf.predict(X), predt)
 
 
 def test_data_initialization() -> None:
