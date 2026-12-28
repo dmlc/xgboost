@@ -121,8 +121,10 @@ struct DeviceAdapterLoader {
         auto end = beg + n_features;
         for (size_t i = beg; i < end; ++i) {
           data::COOTuple const& e = this->batch_.GetElement(i);
-          if (is_valid(e)) {
-            smem[threadIdx.x * n_features + (i - beg)] = this->acc_(e);
+          // Re-code first, the missing value refers to the training encoding.
+          float fvalue = this->acc_(e);
+          if (is_valid(fvalue)) {
+            smem[threadIdx.x * n_features + (i - beg)] = fvalue;
           }
         }
       }
@@ -134,9 +136,9 @@ struct DeviceAdapterLoader {
     if (use_shared) {
       return smem[threadIdx.x * n_features + fidx];
     }
-    auto value = this->batch_.GetElement(ridx * n_features + fidx).value;
+    float value = this->acc_(this->batch_.GetElement(ridx * n_features + fidx).value, fidx);
     if (is_valid(value)) {
-      return this->acc_(value, fidx);
+      return value;
     } else {
       return std::numeric_limits<float>::quiet_NaN();
     }

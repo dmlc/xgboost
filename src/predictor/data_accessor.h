@@ -172,8 +172,9 @@ class AdapterView : public DataToFeatVec<AdapterView<Adapter, EncAccessor>> {
     bst_idx_t n_non_missings = 0;
     for (size_t c = 0; c < row.Size(); ++c) {
       auto e = row.GetElement(c);
-      if (missing_ != e.value && !common::CheckNAN(e.value)) {
-        auto fvalue = this->acc_(e);
+      // Re-code first, the missing value refers to the training encoding.
+      auto fvalue = this->acc_(e);
+      if (missing_ != fvalue && !common::CheckNAN(fvalue)) {
         out[e.column_idx] = fvalue;
         n_non_missings++;
       }

@@ -375,6 +375,46 @@ def run_cat_predict(device: Device) -> None:
         run_mixed(dm)
 
 
+def run_cat_missing(device: Device) -> None:
+    """The missing value applies to the encoding of the model instead of the input."""
+    import pandas as pd
+
+    Df, _ = get_df_impl(device)
+
+    names = np.array(["a", "b", "c", "d"] * 32)
+    num = np.arange(names.size) % 5
+    y = num + 10.0 * (np.arange(names.size) % 4)
+
+    def make_df(names: np.ndarray, num: np.ndarray, order: list) -> Any:
+        df = pd.DataFrame({"num": num.astype(np.float32)})
+        df["cat"] = pd.Categorical(names, categories=order)
+        return Df(df)
+
+    # The missing value is also a valid category code.
+    for missing in (0.0, 1.0):
+        enc = make_df(names, num, ["a", "b", "c", "d"])
+        Xy = DMatrix(enc, y, missing=missing)
+        booster = train({"device": device}, Xy, num_boost_round=4)
+        predt_0 = booster.predict(Xy)
+        assert_allclose(device, booster.inplace_predict(enc, missing=missing), predt_0)
+        # The missing value still applies to the numeric feature.
+        num_nan = np.where(num == missing, np.nan, num)
+        enc_nan = make_df(names, num_nan, ["a", "b", "c", "d"])
+        predt_nan = booster.inplace_predict(enc_nan, missing=missing)
+        assert_allclose(device, predt_nan, predt_0)
+
+        for order in (["d", "c", "b", "a"], ["b", "a", "d", "c"]):
+            reenc = make_df(names, num, order)
+            predt_1 = booster.inplace_predict(reenc, missing=missing)
+            assert_allclose(device, predt_1, predt_0)
+
+        # The only category in a dataframe always has code 0.
+        for i in range(20):
+            row = make_df(names[i : i + 1], num[i : i + 1], [names[i]])
+            predt_2 = booster.inplace_predict(row, missing=missing)
+            assert_allclose(device, predt_2, predt_0[i : i + 1])
+
+
 def run_cat_invalid(device: Device) -> None:
     """Basic tests for invalid inputs."""
     Df, Ser = get_df_impl(device)
