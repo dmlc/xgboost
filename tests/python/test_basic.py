@@ -303,7 +303,10 @@ class TestBasic:
         assert isinstance(cv, dict)
         assert len(cv) == (4)
 
-    def test_cv_explicit_fold_indices_labels(self):
+    @pytest.mark.parametrize(
+        "fold_type", ["list", "tuple", "iterator", "generator", "splitter"]
+    )
+    def test_cv_explicit_fold_indices_labels(self, fold_type: str):
         params = {"max_depth": 2, "eta": 1, "objective": "reg:squarederror"}
         N = 100
         F = 3
@@ -313,6 +316,18 @@ class TestBasic:
             ([1, 3], [5, 8]),
             ([7, 9], [23, 43, 11]),
         ]
+
+        class Splitter:
+            def split(self, X, y):
+                return iter(folds)
+
+        custom_folds = {
+            "list": folds,
+            "tuple": tuple(folds),
+            "iterator": iter(folds),
+            "generator": (fold for fold in folds),
+            "splitter": Splitter(),
+        }[fold_type]
 
         # Use callback to log the test labels in each fold
         class Callback(xgb.callback.TrainingCallback):
@@ -335,7 +350,7 @@ class TestBasic:
                 params,
                 dm,
                 num_boost_round=1,
-                folds=folds,
+                folds=custom_folds,
                 callbacks=[cb],
                 as_pandas=False,
             )
