@@ -380,7 +380,7 @@ class EarlyStopping(TrainingCallback):
         self.maximize = maximize
         self.stopping_history: EvalsLog = {}
         self._min_delta = min_delta
-        if self._min_delta < 0:
+        if not self._min_delta >= 0:
             raise ValueError("min_delta must be greater or equal to 0.")
 
         self.current_rounds: int = 0

@@ -523,3 +523,11 @@ def test_aggcv() -> None:
     assert by_name["eval-mae"] == pytest.approx((0.4, 0.2))
     with pytest.raises(AssertionError):
         _aggcv(["[0]\ttrain-rmse:0.5", "[1]\ttrain-rmse:0.7"])
+
+
+def test_early_stopping_rejects_nan_min_delta() -> None:
+    with pytest.raises(ValueError, match="min_delta must be greater or equal to 0"):
+        xgb.callback.EarlyStopping(rounds=5, min_delta=float("nan"))
+    with pytest.raises(ValueError, match="min_delta must be greater or equal to 0"):
+        xgb.callback.EarlyStopping(rounds=5, min_delta=-1.0)
+    assert xgb.callback.EarlyStopping(rounds=5, min_delta=0.0)._min_delta == 0.0
