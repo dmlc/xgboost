@@ -1,6 +1,11 @@
 cmake_minimum_required(VERSION 3.18)
 project(xgboost-c-examples)
 
+# Check that the array interface preserves pointer and shape widths on each platform.
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang" AND NOT MSVC)
+  add_compile_options(-Wformat -Werror=format)
+endif()
+
 add_subdirectory(basic)
 add_subdirectory(external-memory)
 add_subdirectory(inference)
