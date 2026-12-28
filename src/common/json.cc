@@ -47,6 +47,47 @@ void CheckU64Range(U64Array const* arr) {
   });
   CHECK(supported_int) << "Unsigned integers larger than INT64_MAX are not supported.";
 }
+
+// Read the four hex digits of a `\uXXXX` escape starting at `pos`, -1 if malformed.
+std::int32_t ReadHex4(StringView str, std::size_t pos) {
+  if (pos + 4 > str.size()) {
+    return -1;
+  }
+  std::int32_t code = 0;
+  for (std::size_t i = pos; i < pos + 4; ++i) {
+    char c = str[i];
+    code <<= 4;
+    if (c >= '0' && c <= '9') {
+      code |= c - '0';
+    } else if (c >= 'a' && c <= 'f') {
+      code |= c - 'a' + 10;
+    } else if (c >= 'A' && c <= 'F') {
+      code |= c - 'A' + 10;
+    } else {
+      return -1;
+    }
+  }
+  return code;
+}
+
+void AppendU8(std::uint32_t code, std::string* p_out) {
+  auto& out = *p_out;
+  if (code < 0x80) {
+    out += static_cast<char>(code);
+  } else if (code < 0x800) {
+    out += static_cast<char>(0xC0 | (code >> 6));
+    out += static_cast<char>(0x80 | (code & 0x3F));
+  } else if (code < 0x10000) {
+    out += static_cast<char>(0xE0 | (code >> 12));
+    out += static_cast<char>(0x80 | ((code >> 6) & 0x3F));
+    out += static_cast<char>(0x80 | (code & 0x3F));
+  } else {
+    out += static_cast<char>(0xF0 | (code >> 18));
+    out += static_cast<char>(0x80 | ((code >> 12) & 0x3F));
+    out += static_cast<char>(0x80 | ((code >> 6) & 0x3F));
+    out += static_cast<char>(0x80 | (code & 0x3F));
+  }
+}
 }  // anonymous namespace
 
 void JsonWriter::Visit(I8Array const* arr) { this->WriteArray(arr, to_i64); }
@@ -509,10 +550,43 @@ std::string JsonReader::ParseStringLiteral() {
         case '\"':
           str += u8"\"";
           break;
-        case 'u':
-          str += ch;
-          str += 'u';
+        case '/':
+          str += u8"/";
           break;
+        case 'b':
+          str += u8"\b";
+          break;
+        case 'f':
+          str += u8"\f";
+          break;
+        case 'u': {
+          // Decode `\uXXXX`, or a surrogate pair, into UTF-8. A malformed escape, a lone
+          // surrogate or `\u0000` is kept as written, like older versions did.
+          auto pos = cursor_.Pos();
+          auto code = ReadHex4(raw_str_, pos);
+          std::uint32_t n_chars = 4;
+          if (code >= 0xD800 && code <= 0xDBFF) {
+            auto low = (pos + 10 <= raw_str_.size() && raw_str_[pos + 4] == '\\' &&
+                        raw_str_[pos + 5] == 'u')
+                           ? ReadHex4(raw_str_, pos + 6)
+                           : -1;
+            if (low >= 0xDC00 && low <= 0xDFFF) {
+              code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+              n_chars = 10;
+            } else {
+              code = -1;
+            }
+          } else if ((code >= 0xDC00 && code <= 0xDFFF) || code == 0) {
+            code = -1;
+          }
+          if (code < 0) {
+            str += u8"\\u";
+          } else {
+            AppendU8(static_cast<std::uint32_t>(code), &str);
+            cursor_.Forward(n_chars);
+          }
+          break;
+        }
         default:
           Error("Unknown escape");
       }

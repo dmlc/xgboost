@@ -281,6 +281,28 @@ class TestModels:
         for d in text_dump:
             assert d.find(r"feature \"2\"") != -1
 
+    def test_json_string_escapes(self) -> None:
+        names = [
+            "gr\u00f6\u00dfe",
+            "\u6e29\u5ea6",
+            "\U0001d11e",
+            "a\x0c\x08\x01/b",
+            "C:\\users",
+        ]
+        X, y, _ = tm.make_regression(
+            n_samples=64, n_features=len(names), use_cupy=False
+        )
+        Xy = xgb.DMatrix(X, label=y, feature_names=names)
+        booster = xgb.train({"max_depth": 2}, Xy, num_boost_round=2)
+        expected = booster.predict(Xy)
+
+        raw = booster.save_raw(raw_format="json")
+        # `json.dumps` writes non-ASCII characters as `\uXXXX` escapes.
+        for text in (raw, json.dumps(json.loads(raw)).encode()):
+            loaded = xgb.Booster(model_file=bytearray(text))
+            assert loaded.feature_names == names
+            np.testing.assert_allclose(loaded.predict(Xy), expected)
+
     def run_slice(
         self,
         booster: xgb.Booster,

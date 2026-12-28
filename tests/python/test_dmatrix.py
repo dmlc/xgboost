@@ -307,6 +307,17 @@ class TestDMatrix:
         with pytest.raises(ValueError):
             m.set_info(feature_weights=fw)
 
+    # Non-ASCII paths are not supported on Windows yet, see #9406.
+    @pytest.mark.skipif(**tm.skip_win())
+    def test_non_ascii_path(self, tmp_path: Path) -> None:
+        path = tmp_path / "donn\u00e9es" / "\u6570\u636e.dmatrix"
+        path.parent.mkdir()
+        X = np.arange(6, dtype=np.float32).reshape(3, 2)
+        xgb.DMatrix(X, label=[0, 1, 0]).save_binary(path)
+        Xy = xgb.DMatrix(path)
+        assert Xy.num_row() == 3
+        np.testing.assert_equal(Xy.get_label(), [0, 1, 0])
+
     def test_sparse_dmatrix_csr(self, tmp_path: Path) -> None:
         nrow = 100
         ncol = 1000
