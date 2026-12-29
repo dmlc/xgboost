@@ -181,8 +181,10 @@ If you fix ``base_score=0`` in both cases, the first tree splits only for ``[0, 
 
    In floating-point arithmetic, a small tree update can round away when added to
    the current prediction. If the labels vary very little around a common value,
-   try subtracting the training mean from both training and validation labels.
-   Add the same mean back to predictions to recover the original scale.
+   try subtracting the training mean from both training and validation labels
+   before converting them to ``float32``. To preserve small differences when restoring
+   the original scale, add the mean back in higher precision. For example, with
+   NumPy use ``predictions.astype(np.float64) + training_mean``.
 
 ******
 Offset
