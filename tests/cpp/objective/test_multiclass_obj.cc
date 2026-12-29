@@ -69,7 +69,7 @@ void TestSoftmaxMultiClassObjGPair(const Context* ctx) {
   // labels, distinct weights, and high-precision reference comparison.
   {
     constexpr std::size_t kNumClasses = 260;
-    constexpr std::size_t kNumRows = 4;
+    constexpr std::size_t kNumRows = 5;
     std::unique_ptr<ObjFunction> large_obj{ObjFunction::Create("multi:softprob", ctx)};
     large_obj->Configure({{"num_class", std::to_string(kNumClasses)}});
 
@@ -89,7 +89,8 @@ void TestSoftmaxMultiClassObjGPair(const Context* ctx) {
     lv(1, 0) = 255.0f;
     lv(2, 0) = 256.0f;
     lv(3, 0) = 259.0f;
-    info.weights_.HostVector() = {1.0f, 0.5f, 2.0f, 0.0f};
+    lv(4, 0) = 259.0f;
+    info.weights_.HostVector() = {1.0f, 0.5f, 2.0f, 0.0f, 1.5f};
 
     linalg::Matrix<GradientPair> gpair;
     large_obj->GetGradient(preds, info, 0, &gpair);
