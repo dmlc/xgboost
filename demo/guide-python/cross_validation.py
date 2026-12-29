@@ -72,7 +72,7 @@ xgb.cv(param, dtrain, num_round, nfold=5, metrics={"auc"}, seed=0, fpreproc=fpre
 
 ###
 # you can also do cross validation with customized loss function
-# See custom_objective.py
+# See custom_rmsle.py
 ##
 print("running cross validation, with customized loss function")
 
