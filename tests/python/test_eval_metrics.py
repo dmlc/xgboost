@@ -220,7 +220,7 @@ class TestEvalMetrics:
                 "nthread": 1,
             }
             expected = {
-                "rmse": float(np.sqrt(np.mean(labels**2, dtype=np.float64))),
+                "rmse": float(np.sqrt(np.mean(np.square(labels, dtype=np.float64)))),
                 "mae": float(np.mean(labels, dtype=np.float64)),
                 "custom": value,
             }

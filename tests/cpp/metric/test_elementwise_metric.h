@@ -63,6 +63,12 @@ inline void VerifyRMSE(DeviceOrd device) {
               expected, 0.001f);
   EXPECT_NEAR(GetMetricEval(metric, {0.1f, 0.9f, 0.1f, 0.9f}, {0, 0, 1, 1}, {1, 2, 9, 8}, {}),
               0.6708f, 0.001f);
+
+  // For one observation the RMSE is the absolute residual, even when the square
+  // or weighted square is outside the range of float.
+  EXPECT_EQ(GetMetricEval(metric, {0x1p70f}, {0}, {}, {}), 0x1p70f);
+  EXPECT_EQ(GetMetricEval(metric, {0x1p-80f}, {0}, {}, {}), 0x1p-80f);
+  EXPECT_EQ(GetMetricEval(metric, {0x1p60f}, {0}, {0x1p10f}, {}), 0x1p60f);
   delete metric;
 
   CheckDeterministicMetricElementWise(StringView{"rmse"}, device.ordinal);

@@ -15,8 +15,8 @@ namespace xgboost::metric {
 struct EvalRowRMSE {
   char const* Name() const { return "rmse"; }
 
-  XGBOOST_DEVICE bst_float operator()(bst_float label, bst_float pred) const {
-    bst_float diff = label - pred;
+  XGBOOST_DEVICE double operator()(double label, double pred) const {
+    double diff = label - pred;
     return diff * diff;
   }
   static double GetFinal(double esum, double wsum) {
