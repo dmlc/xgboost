@@ -22,7 +22,7 @@ struct EvalRowLogLoss {
       return (x - 0.0f == 0.0f) ? 0.0f : (x * std::log(std::max(y, eps)));
     };
     // For small probabilities, 1 - py can round to 1 before taking the log.
-    auto neg = py < 0.5f ? (y - 1.0f) * std::log1p(-py) : xlogy(y - 1.0f, 1.0f - py);
+    auto neg = 0.0f < py && py < 0.5f ? (y - 1.0f) * std::log1p(-py) : xlogy(y - 1.0f, 1.0f - py);
     return xlogy(-y, py) + neg;
   }
   static double GetFinal(double esum, double wsum) { return wsum == 0 ? esum : esum / wsum; }
