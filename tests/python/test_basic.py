@@ -1,5 +1,7 @@
 import json
 import math
+import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -464,3 +466,29 @@ def test_parse_eval_str_no_metrics(result: str) -> None:
 def test_parse_eval_str_invalid(result: str) -> None:
     with pytest.raises(ValueError):
         _parse_eval_str(result)
+
+
+def test_del_interpreter_shutdown() -> None:
+    # The daemon thread keeps both modules alive while Python clears their globals. The
+    # globals of `xgboost.core` are cleared before the ones of `__main__`.
+    script = """
+import sys
+import threading
+import time
+
+import numpy as np
+import xgboost as xgb
+
+def serve(*modules):
+    while True:
+        time.sleep(1)
+
+dtrain = xgb.DMatrix(np.array([[0.0], [1.0]]), label=np.array([0.0, 1.0]))
+booster = xgb.train({}, dtrain, num_boost_round=1)
+modules = (sys.modules["__main__"], xgb.core)
+threading.Thread(target=serve, args=modules, daemon=True).start()
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, check=True, text=True
+    )
+    assert "__del__" not in result.stderr
