@@ -436,6 +436,20 @@ test_that("xgb.cv invalid inputs", {
   )
 })
 
+test_that("xgb.cv trains on the complement of each custom test fold", {
+  rows <- seq_len(8L)
+  dmat <- xgb.DMatrix(matrix(rows, ncol = 1L), label = rows, nthread = n_threads)
+  folds <- list(c(1L, 2L, 3L), c(3L, 4L))
+  complements <- lapply(folds, function(idx) setdiff(rows, idx))
+  cv <- function(train_folds = NULL) {
+    xgb.cv(
+      data = dmat, folds = folds, train_folds = train_folds, nrounds = 2L, verbose = FALSE,
+      params = xgb.params(objective = "reg:squarederror", nthread = n_threads)
+    )
+  }
+  expect_equal(cv()$evaluation_log, cv(complements)$evaluation_log)
+})
+
 test_that("xgb.cv works with stratified folds", {
   dtrain <- xgb.DMatrix(train$data, label = train$label, nthread = n_threads)
   set.seed(314159)
