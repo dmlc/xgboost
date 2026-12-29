@@ -172,7 +172,8 @@ void RankingCache::InitOnCUDA(Context const* ctx, MetaInfo const& info) {
 
   auto weight = common::MakeOptionalWeights(ctx->Device(), info.weights_);
   auto w_it = dh::MakeTransformIterator<double>(dh::make_counting_iterator(0ul), WeightOp{weight});
-  weight_norm_ = static_cast<double>(n_groups) / thrust::reduce(w_it, w_it + n_groups);
+  auto sum_weights = thrust::reduce(w_it, w_it + n_groups);
+  weight_norm_ = sum_weights > 0 ? static_cast<double>(n_groups) / sum_weights : 1.0;
 }
 
 common::Span<std::size_t const> RankingCache::MakeRankOnCUDA(Context const* ctx,

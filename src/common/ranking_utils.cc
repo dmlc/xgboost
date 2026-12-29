@@ -41,7 +41,8 @@ void RankingCache::InitOnCPU(Context const* ctx, MetaInfo const& info) {
   for (bst_omp_uint k = 0; k < n_groups; ++k) {
     sum_weights += weight[k];
   }
-  weight_norm_ = static_cast<double>(n_groups) / sum_weights;
+  // The gradient is zero when all weights are zero, no need to normalize it.
+  weight_norm_ = sum_weights > 0 ? static_cast<double>(n_groups) / sum_weights : 1.0;
 }
 
 common::Span<std::size_t const> RankingCache::MakeRankOnCPU(Context const* ctx,

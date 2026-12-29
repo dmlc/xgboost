@@ -211,6 +211,28 @@ TEST(LambdaRank, MetaInfoChange) {
   check(*info);
 }
 
+TEST(LambdaRank, ZeroWeights) {
+  Context ctx;
+  std::unique_ptr<ObjFunction> obj{ObjFunction::Create("rank:ndcg", &ctx)};
+  obj->Configure(Args{{"lambdarank_pair_method", "topk"}});
+  HostDeviceVector<float> predt{3, 2, 1, 6, 5, 4};
+  MetaInfo info;
+  info.num_row_ = predt.Size();
+  info.labels = linalg::Tensor<float, 2>{{0, 1, 2, 0, 1, 2}, {6, 1}, ctx.Device()};
+  info.group_ptr_ = {0, 3, 6};
+
+  linalg::Matrix<GradientPair> out_gpair;
+  for (float w : {1.0f, 0.0f}) {
+    std::vector<float> weights(2, w);
+    info.SetInfo(ctx, "weight", Make1dInterfaceTest(weights.data(), weights.size()));
+    obj->GetGradient(predt, info, 0, &out_gpair);
+  }
+  for (std::size_t i = 0; i < predt.Size(); ++i) {
+    ASSERT_EQ(out_gpair(i, 0).GetGrad(), 0.0f);
+    ASSERT_EQ(out_gpair(i, 0).GetHess(), 0.0f);
+  }
+}
+
 // The position bias is kept between iterations while the data can change. The out of bound
 // accesses are detected by the address sanitizer.
 TEST(LambdaRank, UnbiasedMetaInfoChange) {
