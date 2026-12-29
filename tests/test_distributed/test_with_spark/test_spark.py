@@ -264,19 +264,14 @@ class TestRegressor:
             num_workers=num_workers,
             **reg_param,
         ).fit(reg_data.df)
-        pred_result = spark_regressor.transform(reg_data.df)
-        preds = (
-            pred_result.orderBy("row_id")
-            .select("prediction")
-            .toPandas()["prediction"]
-            .to_numpy()
+        pred_result = (
+            spark_regressor.transform(reg_data.df)
+            .orderBy("row_id")
+            .select("prediction", "pred_contribs")
+            .toPandas()
         )
-        pred_contribs = np.array(
-            pred_result.orderBy("row_id")
-            .select("pred_contribs")
-            .toPandas()["pred_contribs"]
-            .tolist()
-        )
+        preds = pred_result["prediction"].to_numpy()
+        pred_contribs = np.array(pred_result["pred_contribs"].tolist())
         iter_range = (0, 1)
         spark_iter_regressor = SparkXGBRegressor(
             weight_col="weight",
@@ -586,19 +581,14 @@ class TestClassifier:
             **cls_params,
         ).fit(train_df)
 
-        pred_result = spark_cls.transform(train_df)
-        preds = (
-            pred_result.orderBy("row_id")
-            .select("prediction")
-            .toPandas()["prediction"]
-            .to_numpy()
+        pred_result = (
+            spark_cls.transform(train_df)
+            .orderBy("row_id")
+            .select("prediction", "probability")
+            .toPandas()
         )
-        proba = np.array(
-            pred_result.orderBy("row_id")
-            .select("probability")
-            .toPandas()["probability"]
-            .tolist()
-        )
+        preds = pred_result["prediction"].to_numpy()
+        proba = np.array(pred_result["probability"].tolist())
 
         assert preds.shape == ref.predict(X).shape
         assert proba.shape == ref.predict_proba(X).shape
