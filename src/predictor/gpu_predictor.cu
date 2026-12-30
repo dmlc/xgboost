@@ -108,7 +108,7 @@ struct DeviceAdapterLoader {
         acc_{std::forward<EncAccessor>(acc)},
         n_features{n_features},
         use_shared{use_shared},
-        is_valid{missing} {
+        is_valid{data::MakeIsValid(batch_, missing)} {
     extern __shared__ float _smem[];
     this->smem = _smem;
     if (this->use_shared) {
@@ -121,10 +121,8 @@ struct DeviceAdapterLoader {
         auto end = beg + n_features;
         for (size_t i = beg; i < end; ++i) {
           data::COOTuple const& e = this->batch_.GetElement(i);
-          // Re-code first, the missing value refers to the training encoding.
-          float fvalue = this->acc_(e);
-          if (is_valid(fvalue)) {
-            smem[threadIdx.x * n_features + (i - beg)] = fvalue;
+          if (is_valid(e)) {
+            smem[threadIdx.x * n_features + (i - beg)] = this->acc_(e);
           }
         }
       }
@@ -136,9 +134,9 @@ struct DeviceAdapterLoader {
     if (use_shared) {
       return smem[threadIdx.x * n_features + fidx];
     }
-    float value = this->acc_(this->batch_.GetElement(ridx * n_features + fidx).value, fidx);
-    if (is_valid(value)) {
-      return value;
+    auto e = this->batch_.GetElement(ridx * n_features + fidx);
+    if (is_valid(e)) {
+      return this->acc_(e);
     } else {
       return std::numeric_limits<float>::quiet_NaN();
     }

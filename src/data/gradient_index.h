@@ -20,7 +20,7 @@
 #include "../common/ref_resource_view.h"  // for RefResourceView
 #include "../common/threading_utils.h"
 #include "../common/transform_iterator.h"  // for MakeIndexTransformIter
-#include "entry.h"                         // for IsValidFunctor
+#include "entry.h"                         // for MakeIsValid
 #include "xgboost/base.h"
 #include "xgboost/data.h"
 
@@ -45,7 +45,7 @@ class GHistIndexMatrix {
   template <typename AdapterBatchT>
   static auto GetRowCounts(AdapterBatchT const& batch, float missing, int32_t n_threads) {
     std::vector<size_t> valid_counts(batch.Size(), 0);
-    auto is_valid = data::IsValidFunctor{missing};
+    auto is_valid = data::MakeIsValid(batch, missing);
     common::ParallelFor(batch.Size(), n_threads, [&](size_t i) {
       auto line = batch.GetLine(i);
       for (size_t j = 0; j < line.Size(); ++j) {
@@ -218,7 +218,7 @@ class GHistIndexMatrix {
 
     auto it = common::MakeIndexTransformIter([&](size_t ridx) { return valid_counts[ridx]; });
     common::PartialSum(n_threads, it, it + batch.Size(), prev_sum, row_ptr.begin() + rbegin);
-    auto is_valid = data::IsValidFunctor{missing};
+    auto is_valid = data::MakeIsValid(batch, missing);
 
     PushBatchImpl(ctx, batch, rbegin, is_valid, ft);
 

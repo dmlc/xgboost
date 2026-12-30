@@ -8,7 +8,7 @@
 
 #include <algorithm>  // for transform, all_of
 #include <cstddef>    // for size_t
-#include <cstdint>    // for uint8_t
+#include <cstdint>    // for uint8_t, int32_t
 #include <limits>     // for numeric_limits
 #include <memory>     // for unique_ptr, make_unique
 #include <utility>    // for move
@@ -91,9 +91,15 @@ class SingleBatchDataIter : dmlc::DataIter<DType> {
   int counter_{0};
 };
 
+/** @brief Indicates this data source doesn't know which columns are categorical. */
+class NoCatInfo {
+ public:
+  [[nodiscard]] XGBOOST_DEVICE common::Span<std::int32_t const> CatSegments() const { return {}; }
+};
+
 /** \brief Indicates this data source cannot contain meta-info such as labels,
  * weights or qid. */
-class NoMetaInfo {
+class NoMetaInfo : public NoCatInfo {
  public:
   const float* Labels() const { return nullptr; }
   const float* Weights() const { return nullptr; }
@@ -390,6 +396,7 @@ class EncColumnarAdapterBatchImpl : public detail::NoMetaInfo {
 
   common::Span<ArrayInf> columns_;
   EncAccessor acc_;
+  common::Span<std::int32_t const> cat_segments_;
 
   class Line {
     common::Span<ArrayInf> const& columns_;
@@ -412,14 +419,18 @@ class EncColumnarAdapterBatchImpl : public detail::NoMetaInfo {
 
  public:
   EncColumnarAdapterBatchImpl() = default;
-  explicit EncColumnarAdapterBatchImpl(common::Span<ArrayInf> columns, EncAccessor acc)
-      : columns_{columns}, acc_{std::move(acc)} {}
+  explicit EncColumnarAdapterBatchImpl(common::Span<ArrayInf> columns, EncAccessor acc,
+                                       common::Span<std::int32_t const> cat_segments)
+      : columns_{columns}, acc_{std::move(acc)}, cat_segments_{cat_segments} {}
   [[nodiscard]] Line GetLine(std::size_t ridx) const { return Line{columns_, this->acc_, ridx}; }
   [[nodiscard]] std::size_t Size() const {
     return columns_.empty() ? 0 : columns_.front().template Shape<0>();
   }
   [[nodiscard]] std::size_t NumCols() const { return columns_.empty() ? 0 : columns_.size(); }
   [[nodiscard]] std::size_t NumRows() const { return this->Size(); }
+  [[nodiscard]] XGBOOST_DEVICE common::Span<std::int32_t const> CatSegments() const {
+    return cat_segments_;
+  }
 
   static constexpr bool kIsRowMajor = true;
 };
@@ -481,7 +492,9 @@ inline auto MakeEncColumnarBatch(Context const* ctx, ColumnarAdapter const* adap
   auto cats = std::make_unique<CatContainer>(adapter->RefCats(), true);
   cats->Sort(ctx);
   auto [acc, mapping] = cpu_impl::MakeCatAccessor(ctx, adapter->Cats(), cats.get());
-  return std::tuple{EncColumnarAdapterBatch{adapter->Columns(), acc}, std::move(mapping)};
+  return std::tuple{
+      EncColumnarAdapterBatch{adapter->Columns(), acc, adapter->Cats().feature_segments},
+      std::move(mapping)};
 }
 
 inline auto MakeEncColumnarBatch(Context const* ctx,
@@ -489,7 +502,7 @@ inline auto MakeEncColumnarBatch(Context const* ctx,
   return MakeEncColumnarBatch(ctx, adapter.get());
 }
 
-class FileAdapterBatch {
+class FileAdapterBatch : public detail::NoCatInfo {
  public:
   class Line {
    public:
@@ -655,7 +668,7 @@ class IteratorAdapter : public dmlc::DataIter<FileAdapterBatch> {
   std::unique_ptr<FileAdapterBatch> batch_;
 };
 
-class SparsePageAdapterBatch {
+class SparsePageAdapterBatch : public detail::NoCatInfo {
   HostSparsePageView page_;
 
  public:

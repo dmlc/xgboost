@@ -89,9 +89,9 @@ void GetDataShape(Context const* ctx, DMatrixProxy* proxy,
                   ExternalDataInfo* p_info) {
   auto& info = *p_info;
 
-  auto const is_valid = data::IsValidFunctor{missing};
   auto nnz_cnt = [&]() {
     return DispatchAny(proxy, [&](auto const& value) {
+      auto const is_valid = data::MakeIsValid(value, missing);
       bst_idx_t n_threads = ctx->Threads();
       bst_idx_t n_features = info.column_sizes.size();
       linalg::Tensor<bst_idx_t, 2> column_sizes_tloc({n_threads, n_features}, DeviceOrd::CPU());

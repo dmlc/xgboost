@@ -376,43 +376,115 @@ def run_cat_predict(device: Device) -> None:
 
 
 def run_cat_missing(device: Device) -> None:
-    """The missing value applies to the encoding of the model instead of the input."""
+    """The `missing` parameter applies only to the numeric columns of a dataframe."""
     import pandas as pd
 
     Df, _ = get_df_impl(device)
 
-    names = np.array(["a", "b", "c", "d"] * 32)
-    num = np.arange(names.size) % 5
-    y = num + 10.0 * (np.arange(names.size) % 4)
+    order = ["a", "b", "c", "d"]
+    codes = np.arange(128) % 5
+    names = np.array(order + [None], dtype=object)[codes]  # The last one is missing
+    num = (np.arange(names.size) % 7 - 1).astype(np.float32)
+    y = num + np.array([10.0, 0.0, 25.0, 5.0, 3.0])[codes]
 
     def make_df(names: np.ndarray, num: np.ndarray, order: list) -> Any:
-        df = pd.DataFrame({"num": num.astype(np.float32)})
-        df["cat"] = pd.Categorical(names, categories=order)
-        return Df(df)
+        cat = pd.Categorical(names, categories=order)
+        return Df(pd.DataFrame({"num": num, "cat": cat}))
 
-    # The missing value is also a valid category code.
-    for missing in (0.0, 1.0):
-        enc = make_df(names, num, ["a", "b", "c", "d"])
-        Xy = DMatrix(enc, y, missing=missing)
-        booster = train({"device": device}, Xy, num_boost_round=4)
-        predt_0 = booster.predict(Xy)
-        assert_allclose(device, booster.inplace_predict(enc, missing=missing), predt_0)
-        # The missing value still applies to the numeric feature.
-        num_nan = np.where(num == missing, np.nan, num)
-        enc_nan = make_df(names, num_nan, ["a", "b", "c", "d"])
-        predt_nan = booster.inplace_predict(enc_nan, missing=missing)
-        assert_allclose(device, predt_nan, predt_0)
+    def make_dm(name: str, df: Any, missing: float, tmpdir: str) -> DMatrix:
+        kwargs: dict = {"missing": missing, "enable_categorical": True}
+        if name == "DMatrix":
+            return DMatrix(df, y, **kwargs)
+        if name == "QuantileDMatrix":
+            return QuantileDMatrix(df, y, **kwargs)
+        n = names.size // 2
+        it = IteratorForTest(
+            [df.iloc[:n], df.iloc[n:]],
+            [y[:n], y[n:]],
+            None,
+            cache=os.path.join(tmpdir, "cache") if name.startswith("ExtMem") else None,
+            on_host=name.startswith("ExtMem") and device == "cuda",
+        )
+        if name == "IterQuantileDMatrix":
+            return QuantileDMatrix(it, **kwargs)
+        if name == "ExtMemDMatrix":
+            return DMatrix(it, **kwargs)
+        return ExtMemQuantileDMatrix(it, **kwargs)
 
-        for order in (["d", "c", "b", "a"], ["b", "a", "d", "c"]):
-            reenc = make_df(names, num, order)
-            predt_1 = booster.inplace_predict(reenc, missing=missing)
-            assert_allclose(device, predt_1, predt_0)
+    def fit(Xy: DMatrix) -> Tuple[Any, EvalsLog]:
+        evals_result: EvalsLog = {}
+        booster = train(
+            {"device": device},
+            Xy,
+            num_boost_round=8,
+            evals=[(Xy, "Train")],
+            evals_result=evals_result,
+            verbose_eval=False,
+        )
+        return booster, evals_result
+
+    def check(name: str, missing: float) -> None:
+        df = make_df(names, num, order)
+        # Same data, with the missing values in the numeric column spelled out.
+        df_nan = make_df(names, np.where(num == missing, np.nan, num), order)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            Xy = make_dm(name, df, missing, tmpdir)
+            assert Xy.num_nonmissing() == np.sum(codes != 4) + np.sum(num != missing)
+            booster, res = fit(Xy)
+            predt = booster.predict(Xy)
+            del Xy
+        with tempfile.TemporaryDirectory() as tmpdir:
+            booster_nan, res_nan = fit(make_dm(name, df_nan, np.nan, tmpdir))
+        assert res == res_nan
+        assert booster.save_raw() == booster_nan.save_raw()
+
+        rmse = np.sqrt(np.mean((np.asarray(predt) - y) ** 2))
+        np.testing.assert_allclose(rmse, res["Train"]["rmse"][-1], rtol=1e-5)
+
+        for o in (order, ["d", "c", "b", "a"], ["b", "a", "d", "c"]):
+            reenc = make_df(names, num, o)
+            inplace = booster.inplace_predict(reenc, missing=missing)
+            assert_allclose(device, inplace, predt)
+            Xy = DMatrix(reenc, missing=missing, enable_categorical=True)
+            assert_allclose(device, booster.predict(Xy), predt)
 
         # The only category in a dataframe always has code 0.
-        for i in range(20):
+        for i in np.flatnonzero(codes != 4)[:16]:
             row = make_df(names[i : i + 1], num[i : i + 1], [names[i]])
-            predt_2 = booster.inplace_predict(row, missing=missing)
-            assert_allclose(device, predt_2, predt_0[i : i + 1])
+            inplace = booster.inplace_predict(row, missing=missing)
+            assert_allclose(device, inplace, predt[i : i + 1])
+
+    # Except for -1, the missing value is also a valid category code. 3 is the last
+    # category, which decides the number of histogram bins.
+    for name, missing in itertools.product(
+        (
+            "DMatrix",
+            "QuantileDMatrix",
+            "IterQuantileDMatrix",
+            "ExtMemDMatrix",
+            "ExtMemQuantileDMatrix",
+        ),
+        (0.0, 1.0, 3.0, -1.0),
+    ):
+        check(name, missing)
+
+    # Re-code the validation data based on the training data.
+    Xy = QuantileDMatrix(
+        make_df(names, num, order), y, missing=0.0, enable_categorical=True
+    )
+    booster, _ = fit(Xy)
+    reenc = make_df(names, num, order[::-1])
+    for Xy_valid in (
+        _make_dm(QuantileDMatrix, ref=Xy, data=reenc, missing=0.0),
+        DMatrix(
+            reenc,
+            missing=0.0,
+            feature_types=booster.get_categories(),
+            enable_categorical=True,
+        ),
+    ):
+        assert Xy_valid.num_nonmissing() == Xy.num_nonmissing()
+        assert_allclose(device, booster.predict(Xy_valid), booster.predict(Xy))
 
 
 def run_cat_invalid(device: Device) -> None:

@@ -412,7 +412,7 @@ template <bool kIsDenseCompressed, typename AdapterBatchT>
 void CopyDataToEllpack(Context const* ctx, const AdapterBatchT& batch,
                        common::Span<FeatureType const> feature_types, EllpackPageImpl* dst,
                        float missing) {
-  data::IsValidFunctor is_valid(missing);
+  auto is_valid = data::MakeIsValid(batch, missing);
   bool valid = data::NoInfInData(ctx, batch, is_valid);
   CHECK(valid) << error::InfInData();
 
