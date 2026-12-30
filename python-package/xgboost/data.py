@@ -74,6 +74,7 @@ from .compat import (
     import_pandas,
     import_polars,
     import_pyarrow,
+    import_scipy_sparse,
     is_pyarrow_available,
     lazy_isinstance,
 )
@@ -112,21 +113,9 @@ def _check_data_shape(data: DataType) -> None:
 
 def is_scipy_csr(data: DataType) -> bool:
     """Predicate for scipy CSR input."""
-    is_array = False
-    is_matrix = False
-    try:
-        from scipy.sparse import csr_array
-
-        is_array = isinstance(data, csr_array)
-    except ImportError:
-        pass
-    try:
-        from scipy.sparse import csr_matrix
-
-        is_matrix = isinstance(data, csr_matrix)
-    except ImportError:
-        pass
-    return is_array or is_matrix
+    if ss := import_scipy_sparse(required=False):
+        return isinstance(data, (ss.csr_array, ss.csr_matrix))
+    return False
 
 
 def transform_scipy_sparse(data: DataType, is_csr: bool) -> DataType:
@@ -134,7 +123,7 @@ def transform_scipy_sparse(data: DataType, is_csr: bool) -> DataType:
     be either csr or csc matrix.
 
     """
-    from scipy.sparse import csc_matrix, csr_matrix
+    ss = import_scipy_sparse(required=True)
 
     if len(data.indices) != len(data.data):
         raise ValueError(f"length mismatch: {len(data.indices)} vs {len(data.data)}")
@@ -148,9 +137,9 @@ def transform_scipy_sparse(data: DataType, is_csr: bool) -> DataType:
         or values is not data.data
     ):
         if is_csr:
-            data = csr_matrix((values, indices, indptr), shape=data.shape)
+            data = ss.csr_matrix((values, indices, indptr), shape=data.shape)
         else:
-            data = csc_matrix((values, indices, indptr), shape=data.shape)
+            data = ss.csc_matrix((values, indices, indptr), shape=data.shape)
     return data
 
 
@@ -184,21 +173,9 @@ def _from_scipy_csr(
 
 def is_scipy_csc(data: DataType) -> bool:
     """Predicate for scipy CSC input."""
-    is_array = False
-    is_matrix = False
-    try:
-        from scipy.sparse import csc_array
-
-        is_array = isinstance(data, csc_array)
-    except ImportError:
-        pass
-    try:
-        from scipy.sparse import csc_matrix
-
-        is_matrix = isinstance(data, csc_matrix)
-    except ImportError:
-        pass
-    return is_array or is_matrix
+    if ss := import_scipy_sparse(required=False):
+        return isinstance(data, (ss.csc_array, ss.csc_matrix))
+    return False
 
 
 def _from_scipy_csc(
@@ -230,21 +207,9 @@ def _from_scipy_csc(
 
 def is_scipy_coo(data: DataType) -> bool:
     """Predicate for scipy COO input."""
-    is_array = False
-    is_matrix = False
-    try:
-        from scipy.sparse import coo_array
-
-        is_array = isinstance(data, coo_array)
-    except ImportError:
-        pass
-    try:
-        from scipy.sparse import coo_matrix
-
-        is_matrix = isinstance(data, coo_matrix)
-    except ImportError:
-        pass
-    return is_array or is_matrix
+    if ss := import_scipy_sparse(required=False):
+        return isinstance(data, (ss.coo_array, ss.coo_matrix))
+    return False
 
 
 def _is_np_array_like(data: DataType) -> TypeGuard[np.ndarray]:
@@ -378,7 +343,7 @@ def pandas_feature_info(
         if isinstance(data.columns, pd.MultiIndex):
             feature_names = [" ".join([str(x) for x in i]) for i in data.columns]
         else:
-            feature_names = list(data.columns.map(str))
+            feature_names = [str(col) for col in data.columns]
 
     # handle feature types and dtype validation
     new_feature_types = []
@@ -565,30 +530,33 @@ def pandas_transform_data(
 
         if npdtypes or dtype in {np.dtype(np.float32), np.dtype(np.float64)}:
             array = ser.to_numpy()
+        elif isinstance(dtype, np.dtype) and dtype.kind in "iu":
+            # Integers are read natively, as for numpy input, so no float32 copy.
+            array = ser.to_numpy()
         else:
             # Specifying the dtype can significantly slow down the conversion (about
             # 15% slow down for dense inplace-predict)
             array = ser.to_numpy(dtype=np.float32, na_value=np.nan)
         return _ensure_np_dtype(array, array.dtype)[0]
 
-    for col, dtype in zip(data.columns, data.dtypes):
+    for dtype, (_, ser) in zip(data.dtypes, data.items()):
         if is_pa_ext_categorical_dtype(dtype):
             raise ValueError(
                 "pyarrow dictionary type is not supported. Use pandas category instead."
             )
         if is_pd_cat_dtype(dtype):
-            result.append(cat_codes(data[col]))
+            result.append(cat_codes(ser))
         elif is_pa_ext_dtype(dtype):
-            result.append(pandas_pa_type(data[col]))
+            result.append(pandas_pa_type(ser))
         elif is_nullable_dtype(dtype):
-            result.append(nu_type(data[col]))
+            result.append(nu_type(ser))
         elif is_pd_sparse_dtype(dtype):
-            arr = cast("PdSparseArray", data[col].values).to_dense()
+            arr = cast("PdSparseArray", ser.values).to_dense()
             if _is_np_array_like(arr):
                 arr, _ = _ensure_np_dtype(arr, arr.dtype)
             result.append(arr)
         else:
-            result.append(oth_type(data[col]))
+            result.append(oth_type(ser))
 
     # FIXME(jiamingy): Investigate the possibility of using dataframe protocol or arrow
     # IPC format for pandas so that we can apply the data transformation inside XGBoost
@@ -719,6 +687,8 @@ def _meta_from_pandas_series(
         data = data.values.to_dense().astype(np.float32)
     elif is_pa_ext_dtype(data.dtype):
         data = pandas_pa_type(data)
+    elif isinstance(data.dtype, np.dtype) and data.dtype.kind in "fiu":
+        data = data.to_numpy()
     else:
         data = data.to_numpy(np.float32, na_value=np.nan)
 
@@ -1296,13 +1266,12 @@ def _convert_unknown_data(data: DataType) -> DataType:
         f"Unknown data type: {type(data)}, trying to convert it to csr_matrix",
         UserWarning,
     )
-    try:
-        import scipy.sparse
-    except ImportError:
+    ss = import_scipy_sparse(required=False)
+    if ss is None:
         return None
 
     try:
-        data = scipy.sparse.csr_matrix(data)
+        data = ss.csr_matrix(data)
     except Exception:  # pylint: disable=broad-except
         return None
 

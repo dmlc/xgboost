@@ -80,3 +80,15 @@ DMLC_REGISTRY_LINK_TAG(lambdarank_obj);
 #endif  // XGBOOST_USE_CUDA
 }  // namespace obj
 }  // namespace xgboost
+
+#if defined(XGBOOST_USE_SYCL)
+namespace xgboost::sycl::obj {
+DMLC_REGISTRY_LINK_TAG(absolute_error_kernel_sycl);
+DMLC_REGISTRY_LINK_TAG(hinge_kernel_sycl);
+DMLC_REGISTRY_LINK_TAG(multiclass_kernel_sycl);
+DMLC_REGISTRY_LINK_TAG(pseudohuber_kernel_sycl);
+DMLC_REGISTRY_LINK_TAG(quantile_kernel_sycl);
+DMLC_REGISTRY_LINK_TAG(squared_error_kernel_sycl);
+DMLC_REGISTRY_LINK_TAG(squared_log_kernel_sycl);
+}  // namespace xgboost::sycl::obj
+#endif  // defined(XGBOOST_USE_SYCL)

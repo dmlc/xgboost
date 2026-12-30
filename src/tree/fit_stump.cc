@@ -15,8 +15,8 @@
 #include "xgboost/linalg.h"             // for MatrixView, Matrix, Constant
 #include "xgboost/logging.h"            // CHECK_EQ
 
-#if !defined(XGBOOST_USE_CUDA)
-#include "../common/common.h"  // AssertGPUSupport
+#if !defined(XGBOOST_USE_CUDA) || !defined(XGBOOST_USE_SYCL)
+#include "../common/common.h"  // AssertGPUSupport, AssertSYCLSupport
 #endif
 
 namespace xgboost::tree {
@@ -30,11 +30,12 @@ void SumGradients(Context const* ctx, linalg::MatrixView<GradientPair const> gpa
   auto h_sum_tloc = sum_tloc.HostView();
   // first dim for gpair is samples, second dim is target.
   // Reduce by column, parallel by samples
-  common::ParallelFor(gpair.Shape(0), ctx->Threads(), [&](auto i) {
-    for (bst_target_t t = 0; t < n_targets; ++t) {
-      h_sum_tloc(omp_get_thread_num(), t) += GradientPairPrecise{gpair(i, t)};
-    }
-  });
+  common::ParallelFor(gpair.Shape(0), ctx->Threads(),
+                      common::WithWorker([&](auto i, common::Worker worker) {
+                        for (bst_target_t t = 0; t < n_targets; ++t) {
+                          h_sum_tloc(worker.Id(), t) += GradientPairPrecise{gpair(i, t)};
+                        }
+                      }));
   // Aggregate to the first row.
   auto h_sum = h_sum_tloc.Slice(0, linalg::All());
   for (std::int32_t i = 1, t = ctx->Threads(); i < t; ++i) {
@@ -79,14 +80,31 @@ inline void FitStump(Context const*, linalg::TensorView<GradientPair const, 2>,
 #endif  // !defined(XGBOOST_USE_CUDA)
 }  // namespace cuda_impl
 
+namespace sycl_impl {
+void FitStump(Context const* ctx, linalg::TensorView<GradientPair const, 2> gpair,
+              linalg::VectorView<float> out);
+
+#if !defined(XGBOOST_USE_SYCL)
+inline void FitStump(Context const*, linalg::TensorView<GradientPair const, 2>,
+                     linalg::VectorView<float>) {
+  common::AssertSYCLSupport();
+}
+#endif  // !defined(XGBOOST_USE_SYCL)
+}  // namespace sycl_impl
+
 void FitStump(Context const* ctx, linalg::Matrix<GradientPair> const& gpair, bst_target_t n_targets,
               linalg::Vector<float>* out) {
   out->SetDevice(ctx->Device());
   out->Reshape(n_targets);
 
   gpair.SetDevice(ctx->Device());
-  auto gpair_t = gpair.View(ctx->Device().IsSycl() ? DeviceOrd::CPU() : ctx->Device());
-  ctx->IsCUDA() ? cuda_impl::FitStump(ctx, gpair_t, out->View(ctx->Device()))
-                : cpu_impl::FitStump(ctx, gpair_t, out->HostView());
+  auto gpair_t = gpair.View(ctx->Device());
+  if (ctx->IsCUDA()) {
+    cuda_impl::FitStump(ctx, gpair_t, out->View(ctx->Device()));
+  } else if (ctx->IsSycl()) {
+    sycl_impl::FitStump(ctx, gpair_t, out->View(ctx->Device()));
+  } else {
+    cpu_impl::FitStump(ctx, gpair_t, out->HostView());
+  }
 }
 }  // namespace xgboost::tree

@@ -688,8 +688,12 @@ xgb.cb.early.stop <- function(
         env$metric_name <- eval_names[env$metric_idx]
 
         # maximize is usually NULL when not set in xgb.train and built-in metrics
-        if (is.null(env$maximize))
-          env$maximize <- grepl('(_auc|_aupr|_map|_ndcg|_pre)', env$metric_name)
+        if (is.null(env$maximize)) {
+          # MAPE must be minimized, despite sharing the MAP prefix.
+          env$maximize <- !endsWith(env$metric_name, '_mape') &&
+            grepl('(_auc|_aupr|_map|_ndcg|_pre|_ams@|_interval_regression_accuracy$)',
+                  env$metric_name)
+        }
 
         if (env$verbose)
           cat("Will train until ", env$metric_name, " hasn't improved in ",
@@ -707,8 +711,23 @@ xgb.cb.early.stop <- function(
           if (NROW(best_score)) env$best_score <- as.numeric(best_score)
           best_iteration <- xgb.attr(model, 'best_iteration')
           if (NROW(best_iteration)) env$best_iteration <- as.numeric(best_iteration) + 1
+          if (env$verbose && NROW(best_iteration)) {
+            # A saved score can come from a different metric than the current one.
+            env$best_eval <- c(best_score = env$best_score)
+            previous_log <- attr(model, "evaluation_log")
+            best_row <- which(previous_log$iter == env$best_iteration)
+            if (length(best_row) == 1L && all(eval_names %in% names(previous_log))) {
+              env$best_eval <- vapply(eval_names, function(nm) previous_log[[nm]][best_row], numeric(1))
+              names(env$best_eval) <- names(iter_feval)
+            }
+          }
         }
 
+        if (env$verbose && is.null(env$best_eval)) {
+          # The first round remains best if all scores tie the initial +/-Inf.
+          env$best_eval <- iter_feval
+          env$best_sds <- sds
+        }
         env$checked_evnames <- TRUE
       }
 
@@ -718,6 +737,10 @@ xgb.cb.early.stop <- function(
 
         env$best_score <- score
         env$best_iteration <- iteration
+        if (env$verbose) {
+          env$best_eval <- iter_feval
+          env$best_sds <- sds
+        }
         # save the property to attributes, so they will occur in checkpoint
         if (inherits(model, "xgb.Booster")) {
           xgb.attributes(model) <- list(
@@ -727,7 +750,7 @@ xgb.cb.early.stop <- function(
         }
       } else if (iteration - env$best_iteration >= env$stopping_rounds) {
         if (env$verbose) {
-          best_msg <- .format_eval_string(iteration, iter_feval, sds)
+          best_msg <- .format_eval_string(env$best_iteration, env$best_eval, env$best_sds)
           cat("Stopping. Best iteration:\n", best_msg, "\n\n", sep = '')
         }
         env$stopped_by_max_rounds <- TRUE

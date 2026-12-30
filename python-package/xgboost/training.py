@@ -27,7 +27,6 @@ from .callback import (
     EvaluationMonitor,
     TrainingCallback,
 )
-from .compat import SKLEARN_INSTALLED, XGBStratifiedKFold
 from .core import (
     Booster,
     CustomObj,
@@ -40,6 +39,7 @@ from .core import (
 
 if TYPE_CHECKING:
     from pandas import DataFrame as PdDataFrame
+    from sklearn.model_selection import StratifiedKFold
 
 _CVFolds = Sequence["CVPack"]
 
@@ -158,7 +158,10 @@ def train(
         Custom metric function.  See :doc:`Custom Metric </tutorials/custom_metric_obj>`
         for details. The metric receives transformed prediction (after applying the
         reverse link function) when using a builtin objective, and raw output when using
-        a custom objective.
+        a custom objective. Custom metric names must be distinct from each other and
+        from native metric names, including the default metric. Name collisions raise
+        :py:class:`ValueError` during evaluation. Use ``disable_default_eval_metric``
+        to disable the default metric when replacing it with a custom metric.
 
     Returns
     -------
@@ -321,6 +324,11 @@ def mkgroupfold(
     # we have groups for pairwise ranking... get a list of the group indexes
     group_boundaries = dall.get_uint_info("group_ptr")
     group_sizes = np.diff(group_boundaries)
+    # Ranking weights are defined per query group. Slicing selects rows, so the
+    # weights are assigned to each fold below, along with its groups.
+    group_weights = dall.get_weight()
+    if group_weights.size != group_sizes.size:
+        group_weights = None
 
     if shuffle is True:
         idx = rng.permutation(len(group_sizes))
@@ -349,6 +357,9 @@ def mkgroupfold(
         dtrain.set_group(group_sizes[in_group_idset[k]])
         dtest = dall.slice(out_idset[k], allow_groups=True)
         dtest.set_group(group_sizes[out_group_idset[k]])
+        if group_weights is not None:
+            dtrain.set_weight(group_weights[in_group_idset[k]])
+            dtest.set_weight(group_weights[out_group_idset[k]])
         # run preprocessing on the data set if needed
         if fpreproc is not None:
             dtrain, dtest, tparam = fpreproc(dtrain, dtest, param.copy())
@@ -368,7 +379,7 @@ def mknfold(
     evals: Sequence[str] = (),
     fpreproc: Optional[FPreProcCallable] = None,
     stratified: Optional[bool] = False,
-    folds: Optional[XGBStratifiedKFold] = None,
+    folds: Optional["StratifiedKFold"] = None,
     shuffle: bool = True,
 ) -> List[CVPack]:
     """
@@ -407,14 +418,30 @@ def mknfold(
             in_idset = [x[0] for x in folds]
             out_idset = [x[1] for x in folds]
         except TypeError:
-            # Custom stratification using Sklearn KFoldSplit object
-            splits = list(folds.split(X=dall.get_label(), y=dall.get_label()))
+            # Custom stratification using Sklearn KFoldSplit object. Without its own
+            # `random_state`, it shuffles with the global NumPy generator, so seed that
+            # one for the split only.
+            state = np.random.get_state()
+            np.random.seed(seed)
+            try:
+                splits = list(folds.split(X=dall.get_label(), y=dall.get_label()))
+            finally:
+                np.random.set_state(state)
             in_idset = [x[0] for x in splits]
             out_idset = [x[1] for x in splits]
         nfold = len(out_idset)
     else:
-        # Do standard stratefied shuffle k-fold split
-        sfk = XGBStratifiedKFold(n_splits=nfold, shuffle=True, random_state=seed)
+        # Do standard stratified k-fold split
+        try:
+            from sklearn.model_selection import StratifiedKFold
+        except ImportError as e:
+            raise XGBoostError(
+                "sklearn needs to be installed in order to use stratified cv"
+            ) from e
+
+        sfk = StratifiedKFold(
+            n_splits=nfold, shuffle=shuffle, random_state=seed if shuffle else None
+        )
         splits = list(sfk.split(X=dall.get_label(), y=dall.get_label()))
         in_idset = [x[0] for x in splits]
         out_idset = [x[1] for x in splits]
@@ -443,7 +470,7 @@ def cv(
     *,
     nfold: int = 3,
     stratified: bool = False,
-    folds: Optional[XGBStratifiedKFold] = None,
+    folds: Optional["StratifiedKFold"] = None,
     metrics: Sequence[str] = (),
     obj: Optional[CustomObj] = None,
     maximize: Optional[bool] = None,
@@ -543,10 +570,6 @@ def cv(
     -------
     evaluation history : list(string)
     """
-    if stratified is True and not SKLEARN_INSTALLED:
-        raise XGBoostError(
-            "sklearn needs to be installed in order to use stratified cv"
-        )
     if isinstance(metrics, str):
         metrics = [metrics]
     if isinstance(dtrain, _RefMixIn):
@@ -611,8 +634,12 @@ def cv(
             results[key + "-std"].append(std)
 
         if should_break:
-            for k in results.keys():  # pylint: disable=consider-iterating-dictionary
-                results[k] = results[k][: (booster.best_iteration + 1)]
+            # Only early stopping records a best iteration. Any other callback that
+            # stops the training keeps the results of every round it ran.
+            best_iteration = booster.attr("best_iteration")
+            if best_iteration is not None:
+                for k in results.keys():  # pylint: disable=consider-iterating-dictionary
+                    results[k] = results[k][: int(best_iteration) + 1]
             break
 
     results_df: Union[Dict[str, List[float]], "PdDataFrame"] = results

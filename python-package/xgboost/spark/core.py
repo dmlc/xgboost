@@ -70,14 +70,14 @@ from pyspark.sql.types import (
     LongType,
     ShortType,
 )
-from scipy.special import expit, softmax  # pylint: disable=no-name-in-module
+from scipy.special import expit  # pylint: disable=no-name-in-module
 
 from .._c_api import _py_version
 from .._typing import ArrayLike
 from ..collective import Config
 from ..compat import import_cudf, import_cupy, is_cudf_available, is_cupy_available
 from ..config import config_context, get_config
-from ..core import Booster, _check_distributed_params
+from ..core import Booster, _check_distributed_params, _softmax
 from ..sklearn import DEFAULT_N_ESTIMATORS, XGBClassifier, XGBModel, _can_use_qdm
 from ..training import train as worker_train
 from .data import (
@@ -1536,7 +1536,7 @@ class _ClassificationModel(  # pylint: disable=abstract-method
             else:
                 # multinomial case
                 raw_preds = margins
-                class_probs = softmax(raw_preds, axis=1)
+                class_probs = _softmax(raw_preds, axis=1)
             return raw_preds, class_probs
 
         def _predict(

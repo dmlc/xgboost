@@ -37,7 +37,6 @@ from typing import (
 )
 
 import numpy as np
-import scipy.sparse
 
 from ._c_api import (
     _LIB,
@@ -52,6 +51,7 @@ from ._data_utils import (
     Categories,
     TransformedDf,
     _ensure_np_dtype,
+    _is_flatten,
     array_interface,
     cuda_array_interface,
     from_array_interface,
@@ -83,15 +83,15 @@ from .compat import (
     _is_cupy_alike,
     import_polars,
     import_pyarrow,
+    import_scipy_sparse,
     is_pandas_available,
     is_pyarrow_available,
     py_str,
 )
-from .objective import Objective, TreeObjective, _grad_arrinf
 
 if TYPE_CHECKING:
+    import scipy.sparse
     from pandas import DataFrame as PdDataFrame
-
 
 XGBoostError = _XGBoostError
 
@@ -115,7 +115,7 @@ def _parse_eval_str(result: str) -> List[Tuple[str, float]]:
     """Parse an eval result string from the booster."""
     splited = result.split()[1:]
     # split up `test-error:0.1234`
-    metric_score_str = [tuple(s.split(":")) for s in splited]
+    metric_score_str = [tuple(s.rsplit(":", 1)) for s in splited]
     # convert to float
     metric_score = [(n, _metric_str_to_float(s)) for n, s in metric_score_str]
     return metric_score
@@ -195,10 +195,31 @@ def _validate_feature_info(
     if len(feature_info) != n_features and n_features != 0:
         msg = (
             f"{name} must have the same length as the number of data columns, "
-            f"expected {n_features}, got {len(feature_info)}",
+            f"expected {n_features}, got {len(feature_info)}"
         )
         raise ValueError(msg)
     return feature_info
+
+
+def _validate_feature_names(feature_names: List[str]) -> None:
+    if len(feature_names) != len(set(feature_names)):
+        values, counts = np.unique(
+            feature_names,
+            return_index=False,
+            return_inverse=False,
+            return_counts=True,
+        )
+        duplicates = [name for name, cnt in zip(values, counts) if cnt > 1]
+        raise ValueError(
+            f"feature_names must be unique. Duplicates found: {duplicates}"
+        )
+
+    # prohibit the use symbols that may affect parsing. e.g. []<
+    if not all(
+        isinstance(f, str) and not any(x in f for x in ["[", "]", "<"])
+        for f in feature_names
+    ):
+        raise ValueError("feature_names must be string, and may not contain [, ] or <")
 
 
 def build_info() -> dict:
@@ -265,6 +286,12 @@ def c_array(
     if isinstance(values, np.ndarray) and values.dtype.itemsize == ctypes.sizeof(ctype):
         return values.ctypes.data_as(ctypes.POINTER(ctype))
     return (ctype * len(values))(*values)
+
+
+def _softmax(x: ArrayLike, axis: Optional[int] = None) -> NumpyOrCupy:
+    """Compute softmax along an axis, or over the whole input if axis is None."""
+    exp = np.exp(x - np.max(x, axis=axis, keepdims=True))
+    return exp / exp.sum(axis=axis, keepdims=True)
 
 
 def _prediction_output(
@@ -652,6 +679,14 @@ def _is_iter(data: DataType) -> TypeGuard[DataIter]:
     return isinstance(data, DataIter)
 
 
+def _check_data_iter_meta(*meta: object) -> None:
+    if any(info is not None for info in meta):
+        raise ValueError(
+            "If data iterator is used as input, data like label should be "
+            "specified as batch argument."
+        )
+
+
 class SingleBatchInternalIter(DataIter):  # pylint: disable=R0902
     """An iterator for single batch data to help creating device DMatrix.
     Transforming input directly to histogram with normal single batch data API
@@ -833,6 +868,18 @@ class DMatrix:  # pylint: disable=too-many-instance-attributes,too-many-public-m
         from .data import dispatch_data_backend
 
         if _is_iter(data):
+            _check_data_iter_meta(
+                label,
+                weight,
+                base_margin,
+                feature_names,
+                feature_types,
+                group,
+                qid,
+                label_lower_bound,
+                label_upper_bound,
+                feature_weights,
+            )
             self._init_from_iter(data, enable_categorical)
             assert self.handle is not None
             return
@@ -1113,7 +1160,7 @@ class DMatrix:  # pylint: disable=too-many-instance-attributes,too-many-public-m
         group_ptr = self._get_info("group_ptr")
         return np.diff(group_ptr)
 
-    def get_data(self) -> scipy.sparse.csr_matrix:
+    def get_data(self) -> "scipy.sparse.csr_matrix":
         """Get the predictors from DMatrix as a CSR matrix. This getter is mostly for
         testing purposes. If this is a quantized DMatrix then quantized values are
         returned instead of input values.
@@ -1121,6 +1168,8 @@ class DMatrix:  # pylint: disable=too-many-instance-attributes,too-many-public-m
         .. versionadded:: 1.7.0
 
         """
+        ss = import_scipy_sparse(required=True)
+
         indptr = np.empty(self.num_row() + 1, dtype=np.uint64)
         indices = np.empty(self.num_nonmissing(), dtype=np.uint32)
         data = np.empty(self.num_nonmissing(), dtype=np.float32)
@@ -1133,7 +1182,7 @@ class DMatrix:  # pylint: disable=too-many-instance-attributes,too-many-public-m
         _check_call(
             _LIB.XGDMatrixGetDataAsCSR(self.handle, config, c_indptr, c_indices, c_data)
         )
-        ret = scipy.sparse.csr_matrix(
+        ret = ss.csr_matrix(
             (data, indices, indptr), shape=(self.num_row(), self.num_col())
         )
         return ret
@@ -1240,7 +1289,9 @@ class DMatrix:  # pylint: disable=too-many-instance-attributes,too-many-public-m
         rindex
             List of indices to be selected.
         allow_groups
-            Allow slicing of a matrix with a groups attribute
+            Allow slicing of a matrix with a groups attribute. The query groups and
+            the per-group weights are not carried over to the result, set them on the
+            returned matrix if needed.
 
         Returns
         -------
@@ -1301,26 +1352,7 @@ class DMatrix:  # pylint: disable=too-many-instance-attributes,too-many-public-m
             self.num_col(),
             "feature names",
         )
-        if len(feature_names) != len(set(feature_names)):
-            values, counts = np.unique(
-                feature_names,
-                return_index=False,
-                return_inverse=False,
-                return_counts=True,
-            )
-            duplicates = [name for name, cnt in zip(values, counts) if cnt > 1]
-            raise ValueError(
-                f"feature_names must be unique. Duplicates found: {duplicates}"
-            )
-
-        # prohibit the use symbols that may affect parsing. e.g. []<
-        if not all(
-            isinstance(f, str) and not any(x in f for x in ["[", "]", "<"])
-            for f in feature_names
-        ):
-            raise ValueError(
-                "feature_names must be string, and may not contain [, ] or <"
-            )
+        _validate_feature_names(feature_names)
 
         feature_names_bytes = [bytes(f, encoding="utf-8") for f in feature_names]
         c_feature_names = (ctypes.c_char_p * len(feature_names_bytes))(
@@ -1422,7 +1454,7 @@ class _ProxyDMatrix(DMatrix):
             _LIB.XGProxyDMatrixSetDataColumnar(self.handle, data.array_interface())
         )
 
-    def _ref_data_from_csr(self, csr: scipy.sparse.csr_matrix) -> None:
+    def _ref_data_from_csr(self, csr: "scipy.sparse.csr_matrix") -> None:
         """Reference data from scipy csr."""
         _LIB.XGProxyDMatrixSetDataCSR(
             self.handle,
@@ -1547,27 +1579,6 @@ class QuantileDMatrix(DMatrix, _RefMixIn):
                 "Only one of the eval_qid or eval_group for each evaluation "
                 "dataset should be provided."
             )
-        if isinstance(data, DataIter):
-            if any(
-                info is not None
-                for info in (
-                    label,
-                    weight,
-                    base_margin,
-                    feature_names,
-                    feature_types,
-                    group,
-                    qid,
-                    label_lower_bound,
-                    label_upper_bound,
-                    feature_weights,
-                )
-            ):
-                raise ValueError(
-                    "If data iterator is used as input, data like label should be "
-                    "specified as batch argument."
-                )
-
         self._init(
             data,
             ref=ref,
@@ -1600,6 +1611,7 @@ class QuantileDMatrix(DMatrix, _RefMixIn):
             # it can't be transformed twice.
             data = _transform_dlpack(data)
         if _is_iter(data):
+            _check_data_iter_meta(*meta.values())
             it = data
         else:
             it = SingleBatchInternalIter(data=data, **meta)
@@ -1742,9 +1754,38 @@ class ExtMemQuantileDMatrix(DMatrix, _RefMixIn):
             self.ref = weakref.ref(ref)
 
 
-PlainObj = Callable[[np.ndarray, DMatrix], Tuple[np.ndarray, np.ndarray]]
-CustomObj = Union[PlainObj, Objective]
-Metric = Callable[[np.ndarray, DMatrix], Tuple[str, float]]
+CustomObj = Callable[[np.ndarray, DMatrix], Tuple[np.ndarray, np.ndarray]]
+Metric = Callable[
+    [np.ndarray, DMatrix], Union[Tuple[str, float], List[Tuple[str, float]]]
+]
+
+
+def _grad_arrinf(array: NumpyOrCupy, n_samples: int) -> bytes:
+    # Can we check for __array_interface__ instead of a specific type instead?
+    msg = (
+        "Expecting `np.ndarray` or `cupy.ndarray` for gradient and hessian."
+        f" Got: {type(array)}"
+    )
+    if not isinstance(array, np.ndarray) and not _is_cupy_alike(array):
+        raise TypeError(msg)
+
+    if array.shape[0] != n_samples and _is_flatten(array):
+        warnings.warn(
+            "Since 2.1.0, the shape of the gradient and hessian is required to"
+            " be (n_samples, n_targets) or (n_samples, n_classes).",
+            FutureWarning,
+        )
+        array = array.reshape(n_samples, array.size // n_samples)
+
+    if isinstance(array, np.ndarray):
+        array, _ = _ensure_np_dtype(array, array.dtype)
+        interface = array_interface(array)
+    elif _is_cupy_alike(array):
+        interface = cuda_array_interface(array)
+    else:
+        raise TypeError(msg)
+
+    return interface
 
 
 def _configure_metrics(params: BoosterParam) -> BoosterParam:
@@ -1871,7 +1912,7 @@ class Booster:
         return tuple(value.get(name, 0) for name in feature_names)
 
     def _transform_interaction_constraints(
-        self, value: Union[Sequence[Sequence[str]], str]
+        self, value: Union[Sequence[Sequence[Union[str, int]]], str]
     ) -> Union[str, List[List[int]]]:
         if isinstance(value, str):
             return value
@@ -1883,7 +1924,12 @@ class Booster:
             result = []
             for constraint in value:
                 result.append(
-                    [feature_idx_mapping[feature_name] for feature_name in constraint]
+                    [
+                        feature_idx_mapping[feature]
+                        if isinstance(feature, str)
+                        else feature
+                        for feature in constraint
+                    ]
                 )
             return result
         except KeyError as e:
@@ -2131,7 +2177,11 @@ class Booster:
 
     def _set_feature_info(self, features: Optional[FeatureInfo], field: str) -> None:
         if features is not None:
-            assert isinstance(features, list)
+            # The number of features is not checked, the names might be assigned
+            # before the booster sees any data.
+            features = _validate_feature_info(features, 0, field)
+            if field == "feature_name":
+                _validate_feature_names(features)
             feature_info_bytes = [bytes(f, encoding="utf-8") for f in features]
             c_feature_info = (ctypes.c_char_p * len(feature_info_bytes))(
                 *feature_info_bytes
@@ -2258,21 +2308,17 @@ class Booster:
             )
             return
 
-        # Forward the gradient calculation to the boost method.
-        self.boost(
-            dtrain,
-            iteration=iteration,
-            fobj=fobj,
-        )
+        pred = self.predict(dtrain, output_margin=True, training=True)
+        grad, hess = fobj(pred, dtrain)
+        self.boost(dtrain, iteration=iteration, grad=grad, hess=hess)
 
     def boost(
         self,
         dtrain: DMatrix,
         iteration: int,
         *,
-        grad: Optional[NumpyOrCupy] = None,
-        hess: Optional[NumpyOrCupy] = None,
-        fobj: Optional[CustomObj] = None,
+        grad: NumpyOrCupy,
+        hess: NumpyOrCupy,
     ) -> None:
         """Boost the booster for one iteration with customized gradient statistics.
 
@@ -2291,80 +2337,17 @@ class Booster:
             The first order of gradient.
         hess :
             The second order of gradient.
-        fobj :
-            A custom objective function. If gradient is None, then an objective function
-            is required.
 
         """
         self._assign_dmatrix_features(dtrain)
-
-        if all(arg is not None for arg in (grad, hess, fobj)):
-            raise ValueError(
-                "Provide either the objective, or the gradient and hessian, not both."
-            )
         n_samples = dtrain.num_row()
-
-        def train_one_iter(grad: NumpyOrCupy, hess: NumpyOrCupy) -> None:
-            _check_call(
-                _LIB.XGBoosterTrainOneIter(
-                    self.handle,
-                    dtrain.handle,
-                    iteration,
-                    _grad_arrinf(grad, n_samples),
-                    _grad_arrinf(hess, n_samples),
-                )
-            )
-
-        if grad is not None or hess is not None:
-            # Handle the case where gradient is directly provided for compatibility with
-            # XGBoost < 3.2
-            train_one_iter(grad, hess)
-            return
-
-        if fobj is None:
-            raise ValueError(
-                "Invalid input for the boost function. Either the gradient or "
-                "the objective should have a valid value."
-            )
-
-        y_pred = self.predict(dtrain, output_margin=True, training=True)
-
-        vgrad: Optional[ArrayLike]
-        vhess: Optional[ArrayLike]
-
-        if isinstance(fobj, TreeObjective):
-            # full gradient for leaf values
-            vgrad, vhess = fobj(iteration, y_pred, dtrain)
-            # Reduced gradient for split nodes
-            split_grad = fobj.split_grad(iteration, vgrad, vhess)
-            # Switch the role of gradient if there's no split gradient but the tree
-            # objective is used.
-            if split_grad is not None:
-                sgrad, shess = split_grad
-            else:
-                sgrad, shess = vgrad, vhess
-                vgrad, vhess = None, None
-        elif isinstance(fobj, Objective):
-            sgrad, shess = fobj(iteration, y_pred, dtrain)
-            vgrad, vhess = None, None
-        else:
-            # Plain callable
-            sgrad, shess = fobj(y_pred, dtrain)
-            vgrad, vhess = None, None
-
-        if vgrad is None:
-            train_one_iter(sgrad, shess)
-            return
-
         _check_call(
-            _LIB.XGBoosterTrainOneIterWithSplitGrad(
+            _LIB.XGBoosterTrainOneIter(
                 self.handle,
                 dtrain.handle,
                 iteration,
-                _grad_arrinf(sgrad, n_samples),
-                _grad_arrinf(shess, n_samples),
-                _grad_arrinf(vgrad, n_samples),
-                _grad_arrinf(vhess, n_samples),
+                _grad_arrinf(grad, n_samples),
+                _grad_arrinf(hess, n_samples),
             )
         )
 
@@ -2384,7 +2367,9 @@ class Booster:
         iteration :
             Current iteration.
         feval :
-            Custom evaluation function.
+            Custom evaluation function. Returned metric names must be distinct from
+            each other and from native metric names, including the default metric.
+            Name collisions raise :py:class:`ValueError` during evaluation.
 
         Returns
         -------
@@ -2414,19 +2399,27 @@ class Booster:
         assert msg.value is not None
         res = msg.value.decode()  # pylint: disable=no-member
         if feval is not None:
+            metric_names = {name for name, _ in _parse_eval_str(res)}
             for dmat, evname in evals:
                 feval_ret = feval(
                     self.predict(dmat, training=False, output_margin=output_margin),
                     dmat,
                 )
-                if isinstance(feval_ret, list):
-                    for name, val in feval_ret:
-                        # pylint: disable=consider-using-f-string
-                        res += "\t%s-%s:%f" % (evname, name, val)
-                else:
-                    name, val = feval_ret
-                    # pylint: disable=consider-using-f-string
-                    res += "\t%s-%s:%f" % (evname, name, val)
+                if not isinstance(feval_ret, list):
+                    feval_ret = [feval_ret]
+                for name, val in feval_ret:
+                    if any(c.isspace() for c in name):
+                        raise ValueError(
+                            f"Metric name should not contain whitespace: {name!r}"
+                        )
+                    metric_name = f"{evname}-{name}"
+                    if metric_name in metric_names:
+                        raise ValueError(
+                            f"Metric names must be distinct. Duplicate metric: {name}"
+                        )
+                    metric_names.add(metric_name)
+                    # repr keeps every digit, as the native metrics do.
+                    res += f"\t{metric_name}:{float(val)!r}"
         return res
 
     def eval(self, data: DMatrix, name: str = "eval", iteration: int = 0) -> str:
@@ -2500,8 +2493,12 @@ class Booster:
 
         approx_contribs :
             Approximate the contributions of each feature.  Used when ``pred_contribs``
-            or ``pred_interactions`` is set to True.  Changing the default of this
-            parameter (False) is not recommended.
+            is set to True.  Changing the default of this parameter (False) is not
+            recommended.
+
+            .. deprecated:: 3.5.0
+
+                Using ``approx_contribs`` with ``pred_interactions`` raises an error.
 
         pred_interactions :
             When this is True the output will be a matrix of size (nsample,
@@ -2695,6 +2692,8 @@ class Booster:
             _transform_arrow_table,
             _transform_pandas_df,
             _transform_polars_df,
+            is_scipy_csr,
+            transform_scipy_sparse,
         )
 
         if _is_cudf_pandas(data):
@@ -2703,11 +2702,15 @@ class Booster:
         enable_categorical = True
         if _is_arrow(data):
             data, fns, _ = _transform_arrow_table(data, enable_categorical, None, None)
+            if validate_features:
+                self._validate_features(fns)
         if _is_polars_series(data):
             pl = import_polars()
             data = pl.DataFrame({data.name: data})
         if _is_polars(data):
             data, fns, _ = _transform_polars_df(data, enable_categorical, None, None)
+            if validate_features:
+                self._validate_features(fns)
         if _is_pandas_series(data):
             import pandas as pd
 
@@ -2758,9 +2761,7 @@ class Booster:
                 )
             )
             return _prediction_output(shape, dims, preds, False)
-        if isinstance(data, scipy.sparse.csr_matrix):
-            from .data import transform_scipy_sparse
-
+        if is_scipy_csr(data):
             data = transform_scipy_sparse(data, True)
             _check_call(
                 _LIB.XGBoosterPredictFromCSR(
@@ -3310,33 +3311,30 @@ class Booster:
         if data.num_row() == 0:
             return
 
+        # Each feature info read is a native call, and this runs every iteration.
         fn = data.feature_names
-        ft = data.feature_types
 
         if self.feature_names is None:
             self.feature_names = fn
         if self.feature_types is None:
-            self.feature_types = ft
+            self.feature_types = data.feature_types
 
         self._validate_features(fn)
 
     def _validate_features(self, feature_names: Optional[FeatureNames]) -> None:
-        if self.feature_names is None:
+        booster_names = self.feature_names
+        if booster_names is None:
             return
 
-        if feature_names is None and self.feature_names is not None:
+        if feature_names is None:
             raise ValueError(
                 "data did not contain feature names, but the following fields "
-                "are expected: " + ", ".join(self.feature_names)
+                "are expected: " + ", ".join(booster_names)
             )
 
-        if self.feature_names != feature_names:
-            dat_missing = set(cast(FeatureNames, self.feature_names)) - set(
-                cast(FeatureNames, feature_names)
-            )
-            my_missing = set(cast(FeatureNames, feature_names)) - set(
-                cast(FeatureNames, self.feature_names)
-            )
+        if booster_names != feature_names:
+            dat_missing = set(booster_names) - set(feature_names)
+            my_missing = set(feature_names) - set(booster_names)
 
             msg = "feature_names mismatch: {0} {1}"
 
@@ -3353,7 +3351,7 @@ class Booster:
                     + ", ".join(str(s) for s in my_missing)
                 )
 
-            raise ValueError(msg.format(self.feature_names, feature_names))
+            raise ValueError(msg.format(booster_names, feature_names))
 
     def get_split_value_histogram(
         self,

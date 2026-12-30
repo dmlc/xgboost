@@ -11,7 +11,11 @@ import xgboost as xgb
 from xgboost import testing as tm
 from xgboost.core import SingleBatchInternalIter as SingleBatch
 from xgboost.testing import IteratorForTest, make_batches, non_increasing
-from xgboost.testing.data_iter import check_invalid_cat_batches, check_uneven_sizes
+from xgboost.testing.data_iter import (
+    check_invalid_cat_batches,
+    check_iterator_gc,
+    check_uneven_sizes,
+)
 from xgboost.testing.updater import (
     check_categorical_missing,
     check_categorical_ohe,
@@ -58,6 +62,30 @@ def test_single_batch(tree_method: str = "approx", device: str = "cpu") -> None:
     Xy = xgb.DMatrix(SingleBatch(data=X, label=y), missing=0.0)
     from_np = xgb.train(params, Xy, num_boost_round=n_rounds)
     assert from_np.get_dump() == from_it.get_dump()
+
+
+@pytest.mark.parametrize("dmatrix", [xgb.DMatrix, xgb.QuantileDMatrix])
+@pytest.mark.parametrize(
+    "meta",
+    [
+        {"label": [0, 1]},
+        {"weight": [1, 9]},
+        {"base_margin": [0, 1]},
+        {"group": [2]},
+        {"qid": [0, 0]},
+        {"label_lower_bound": [0, 1]},
+        {"label_upper_bound": [0, 1]},
+        {"feature_names": ["a"]},
+        {"feature_types": ["int"]},
+        {"feature_weights": [1]},
+    ],
+)
+def test_iterator_constructor_meta(
+    dmatrix: type[xgb.DMatrix], meta: Dict[str, Any]
+) -> None:
+    X = np.arange(2).reshape(2, 1)
+    with pytest.raises(ValueError, match="specified as batch argument"):
+        dmatrix(SingleBatch(data=X), **meta)
 
 
 def test_with_cat_single() -> None:
@@ -373,6 +401,9 @@ def test_invalid_cat_batches() -> None:
     check_invalid_cat_batches("cpu")
 
 
-@pytest.mark.skipif(**tm.no_cupy())
 def test_uneven_sizes() -> None:
     check_uneven_sizes("cpu")
+
+
+def test_iterator_gc() -> None:
+    check_iterator_gc("cpu")

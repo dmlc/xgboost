@@ -74,6 +74,16 @@ General Parameters
 
     For more information about GPU acceleration, see :doc:`/gpu/index`. In distributed environments, ordinal selection is handled by distributed frameworks instead of XGBoost. As a result, using ``cuda:<ordinal>`` will result in an error. Use ``cuda`` instead.
 
+* ``fail_on_invalid_gpu_id`` [default= ``false``]
+
+  .. versionadded:: 1.3.0
+
+  - Whether to raise an error when the specified CUDA device ordinal is invalid. When set
+    to ``false``, XGBoost replaces a non-negative ordinal that is greater than or equal to
+    the number of visible GPUs with its value modulo that number. For example,
+    ``device=cuda:1`` is changed to ``device=cuda:0`` when only one GPU is visible. When no
+    GPU is visible, XGBoost falls back to the CPU regardless of this setting.
+
 * ``verbosity`` [default=1]
 
   - Verbosity of printing messages.  Valid values are 0 (silent), 1 (warning), 2 (info), 3
@@ -145,7 +155,7 @@ Parameters for Tree Booster
 
   .. note::
 
-     When working with reduced gradient for multi-target models, the accuracy of
+     When using ``multi_projection_ratio`` for multi-target models, the accuracy of
      gradient-based sampling might be sub-optimal. The sampling is performed using the
      split gradient, which may not be optimal with the full gradient. Use uniform sampling
      as an alternative.
@@ -247,8 +257,9 @@ Parameters for Tree Booster
 * ``interaction_constraints``
 
   - Constraints for interaction representing permitted interactions.  The constraints must
-    be specified in the form of a nest list, e.g. ``[[0, 1], [2, 3, 4]]``, where each inner
+    be specified in the form of a nested list, e.g. ``[[0, 1], [2, 3, 4]]``, where each inner
     list is a group of indices of features that are allowed to interact with each other.
+    To use multiple distinct features on a branch, one group must contain all of them.
     See :doc:`/tutorials/feature_interaction_constraint` for more information.
 
 * ``multi_strategy``, [default = ``one_output_per_tree``]
@@ -263,18 +274,34 @@ Parameters for Tree Booster
     - ``one_output_per_tree``: One model for each target.
     - ``multi_output_tree``:  Use multi-target trees.
 
+* ``multi_projection_ratio`` [default = 1.0]
+
+  .. versionadded:: 3.5.0
+
+  Fraction of target-gradient dimensions retained by random projection for split search.
+  Projection requires ``multi_strategy=multi_output_tree`` and ``tree_method=hist``.
+
+  - range: (0, 1]
+
 
 Parameters for Non-Exact Tree Methods
 =====================================
 
-* ``max_cached_hist_node``, [default = 65536]
+* ``max_cached_hist_node``, [default = 65536 on CPU, automatic on GPU]
 
   Maximum number of cached nodes for histogram. This can be used with the ``hist`` and the ``approx`` tree methods.
+
+  On GPU, the default caches up to 4096 nodes and targets 2 GiB of cached histograms,
+  based on the total number of bins and split targets. At least one node can be cached.
+  A batch that does not fit in the cache uses a separate overflow buffer. Its capacity
+  grows to fit the largest such batch and is reused for smaller batches. This buffer
+  and temporary allocations can use additional GPU memory. An explicit value overrides
+  the automatic node limit.
 
   .. versionadded:: 2.0.0
 
   - Do not set this parameter unless you are getting an out-of-memory (OOM) error when training deep trees. Reducing the cache can significantly degrade performance.
-  - If you are training vector leaf models with a large number of targets and cannot fit the histogram in main memory, consider using reduced gradient (via a custom objective's ``split_grad``; see :doc:`/tutorials/multioutput`) instead of setting this parameter.
+  - If you are training vector leaf models with a large number of targets and cannot fit the histogram in memory, consider using ``multi_projection_ratio`` (see :doc:`/tutorials/multioutput`) instead of setting this parameter.
   - After 3.0, this parameter affects GPU algorithms as well.
 
 
@@ -399,7 +426,22 @@ Specify the learning task and the corresponding learning objective. The objectiv
 * ``objective`` [default=reg:squarederror]
 
   - ``reg:squarederror``: regression with squared loss.
-  - ``reg:squaredlogerror``: regression with squared log loss :math:`\frac{1}{2}[log(pred + 1) - log(label + 1)]^2`.  All input labels are required to be greater than -1.  Also, see metric ``rmsle`` for possible issue  with this objective.
+  - ``reg:squaredlogerror``: Regression with squared log loss. All labels must be greater than -1.
+
+    .. deprecated:: 3.5.0
+
+      Use ``reg:squaredlog1perror`` instead. The identity link used by the ``reg:squaredlogerror`` objective can produce predictions outside the domain of the logarithm.
+
+  - ``reg:squaredlog1perror``: Regression with squared log loss
+
+    .. math::
+
+      \frac{1}{2}[\log(1 + \hat{y}) - \log(1 + y)]^2
+
+    This objective uses the link function :math:`F = \log(1 + \hat{y})` and returns predictions using :math:`\hat{y} = \exp(F) - 1`. Labels and ``base_score`` values must be greater than -1. Supply ``base_margin`` on the raw margin scale :math:`F`. The default evaluation metric is ``rmsle``.
+
+    .. versionadded:: 3.5.0
+
   - ``reg:logistic``: logistic regression, output probability
   - ``reg:pseudohubererror``: regression with Pseudo Huber loss, a twice differentiable alternative to absolute loss.
   - ``reg:absoluteerror``: Regression with L1 error. A smooth approximation is used to optimize the L1 loss.
@@ -462,7 +504,14 @@ Specify the learning task and the corresponding learning objective. The objectiv
   - The choices are listed below:
 
     - ``rmse``: `root mean square error <https://en.wikipedia.org/wiki/Root_mean_square_error>`_
-    - ``rmsle``: root mean square log error: :math:`\sqrt{\frac{1}{N}[log(pred + 1) - log(label + 1)]^2}`. Default metric of ``reg:squaredlogerror`` objective. This metric reduces errors generated by outliers in dataset.  But because ``log`` function is employed, ``rmsle`` might output ``nan`` when prediction value is less than -1.  See ``reg:squaredlogerror`` for other requirements.
+    - ``rmsle``: Root mean squared logarithmic error
+
+      .. math::
+
+         \sqrt{\frac{1}{N}\sum_{i=1}^{N}[\log(1+\hat{y}_i)-\log(1+y_i)]^2}
+
+      This is the default metric for ``reg:squaredlog1perror`` and the deprecated ``reg:squaredlogerror``. The logarithmic transformation reduces the influence of large target values. Both labels and predictions must be greater than -1.
+
     - ``mae``: `mean absolute error <https://en.wikipedia.org/wiki/Mean_absolute_error>`_
     - ``mape``: `mean absolute percentage error <https://en.wikipedia.org/wiki/Mean_absolute_percentage_error>`_
     - ``mphe``: `mean Pseudo Huber error <https://en.wikipedia.org/wiki/Huber_loss>`_. Default metric of ``reg:pseudohubererror`` objective.
@@ -480,7 +529,7 @@ Specify the learning task and the corresponding learning objective. The objectiv
       - When used with multi-label classification, AUC is calculated independently for each target and averaged with the macro method.
       - When used with LTR task, the AUC is computed by comparing pairs of documents to count correctly sorted pairs.  This corresponds to pairwise learning to rank.  The implementation has some issues with average AUC around groups and distributed workers not being well-defined.
       - On a single machine the AUC calculation is exact. In a distributed environment the AUC is a weighted average over the AUC of training rows on each node - therefore, distributed AUC is an approximation sensitive to the distribution of data across workers. Use another metric in distributed environments if precision and reproducibility are important.
-      - When input dataset contains only negative or positive samples, the output is `NaN`.  The behavior is implementation defined, for instance, ``scikit-learn`` returns :math:`0.5` instead.
+      - When input dataset contains only negative or positive samples, the output is `NaN`.  The behavior is implementation defined, for instance, ``scikit-learn`` raises a ``ValueError`` before version 1.6 and returns ``NaN`` with a warning since then.
 
     - ``aucpr``: `Area under the PR curve <https://en.wikipedia.org/wiki/Precision_and_recall>`_.
       Available for classification and learning-to-rank tasks.
@@ -518,14 +567,14 @@ Specify the learning task and the corresponding learning objective. The objectiv
 
 * ``seed_per_iteration`` [default= ``false``]
 
-  - Seed PRNG determnisticly via iterator number.
+  - Seed PRNG deterministically via iterator number.
 
 Parameters for Tweedie Regression (``objective=reg:tweedie``)
 =============================================================
 * ``tweedie_variance_power`` [default=1.5]
 
   - Parameter that controls the variance of the Tweedie distribution ``var(y) ~ E(y)^tweedie_variance_power``
-  - range: (1,2)
+  - range: [1,2)
   - Set closer to 2 to shift towards a gamma distribution
   - Set closer to 1 to shift towards a Poisson distribution.
 

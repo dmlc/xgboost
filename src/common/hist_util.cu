@@ -6,19 +6,22 @@
 #include <thrust/execution_policy.h>
 #include <thrust/iterator/discard_iterator.h>
 #include <thrust/iterator/transform_iterator.h>
-#include <thrust/reduce.h>
+#include <thrust/scan.h>  // for inclusive_scan_by_key
 #include <thrust/sort.h>
 #include <xgboost/logging.h>
 
 #include <algorithm>
 #include <cstddef>         // for size_t
+#include <cstdint>         // for int64_t
 #include <cuda/std/tuple>  // for get, tuple
 #include <utility>
 #include <vector>
 
+#include "algorithm.cuh"  // for SegmentedSum
 #include "categorical.h"
-#include "cuda_compat.cuh"   // for CUDA compatibility
-#include "cuda_context.cuh"  // for CUDAContext
+#include "cuda_compat.cuh"    // for CUDA compatibility
+#include "cuda_context.cuh"   // for CUDAContext
+#include "deterministic.cuh"  // for FloatQuantiser, PreservePositiveMass
 #include "device_helpers.cuh"
 #include "hist_util.cuh"
 #include "hist_util.h"
@@ -33,19 +36,63 @@ size_t RequiredSampleCutsPerColumn(int max_bins, size_t num_rows) {
   return std::min(num_cuts, num_rows);
 }
 
-void SortByWeight(Context const* ctx, dh::device_vector<float>* weights,
-                  dh::device_vector<Entry>* sorted_entries) {
-  // Sort both entries and wegihts.
-  auto cuctx = ctx->CUDACtx();
-  CHECK_EQ(weights->size(), sorted_entries->size());
-  thrust::sort_by_key(cuctx->TP(), sorted_entries->begin(), sorted_entries->end(), weights->begin(),
-                      detail::EntryCompareOp());
+// Thrust requires a copy-assignable output iterator, so use a named functor.
+template <typename KeyIt>
+struct WriteWeight {
+  KeyIt keys;
+  FloatQuantiser const* quantisers;
+  Span<float> weights;
 
-  // Scan weights
-  thrust::inclusive_scan_by_key(
-      cuctx->CTP(), sorted_entries->begin(), sorted_entries->end(), weights->begin(),
-      weights->begin(),
-      [=] __device__(const Entry& a, const Entry& b) { return a.index == b.index; });
+  XGBOOST_DEVICE void operator()(std::size_t i, std::int64_t sum) const {
+    weights[i] = quantisers[keys[i]].ToFloatingPoint(sum);
+  }
+};
+
+/**
+ * @brief Compute in-place inclusive weight sums with a fixed-point scale per key.
+ *
+ * Keys must be grouped so that [offsets[k], offsets[k + 1]) contains all entries for
+ * key k. Empty segments are allowed.
+ */
+template <typename KeyIt>
+void QuantisedInclusiveSumByKey(Context const* ctx, KeyIt keys, Span<std::size_t const> offsets,
+                                Span<float> weights) {
+  if (weights.empty()) {
+    return;
+  }
+
+  // Sparse columns can have very different totals. A single scale could round all
+  // weights in a light column to zero.
+  auto stream = ctx->CUDACtx()->Stream();
+  auto n_keys = offsets.size() - 1;
+  dh::CachingDeviceUVector<double> totals(n_keys);
+  SegmentedSum(stream, weights.data(), totals.data(), n_keys, offsets.data(), offsets.data() + 1);
+  dh::CachingDeviceUVector<FloatQuantiser> quantisers(n_keys);
+  auto d_quant = quantisers.data();
+  auto d_totals = totals.data();
+  dh::LaunchN(n_keys, stream, [=] __device__(std::size_t k) {
+    d_quant[k] = FloatQuantiser{d_totals[k], offsets[k + 1] - offsets[k]};
+  });
+
+  // Convert on read and write so the fixed-point sums need no separate weight buffer.
+  auto in = dh::MakeIndexTransformIter([=] XGBOOST_DEVICE(std::size_t i) {
+    auto w = weights[i];
+    // Keep positive weights below the column's resolution visible to rank queries.
+    return PreservePositiveMass(w, d_quant[keys[i]].ToFixedPoint(w));
+  });
+  auto out = dh::make_tabulate_output_iterator(WriteWeight<KeyIt>{keys, d_quant, weights});
+  thrust::inclusive_scan_by_key(ctx->CUDACtx()->CTP(), keys, keys + weights.size(), in, out);
+}
+
+void SortByWeight(Context const* ctx, Span<std::size_t const> columns_ptr,
+                  dh::device_vector<float>* weights, dh::device_vector<Entry>* sorted_entries) {
+  CHECK_EQ(weights->size(), sorted_entries->size());
+  thrust::sort_by_key(ctx->CUDACtx()->TP(), sorted_entries->begin(), sorted_entries->end(),
+                      weights->begin(), detail::EntryCompareOp());
+
+  auto columns = dh::MakeTransformIterator<bst_feature_t>(
+      sorted_entries->data().get(), [] XGBOOST_DEVICE(Entry const& e) { return e.index; });
+  QuantisedInclusiveSumByKey(ctx, columns, columns_ptr, dh::ToSpan(*weights));
 }
 
 void RemoveDuplicatedCategories(Context const* ctx, MetaInfo const& info,
@@ -132,6 +179,16 @@ void ProcessWeightedBatch(Context const* ctx, const SparsePage& page, MetaInfo c
     sorted_entries = dh::device_vector<Entry>(h_data.begin() + begin, h_data.begin() + end);
   }
 
+  dh::caching_device_vector<size_t> column_sizes_scan;
+  data::IsValidFunctor dummy_is_valid(std::numeric_limits<float>::quiet_NaN());
+  auto batch_it = dh::MakeTransformIterator<data::COOTuple>(
+      sorted_entries.data().get(), [] __device__(Entry const& e) -> data::COOTuple {
+        return {0, e.index, e.fvalue};  // row_idx is not needed for scanning column size.
+      });
+  detail::GetColumnSizesScan(ctx->CUDACtx(), ctx->Device(), info.num_col_,
+                             IterSpan{batch_it, sorted_entries.size()}, dummy_is_valid,
+                             &column_sizes_scan);
+
   bst_idx_t base_rowid = page.base_rowid;
 
   dh::device_vector<float> entry_weight;
@@ -149,21 +206,12 @@ void ProcessWeightedBatch(Context const* ctx, const SparsePage& page, MetaInfo c
                          std::size_t ridx = dh::SegmentId(row_ptrs, element_idx);
                          d_temp_weight[idx] = sample_weight[ridx + base_rowid];
                        });
-    detail::SortByWeight(ctx, &entry_weight, &sorted_entries);
+    detail::SortByWeight(ctx, dh::ToSpan(column_sizes_scan), &entry_weight, &sorted_entries);
   } else {
     thrust::sort(cuctx->TP(), sorted_entries.begin(), sorted_entries.end(),
                  detail::EntryCompareOp());
   }
 
-  dh::caching_device_vector<size_t> column_sizes_scan;
-  data::IsValidFunctor dummy_is_valid(std::numeric_limits<float>::quiet_NaN());
-  auto batch_it = dh::MakeTransformIterator<data::COOTuple>(
-      sorted_entries.data().get(), [] __device__(Entry const& e) -> data::COOTuple {
-        return {0, e.index, e.fvalue};  // row_idx is not needed for scaning column size.
-      });
-  detail::GetColumnSizesScan(ctx->CUDACtx(), ctx->Device(), info.num_col_,
-                             IterSpan{batch_it, sorted_entries.size()}, dummy_is_valid,
-                             &column_sizes_scan);
   if (sketch_container->HasCategorical()) {
     auto p_weight = entry_weight.empty() ? nullptr : &entry_weight;
     detail::RemoveDuplicatedCategories(ctx, info, &sorted_entries, p_weight, &column_sizes_scan);
@@ -205,7 +253,10 @@ void ProcessWeightedBatch(Context const* ctx, const SparsePage& page, MetaInfo c
     }
   }
 
-  // sketch with hessian as weight
+  // Custom objectives can supply negative Hessians. Clip them before computing
+  // sketch weights so the fixed-point scale bounds every prefix sum.
+  auto clipped = dh::MakeTransformIterator<float>(
+      hessian.data(), [] XGBOOST_DEVICE(float h) { return std::max(h, 0.0f); });
   p_out_weight->Resize(info.num_row_);
   auto d_weight_out = p_out_weight->DeviceSpan();
   if (!info.weights_.Empty()) {
@@ -220,7 +271,7 @@ void ProcessWeightedBatch(Context const* ctx, const SparsePage& page, MetaInfo c
           << "Weight size should equal to number of groups.";
       thrust::for_each_n(cuctx->CTP(), dh::make_counting_iterator(0ul), hessian.size(),
                          [=] XGBOOST_DEVICE(std::size_t i) {
-                           d_weight_out[i] = d_weight[dh::SegmentId(d_group_ptr, i)] * hessian(i);
+                           d_weight_out[i] = d_weight[dh::SegmentId(d_group_ptr, i)] * clipped[i];
                          });
     } else {
       CHECK_EQ(hessian.size(), info.num_row_);
@@ -228,13 +279,11 @@ void ProcessWeightedBatch(Context const* ctx, const SparsePage& page, MetaInfo c
       CHECK_EQ(hessian.size(), d_weight_out.size());
       thrust::for_each_n(
           cuctx->CTP(), dh::make_counting_iterator(0ul), hessian.size(),
-          [=] XGBOOST_DEVICE(std::size_t i) { d_weight_out[i] = d_weight[i] * hessian(i); });
+          [=] XGBOOST_DEVICE(std::size_t i) { d_weight_out[i] = d_weight[i] * clipped[i]; });
     }
   } else {
-    // copy hessian as weight
     CHECK_EQ(d_weight_out.size(), hessian.size());
-    dh::safe_cuda(cudaMemcpyAsync(d_weight_out.data(), hessian.data(), hessian.size_bytes(),
-                                  cudaMemcpyDefault));
+    thrust::copy_n(cuctx->CTP(), clipped, hessian.size(), d_weight_out.data());
   }
   return d_weight_out;
 }

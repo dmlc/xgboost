@@ -6,7 +6,9 @@
 #ifndef XGBOOST_OBJECTIVE_SQUARED_LOG_OBJ_H_
 #define XGBOOST_OBJECTIVE_SQUARED_LOG_OBJ_H_
 
-#include <cmath>  // for fmaxf, log1p, pow
+#include <algorithm>  // for clamp
+#include <cmath>      // for expm1, fmaxf, log1p, nextafter, pow
+#include <limits>     // for numeric_limits
 
 #include "elementwise_objective.h"  // for elementwise kernels
 #include "xgboost/base.h"           // for GradientPair
@@ -26,7 +28,6 @@ struct SquaredLogError {
   static char const* LabelErrorMsg() {
     return "label must be greater than -1 for rmsle so that log(label + 1) can be valid.";
   }
-  static char const* Name() { return "reg:squaredlogerror"; }
 };
 
 struct SquaredLogGradient {
@@ -37,17 +38,32 @@ struct SquaredLogGradient {
   }
 };
 
+struct SquaredLog1pGradient {
+  XGBOOST_DEVICE GradientPair operator()(float predt, float label, float weight) const {
+    return {(predt - std::log1p(label)) * weight, weight};
+  }
+};
+
 struct SquaredLogLabelCheck {
   XGBOOST_DEVICE bool operator()(float value) const { return SquaredLogError::CheckLabel(value); }
 };
 
-struct SquaredLogLabelTransform {
+struct SquaredLog1pTransform {
   XGBOOST_DEVICE float operator()(float value) const { return std::log1p(value); }
 };
 
-using SquaredLogLabelTransformKernel = elementwise::TransformKernel<SquaredLogLabelTransform>;
+struct SquaredLog1pPredTransform {
+  XGBOOST_DEVICE float operator()(float margin) const {
+    // expm1 can round to -1 or overflow, both of which invalidate RMSLE.
+    return std::clamp(std::expm1(margin), std::nextafter(-1.0f, 0.0f),
+                      std::numeric_limits<float>::max());
+  }
+};
 
+using SquaredLog1pTransformKernel = elementwise::TransformKernel<SquaredLog1pTransform>;
+using SquaredLog1pPredTransformKernel = elementwise::TransformKernel<SquaredLog1pPredTransform>;
 using SquaredLogGradientKernel = elementwise::GradientKernel<SquaredLogGradient>;
+using SquaredLog1pGradientKernel = elementwise::GradientKernel<SquaredLog1pGradient>;
 using SquaredLogValidationKernel = elementwise::ValidationKernel<SquaredLogLabelCheck>;
 }  // namespace xgboost::obj
 

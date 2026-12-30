@@ -32,14 +32,14 @@ jobs:
           submodules: 'true'
 
       - name: Setup Python
-        uses: actions/setup-python@v7.0.0
+        uses: actions/setup-python@v7.1.0
         with:
           python-version: '3.12'
 
       - name: Install build dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install wheel setuptools awscli packaging
+          python -m pip install wheel awscli packaging
 
       - uses: dmlc/xgboost-devops/actions/msvc-dev-env@main
       - uses: dmlc/xgboost-devops/actions/sccache@main
@@ -62,7 +62,7 @@ jobs:
           python -m wheel tags --python-tag py3 --abi-tag none --platform win_arm64 --remove $wheelFile
 
       - name: Upload Python wheel xgboost as workflow artifact
-        uses: actions/upload-artifact@v7.0.1
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: python-wheel-win-arm64-xgboost
           path: python-package/wheelhouse/xgboost-*.whl
@@ -114,7 +114,7 @@ jobs:
       - uses: actions/checkout@v7.0.1
 
       - name: Setup Python
-        uses: actions/setup-python@v7.0.0
+        uses: actions/setup-python@v7.1.0
         with:
           python-version: '3.12'
 
@@ -122,7 +122,7 @@ jobs:
         run: python -m pip install hypothesis pytest scikit-learn pandas
 
       - name: Download Python wheel
-        uses: actions/download-artifact@v8.0.1
+        uses: actions/download-artifact@v8.0.2
         with:
           name: python-wheel-win-arm64-xgboost
           path: wheelhouse

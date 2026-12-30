@@ -8,18 +8,19 @@
 #include <cstddef>     // for size_t
 #include <functional>  // for function
 #include <queue>       // for priority_queue
+#include <utility>     // for move
 #include <vector>      // for vector
 
 #include "./param.h"  // for TrainParam
 
 namespace xgboost::tree {
 template <typename ExpandEntryT>
-bool DepthWise(const ExpandEntryT& lhs, const ExpandEntryT& rhs) {
+bool DepthWise(ExpandEntryT const& lhs, ExpandEntryT const& rhs) {
   return lhs.GetNodeId() > rhs.GetNodeId();  // favor small depth
 }
 
 template <typename ExpandEntryT>
-bool LossGuide(const ExpandEntryT& lhs, const ExpandEntryT& rhs) {
+bool LossGuide(ExpandEntryT const& lhs, ExpandEntryT const& rhs) {
   if (lhs.GetLossChange() == rhs.GetLossChange()) {
     return lhs.GetNodeId() > rhs.GetNodeId();  // favor small timestamp
   } else {
@@ -31,7 +32,7 @@ template <typename ExpandEntryT>
 [[nodiscard]] bool IsValidExpandEntry(ExpandEntryT const& entry, TrainParam const& param,
                                       bst_node_t num_leaves) {
   auto loss_chg = entry.GetLossChange();
-  if (loss_chg <= kRtEps) {
+  if (!(loss_chg > 0.0f)) {  // Use !(a > b) to handle NaN and whatnot.
     return false;
   }
   if (loss_chg < param.min_split_loss) {
@@ -49,22 +50,35 @@ template <typename ExpandEntryT>
 // Drives execution of tree building on device
 template <typename ExpandEntryT>
 class Driver {
-  using ExpandQueue = std::priority_queue<ExpandEntryT, std::vector<ExpandEntryT>,
-                                          std::function<bool(ExpandEntryT, ExpandEntryT)>>;
+  using ExpandQueue =
+      std::priority_queue<ExpandEntryT, std::vector<ExpandEntryT>,
+                          std::function<bool(ExpandEntryT const&, ExpandEntryT const&)>>;
 
  public:
-  explicit Driver(TrainParam param, std::size_t max_node_batch_size = 256)
+  struct Batch {
+    std::vector<ExpandEntryT> accepted;
+    std::vector<ExpandEntryT> evaluate;
+  };
+
+  Driver(TrainParam param, std::size_t n_split_targets, std::size_t n_targets,
+         std::size_t max_node_batch_size = 256)
       : param_(param),
+        // Entries store summed Hessians. Each grandchild must meet min_child_weight on average.
+        min_child_hess_{2.0 * param.min_child_weight * n_split_targets},
         max_node_batch_size_(max_node_batch_size),
         queue_(param.grow_policy == TrainParam::kDepthWise ? DepthWise<ExpandEntryT>
                                                            : LossGuide<ExpandEntryT>) {
     CHECK_GT(max_node_batch_size, 0);
+    CHECK_GT(n_split_targets, 0);
+    CHECK_GE(n_targets, n_split_targets);
+    // Projected gains sum over the split targets, so scale their threshold by the same ratio.
+    param_.min_split_loss *= static_cast<float>(n_split_targets) / n_targets;
   }
   template <typename EntryIterT>
   void Push(EntryIterT begin, EntryIterT end) {
     for (auto it = begin; it != end; ++it) {
       const ExpandEntryT& e = *it;
-      if (e.GetLossChange() > kRtEps) {
+      if (e.GetLossChange() > 0.0f) {
         queue_.push(e);
       }
     }
@@ -76,56 +90,58 @@ class Driver {
 
   bool IsEmpty() { return queue_.empty(); }
 
-  // Can a child of this entry still be expanded?
-  // can be used to avoid extra work
-  bool IsChildValid(ExpandEntryT const& parent_entry) {
-    if (param_.max_depth > 0 && parent_entry.depth + 1 >= param_.max_depth) return false;
-    if (param_.max_leaves > 0 && num_leaves_ >= param_.max_leaves) return false;
-    return true;
-  }
-
-  // Return the set of nodes to be expanded
-  // This set has no dependencies between entries so they may be expanded in
-  // parallel or asynchronously
-  std::vector<ExpandEntryT> Pop() {
-    if (queue_.empty()) return {};
-    // Return a single entry for loss guided mode
-    if (param_.grow_policy == TrainParam::kLossGuide) {
-      ExpandEntryT e = queue_.top();
+  /**
+   * @brief Pop one candidate for lossguide or a batch at the same depth for depthwise growth.
+   * @return A batch with two lists in selection order:
+   *   - `accepted` contains the splits to apply to the tree.
+   *   - `evaluate` contains the parents from `accepted` whose children should be evaluated
+   *     for further splitting. Both siblings are processed together for histogram subtraction.
+   *
+   * Child eligibility uses the leaf count after accepting the whole batch. A batch that fills
+   * the leaf budget can therefore have accepted splits and an empty evaluation list.
+   */
+  Batch Pop() {
+    Batch batch;
+    auto pop_one = [&] {
+      auto entry = queue_.top();
       queue_.pop();
-
-      if (IsValidExpandEntry(e, param_, num_leaves_)) {
-        num_leaves_++;
-        return {e};
-      } else {
-        return {};
+      if (IsValidExpandEntry(entry, param_, num_leaves_)) {
+        ++num_leaves_;
+        batch.accepted.push_back(std::move(entry));
+      }
+    };
+    if (param_.grow_policy == TrainParam::kLossGuide) {
+      if (!queue_.empty()) {
+        pop_one();
+      }
+    } else {
+      while (!queue_.empty() && batch.accepted.empty()) {
+        auto depth = queue_.top().depth;
+        do {
+          pop_one();
+        } while (!queue_.empty() && queue_.top().depth == depth &&
+                 batch.accepted.size() < max_node_batch_size_);
       }
     }
-    // Return nodes on same level for depth wise
-    while (!queue_.empty()) {
-      std::vector<ExpandEntryT> result;
-      ExpandEntryT e = queue_.top();
-      int level = e.depth;
-      while (e.depth == level && !queue_.empty() && result.size() < max_node_batch_size_) {
-        queue_.pop();
-        if (IsValidExpandEntry(e, param_, num_leaves_)) {
-          num_leaves_++;
-          result.emplace_back(e);
-        }
 
-        if (!queue_.empty()) {
-          e = queue_.top();
-        }
-      }
-      if (!result.empty()) {
-        return result;
+    for (auto const& entry : batch.accepted) {
+      if (this->IsChildValid(entry)) {
+        batch.evaluate.push_back(entry);
       }
     }
-    return {};
+    return batch;
   }
 
  private:
+  bool IsChildValid(ExpandEntryT const& parent) const {
+    if (param_.max_depth > 0 && parent.depth + 1 >= param_.max_depth) return false;
+    if (param_.max_leaves > 0 && num_leaves_ >= param_.max_leaves) return false;
+    auto [left, right] = parent.ChildHessians();
+    return left >= min_child_hess_ || right >= min_child_hess_;
+  }
+
   TrainParam param_;
+  double min_child_hess_;
   bst_node_t num_leaves_ = 1;
   std::size_t max_node_batch_size_;
   ExpandQueue queue_;

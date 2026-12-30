@@ -7,25 +7,28 @@ from typing import Any, Callable, Dict
 
 import numpy as np
 import pytest
-from hypothesis import given, note, settings, strategies
+from hypothesis import given, settings, strategies
 
 import xgboost as xgb
 from xgboost import testing as tm
 from xgboost.testing.multi_target import (
     all_reg_objectives,
     check_categorical_mixed,
+    check_tree_method,
     run_absolute_error,
     run_column_sampling,
+    run_deterministic,
     run_eta,
     run_expectile_loss,
     run_feature_importance_strategy_compare,
     run_gradient_based_sampling_accuracy,
     run_grow_policy,
     run_mixed_strategy,
+    run_multi_projection_ratio_gamma,
+    run_multi_projection_ratio_leaves,
     run_multiclass,
     run_multilabel,
     run_quantile_loss,
-    run_reduced_grad,
     run_subsample,
     run_with_iter,
 )
@@ -35,7 +38,7 @@ from xgboost.testing.params import (
     hist_multi_parameter_strategy,
     hist_parameter_strategy,
 )
-from xgboost.testing.updater import check_quantile_loss_rf, train_result
+from xgboost.testing.updater import check_quantile_loss_rf
 from xgboost.testing.utils import Device
 
 
@@ -89,8 +92,17 @@ def test_shap_multi_output_tree() -> None:
     )
 
 
-@pytest.mark.parametrize("multi_strategy", ["multi_output_tree", "one_output_per_tree"])
-def test_normal_distribution(multi_strategy: str) -> None:
+@pytest.mark.parametrize(
+    "multi_strategy,multi_projection_ratio",
+    [
+        ("multi_output_tree", 1.0),
+        ("multi_output_tree", 0.5),
+        ("one_output_per_tree", 1.0),
+    ],
+)
+def test_normal_distribution(
+    multi_strategy: str, multi_projection_ratio: float
+) -> None:
     rng = np.random.default_rng(20260909)
     X = rng.normal(size=(256, 4)).astype(np.float32)
     expected_mean = X[:, 0] - 0.5 * X[:, 1]
@@ -107,6 +119,7 @@ def test_normal_distribution(multi_strategy: str) -> None:
             "objective": "reg:normal",
             "tree_method": "hist",
             "multi_strategy": multi_strategy,
+            "multi_projection_ratio": multi_projection_ratio,
             "eta": 0.1,
             "max_depth": 2,
             "min_child_weight": 0,
@@ -208,12 +221,8 @@ class TestTreeMethodMulti:
     )
     @settings(deadline=None, print_blob=True)
     def test_exact(self, param: dict, num_rounds: int, dataset: tm.TestDataset) -> None:
-        if dataset.name.endswith("-l1"):
-            return
         param["tree_method"] = "exact"
-        param = dataset.set_params(param)
-        result = train_result(param, dataset.get_dmat(), num_rounds)
-        assert tm.non_increasing(result["train"][dataset.metric])
+        check_tree_method(param, num_rounds, dataset)
 
     @given(
         exact_parameter_strategy,
@@ -232,12 +241,9 @@ class TestTreeMethodMulti:
         dataset: tm.TestDataset,
     ) -> None:
         param["tree_method"] = "approx"
-        param = dataset.set_params(param)
         param.update(hist_param)
         param.update(cache_param)
-        result = train_result(param, dataset.get_dmat(), num_rounds)
-        note(str(result))
-        assert tm.non_increasing(result["train"][dataset.metric])
+        check_tree_method(param, num_rounds, dataset)
 
     @given(
         exact_parameter_strategy,
@@ -255,15 +261,10 @@ class TestTreeMethodMulti:
         num_rounds: int,
         dataset: tm.TestDataset,
     ) -> None:
-        if dataset.name.endswith("-l1"):
-            return
         param["tree_method"] = "hist"
-        param = dataset.set_params(param)
         param.update(hist_param)
         param.update(cache_param)
-        result = train_result(param, dataset.get_dmat(), num_rounds)
-        note(str(result))
-        assert tm.non_increasing(result["train"][dataset.metric])
+        check_tree_method(param, num_rounds, dataset)
 
 
 def test_multiclass() -> None:
@@ -287,8 +288,63 @@ def test_absolute_error() -> None:
     run_absolute_error("cpu")
 
 
-def test_reduced_grad() -> None:
-    run_reduced_grad("cpu")
+@pytest.mark.parametrize(
+    "ratio,custom",
+    [
+        (1 / 6, False),
+        (0.5, False),
+        (0.5, True),
+        (np.nextafter(np.float32(1), np.float32(0)), False),
+    ],
+)
+def test_multi_projection_ratio_leaves(ratio: float, custom: bool) -> None:
+    run_multi_projection_ratio_leaves("cpu", ratio, custom)
+
+
+@pytest.mark.parametrize("sampling_method", ["uniform", "gradient_based"])
+@pytest.mark.parametrize("model_format", ["raw", "booster", "pickle"])
+def test_deterministic(sampling_method: str, model_format: str) -> None:
+    run_deterministic("cpu", sampling_method, model_format)
+
+
+# Cover bypass, minimum dimension, and rounding across both driver policies.
+@pytest.mark.parametrize(
+    "ratio,grow_policy",
+    [(1.0, "depthwise"), (0.2, "depthwise"), (0.5, "lossguide"), (1.0, "lossguide")],
+)
+def test_multi_projection_ratio_gamma(ratio: float, grow_policy: str) -> None:
+    run_multi_projection_ratio_gamma("cpu", ratio, grow_policy)
+
+
+def test_multi_projection_ratio_validation() -> None:
+    data = xgb.DMatrix(np.arange(32).reshape(8, 4), np.zeros((8, 2)))
+    params = {
+        "tree_method": "hist",
+        "multi_strategy": "multi_output_tree",
+        "multi_projection_ratio": 0.5,
+    }
+    with pytest.raises(ValueError, match="requires multi_strategy"):
+        xgb.train(
+            {**params, "multi_strategy": "one_output_per_tree"}, data, num_boost_round=1
+        )
+    with pytest.raises(ValueError, match="Monotonic constraints"):
+        xgb.train(
+            {**params, "monotone_constraints": "(1,0,0,0)"}, data, num_boost_round=1
+        )
+    for ratio in [-0.1, 0.0, np.nextafter(np.float32(0.5), np.float32(0)), 1.1]:
+        with pytest.raises(ValueError, match="multi_projection_ratio"):
+            xgb.train(
+                {**params, "multi_projection_ratio": ratio}, data, num_boost_round=1
+            )
+
+    # Custom objectives must return full derivatives; projection is handled natively.
+    with pytest.raises(ValueError, match="The number of columns in gradient"):
+        xgb.train(
+            params,
+            data,
+            num_boost_round=1,
+            obj=lambda pred, dtrain: (pred[:, :1], np.ones_like(pred[:, :1])),
+        )
 
 
 def test_with_iter() -> None:

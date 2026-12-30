@@ -6,6 +6,7 @@
  */
 
 #include <assert.h>
+#include <inttypes.h>
 #include <stddef.h>
 #include <stdint.h> /* uint32_t,uint64_t */
 #include <stdio.h>
@@ -23,18 +24,18 @@
   }
 
 /* Make Json encoded array interface. */
-static void MakeArrayInterface(size_t data, size_t n, char const* typestr, size_t length,
+static void MakeArrayInterface(uintptr_t data, size_t n, char const* typestr, size_t length,
                                char* out) {
   static char const kTemplate[] =
-      "{\"data\": [%lu, true], \"shape\": [%lu, %lu], \"typestr\": \"%s\", \"version\": 3}";
+      "{\"data\": [%" PRIuPTR ", true], \"shape\": [%zu, 1], \"typestr\": \"%s\", \"version\": 3}";
   memset(out, '\0', length);
-  sprintf(out, kTemplate, data, n, 1ul, typestr);
+  snprintf(out, length, kTemplate, data, n, typestr);
 }
 /* Make Json encoded DMatrix configuration. */
 static void MakeConfig(int n_threads, size_t length, char* out) {
   static char const kTemplate[] = "{\"missing\": NaN, \"nthread\": %d}";
   memset(out, '\0', length);
-  sprintf(out, kTemplate, n_threads);
+  snprintf(out, length, kTemplate, n_threads);
 }
 /* Make Json encoded DMatrix URI configuration. */
 static void MakeDMatrixConfig(char const* uri, int silent, size_t length, char* out) {
@@ -85,7 +86,7 @@ int main() {
 
   bst_ulong num_feature = 0;
   safe_xgboost(XGBoosterGetNumFeature(booster, &num_feature));
-  printf("num_feature: %lu\n", (unsigned long)(num_feature));
+  printf("num_feature: %" PRIu64 "\n", num_feature);
 
   // predict
   bst_ulong out_len = 0;
@@ -99,7 +100,7 @@ int main() {
   uint64_t const* out_shape;
   /* Dimension of output prediction */
   uint64_t out_dim;
-  /* Pointer to a thread local contigious array, assigned in prediction function. */
+  /* Pointer to a thread local contiguous array, assigned in prediction function. */
   float const* out_result = NULL;
   safe_xgboost(
       XGBoosterPredictFromDMatrix(booster, dtest, config, &out_shape, &out_dim, &out_result));
@@ -153,12 +154,13 @@ int main() {
 
     DMatrixHandle dmat;
     char j_indptr[128];
-    MakeArrayInterface((size_t)indptr, 2ul, "<u8", sizeof(j_indptr), j_indptr);
+    MakeArrayInterface((uintptr_t)indptr, 2ul, "<u8", sizeof(j_indptr), j_indptr);
     char j_indices[128];
-    MakeArrayInterface((size_t)indices, sizeof(indices) / sizeof(uint32_t), "<u4",
+    MakeArrayInterface((uintptr_t)indices, sizeof(indices) / sizeof(uint32_t), "<u4",
                        sizeof(j_indices), j_indices);
     char j_data[128];
-    MakeArrayInterface((size_t)data, sizeof(data) / sizeof(float), "<f4", sizeof(j_data), j_data);
+    MakeArrayInterface((uintptr_t)data, sizeof(data) / sizeof(float), "<f4", sizeof(j_data),
+                       j_data);
 
     char j_config[64];
     MakeConfig(0, sizeof(j_config), j_config);
@@ -193,12 +195,13 @@ int main() {
                           1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0};
 
     char j_indptr[128];
-    MakeArrayInterface((size_t)indptr, 128ul, "<u8", sizeof(j_indptr), j_indptr);
+    MakeArrayInterface((uintptr_t)indptr, 128ul, "<u8", sizeof(j_indptr), j_indptr);
     char j_indices[128];
-    MakeArrayInterface((size_t)indices, sizeof(indices) / sizeof(unsigned), "<u4",
+    MakeArrayInterface((uintptr_t)indices, sizeof(indices) / sizeof(unsigned), "<u4",
                        sizeof(j_indices), j_indices);
     char j_data[128];
-    MakeArrayInterface((size_t)data, sizeof(data) / sizeof(float), "<f4", sizeof(j_data), j_data);
+    MakeArrayInterface((uintptr_t)data, sizeof(data) / sizeof(float), "<f4", sizeof(j_data),
+                       j_data);
 
     char j_config[64];
     MakeConfig(0, sizeof(j_config), j_config);

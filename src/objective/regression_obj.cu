@@ -9,13 +9,10 @@
 #include <algorithm>  // for all_of
 #include <cmath>
 #include <cstdint>  // for int32_t
-#include <memory>   // for unique_ptr
 #include <vector>   // for vector
 
 #include "../common/common.h"
 #include "../common/linalg_op.h"  // for ElementWiseKernel
-#include "../common/math.h"       // for CloseTo
-#include "../common/threading_utils.h"
 #include "../common/transform.h"
 #include "../common/utils.h"  // for NoOp
 #include "xgboost/base.h"
@@ -26,7 +23,6 @@
 #include "xgboost/linalg.h"
 #include "xgboost/logging.h"
 #include "xgboost/objective.h"  // ObjFunction
-#include "xgboost/parameter.h"
 #include "xgboost/span.h"
 
 #if defined(XGBOOST_USE_CUDA)
@@ -77,7 +73,7 @@ class CoxRegression : public ObjFunction {
   [[nodiscard]] ObjInfo Task() const override { return ObjInfo::kRegression; }
   void InitEstimation(MetaInfo const& info, linalg::Vector<float>* base_score) const override {
     *base_score = linalg::Zeros<float>(this->ctx_, this->Targets(info));
-    this->PredTransform(base_score->Data());
+    this->PredTransform(base_score->Data(), {1, base_score->Size()});
   }
 
   void GetGradient(const HostDeviceVector<bst_float>& preds, const MetaInfo& info, int,
@@ -141,16 +137,20 @@ class CoxRegression : public ObjFunction {
       last_exp_p = exp_p;
     }
   }
-  void PredTransform(HostDeviceVector<bst_float>* io_preds) const override {
+  std::vector<bst_ulong> PredTransform(HostDeviceVector<bst_float>* io_preds,
+                                       std::vector<bst_ulong> shape) const override {
     common::Transform<>::Init(
         [] XGBOOST_DEVICE(size_t i, common::Span<bst_float> preds) { preds[i] = expf(preds[i]); },
         common::Range{0, static_cast<int64_t>(io_preds->Size())}, this->ctx_->Threads(),
         io_preds->Device())
         .Eval(io_preds);
+    return shape;
   }
-  void EvalTransform(HostDeviceVector<bst_float>* io_preds) override { PredTransform(io_preds); }
   void ProbToMargin(linalg::Vector<float>* base_score) const override {
-    ProbToMarginImpl(this->ctx_, base_score, [] XGBOOST_DEVICE(float v) { return std::log(v); });
+    // A zero or negative intercept would give an infinite or NaN margin, and NaN
+    // gradients. Bound it away from zero.
+    ProbToMarginImpl(this->ctx_, base_score,
+                     [] XGBOOST_DEVICE(float v) { return std::log(common::Max(v, kRtEps)); });
   }
   [[nodiscard]] const char* DefaultEvalMetric() const override { return "cox-nloglik"; }
 

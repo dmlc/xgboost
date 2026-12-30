@@ -15,6 +15,7 @@
 #include "param.h"
 #include "sample_position.h"  // for SamplePosition
 #include "split_evaluator.h"
+#include "split_gain.h"        // for ThresholdLossChange
 #include "tree_view.h"         // for ScalarTreeView
 #include "xgboost/gradient.h"  // for GradientContainer
 #include "xgboost/json.h"
@@ -113,9 +114,9 @@ class ColMaker : public TreeUpdater {
     }
     this->LazyGetColumnDensity(dmat);
     // rescale learning rate according to size of trees
-    interaction_constraints_.Configure(*param, dmat->Info().num_row_);
+    interaction_constraints_.Configure(*param, dmat->Info().num_col_);
     // build tree
-    auto gpair = in_gpair->FullGradOnly();
+    auto gpair = in_gpair->Grad();
     CHECK_EQ(gpair->Shape(1), 1) << MTNotImplemented();
     for (std::size_t i = 0; i < trees.size(); ++i) {
       CHECK(ctx_);
@@ -286,11 +287,12 @@ class ColMaker : public TreeUpdater {
       }
       const MetaInfo &info = fmat.Info();
       // setup position
-      common::ParallelFor(info.num_row_, ctx_->Threads(), [&](auto ridx) {
-        int32_t const tid = omp_get_thread_num();
-        if (position_[ridx] < 0) return;
-        stemp_[tid][position_[ridx]].stats.Add(gpair[ridx]);
-      });
+      common::ParallelFor(info.num_row_, ctx_->Threads(),
+                          common::WithWorker([&](auto ridx, common::Worker worker) {
+                            int32_t const tid = worker.Id();
+                            if (position_[ridx] < 0) return;
+                            stemp_[tid][position_[ridx]].stats.Add(gpair[ridx]);
+                          }));
       // sum the per thread statistics together
       for (int nid : nodes) {
         GradStats stats;
@@ -477,10 +479,11 @@ class ColMaker : public TreeUpdater {
           std::max(static_cast<int>(num_features / this->ctx_->Threads() / 32), 1);
       auto page = batch.GetView();
       common::ParallelFor(
-          num_features, ctx_->Threads(), common::Sched::Dyn(batch_size), [&](auto i) {
+          num_features, ctx_->Threads(), common::Sched::Dyn(batch_size),
+          common::WithWorker([&](auto i, common::Worker worker) {
             auto evaluator = tree_evaluator_.GetEvaluator();
             bst_feature_t const fid = feat_set[i];
-            int32_t const tid = omp_get_thread_num();
+            int32_t const tid = worker.Id();
             auto c = page[fid];
             const bool ind = c.size() != 0 && c[0].fvalue == c[c.size() - 1].fvalue;
             if (colmaker_train_param_.NeedForwardSearch(column_densities_[fid], ind)) {
@@ -491,7 +494,7 @@ class ColMaker : public TreeUpdater {
               this->EnumerateSplit(c.data() + c.size() - 1, c.data() - 1, -1, fid, gpair,
                                    stemp_[tid], evaluator);
             }
-          });
+          }));
     }
 
     // find splits at current level, do split per level
@@ -509,7 +512,7 @@ class ColMaker : public TreeUpdater {
       for (int nid : qexpand) {
         NodeEntry const &e = snode_[nid];
         // now we know the solution in snode[nid], set split
-        if (e.best.loss_chg > kRtEps) {
+        if (ThresholdLossChange(e.best.loss_chg, e.root_gain) > 0.0f) {
           float left_weight = evaluator.CalcWeight(nid, param_, e.best.left_sum);
           float right_weight = evaluator.CalcWeight(nid, param_, e.best.right_sum);
           p_tree->Expand(

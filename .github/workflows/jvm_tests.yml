@@ -76,6 +76,10 @@ jobs:
         with:
           submodules: "true"
       - uses: dmlc/xgboost-devops/actions/sccache@main
+        with:
+          # Main seeds both CUDA configurations; PRs avoid uploading duplicate snapshots.
+          cache-key-prefix: ${{ github.job }}-cuda
+          restore-only: ${{ github.ref != 'refs/heads/master' }}
       - name: Build libxgboost4j.so with CUDA
         run: bash ops/pipeline/build-jvm-gpu.sh
       - run: sccache --show-stats
@@ -95,7 +99,7 @@ jobs:
         include:
           - description: "MacOS (Apple Silicon)"
             libname: libxgboost4j_m1.dylib
-            runner: macos-14
+            runner: macos-15
           - description: "MacOS (Intel)"
             libname: libxgboost4j_intel.dylib
             runner: macos-15-intel
@@ -187,13 +191,7 @@ jobs:
           path: ~/.m2
           key: ${{ runner.os }}-m2-${{ hashFiles('/jvm-packages/pom.xml') }}
           restore-keys: ${{ runner.os }}-m2-${{ hashFiles('/jvm-packages/pom.xml') }}
-      - name: Test XGBoost4J (Core) on macos
-        if: matrix.os == 'macos-15-intel'
-        run: |
-          cd jvm-packages
-          mvn test -B -pl :xgboost4j_2.12 -Duse.openmp=OFF
-      - name: Test XGBoost4J (Core) on windows
-        if: matrix.os == 'windows-latest'
+      - name: Test XGBoost4J (Core)
         run: |
           cd jvm-packages
           mvn test -B -pl :xgboost4j_2.12
@@ -246,7 +244,10 @@ jobs:
         run: bash ops/pipeline/build-test-jvm-packages.sh
 
   deploy-jvm-packages:
-    name: Deploy JVM packages to S3 (${{ matrix.variant.name }}, Scala ${{ matrix.scala_version }})
+    # Skip runner and container setup on PRs; only branch builds publish packages.
+    if: github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/release_')
+    # Skipped PR jobs have no matrix values to interpolate into their display name.
+    name: Deploy JVM packages to S3
     needs: [ci-configure, build-jvm-gpu, build-test-jvm-packages-linux, test-jvm-packages-gpu]
     runs-on:
       - runs-on=${{ github.run_id }}
@@ -282,4 +283,3 @@ jobs:
           ls -lh lib/libxgboost4j.so
       - name: Deploy JVM packages to S3
         run: bash ops/pipeline/deploy-jvm-packages.sh ${{ matrix.variant.name }} ${{ matrix.scala_version }}
-        if: github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/release_')

@@ -1,12 +1,11 @@
 """Tests for the CUDA implementation of multi-target."""
 
 # pylint: disable=too-many-positional-arguments,missing-function-docstring
-import sys
 from typing import Any, Callable, Dict, Optional
 
 import numpy as np
 import pytest
-from hypothesis import given, note, settings, strategies
+from hypothesis import given, settings, strategies
 
 import xgboost as xgb
 from xgboost import build_info, config_context
@@ -14,6 +13,7 @@ from xgboost import testing as tm
 from xgboost.testing.multi_target import (
     all_reg_objectives,
     check_categorical_mixed,
+    check_tree_method,
     run_absolute_error,
     run_column_sampling,
     run_deterministic,
@@ -23,15 +23,16 @@ from xgboost.testing.multi_target import (
     run_gradient_based_sampling_accuracy,
     run_grow_policy,
     run_mixed_strategy,
+    run_multi_projection_ratio_gamma,
+    run_multi_projection_ratio_leaves,
     run_multiclass,
     run_multilabel,
     run_quantile_loss,
-    run_reduced_grad,
     run_subsample,
     run_with_iter,
 )
 from xgboost.testing.params import hist_parameter_strategy
-from xgboost.testing.updater import check_quantile_loss_rf, train_result
+from xgboost.testing.updater import check_quantile_loss_rf
 from xgboost.testing.utils import Device
 
 
@@ -109,8 +110,32 @@ def test_absolute_error() -> None:
     run_absolute_error("cuda")
 
 
-def test_reduced_grad() -> None:
-    run_reduced_grad("cuda")
+@pytest.mark.parametrize(
+    "ratio,custom",
+    [
+        (1 / 6, False),
+        (0.5, False),
+        (0.5, True),
+        (np.nextafter(np.float32(1), np.float32(0)), False),
+    ],
+)
+def test_multi_projection_ratio_leaves(ratio: float, custom: bool) -> None:
+    run_multi_projection_ratio_leaves("cuda", ratio, custom)
+
+
+@pytest.mark.parametrize("sampling_method", ["uniform", "gradient_based"])
+@pytest.mark.parametrize("model_format", ["raw", "booster", "pickle"])
+def test_deterministic(sampling_method: str, model_format: str) -> None:
+    run_deterministic("cuda", sampling_method, model_format)
+
+
+# Cover bypass, minimum dimension, and rounding across both driver policies.
+@pytest.mark.parametrize(
+    "ratio,grow_policy",
+    [(1.0, "depthwise"), (0.2, "depthwise"), (0.5, "lossguide"), (1.0, "lossguide")],
+)
+def test_multi_projection_ratio_gamma(ratio: float, grow_policy: str) -> None:
+    run_multi_projection_ratio_gamma("cuda", ratio, grow_policy)
 
 
 def test_with_iter() -> None:
@@ -124,10 +149,6 @@ def test_with_iter() -> None:
 
 def test_eta() -> None:
     run_eta("cuda")
-
-
-def test_deterministic() -> None:
-    run_deterministic("cuda")
 
 
 def test_column_sampling() -> None:
@@ -153,10 +174,7 @@ def test_feature_importance_strategy_compare() -> None:
 def test_hist(param: Dict[str, Any], num_rounds: int, dataset: tm.TestDataset) -> None:
     param["tree_method"] = "hist"
     param["device"] = "cuda"
-    param = dataset.set_params(param)
-    result = train_result(param, dataset.get_dmat(), num_rounds)
-    note(str(result))
-    assert tm.non_increasing(result["train"][dataset.metric])
+    check_tree_method(param, num_rounds, dataset)
 
 
 @pytest.mark.parametrize("obj_fn", all_reg_objectives())

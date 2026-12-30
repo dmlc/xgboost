@@ -3,6 +3,7 @@
 import copy
 import ctypes
 import json
+import struct
 import warnings
 from abc import ABC, abstractmethod
 from functools import cache as fcache
@@ -120,52 +121,53 @@ def cuda_array_interface(data: _CudaArrayLikeArg) -> bytes:
     return interface_str
 
 
+class _ArrayInterfaceProxy:
+    """Wrapper type for communicating with numpy and cupy."""
+
+    _interface: Optional[ArrayInf] = None
+
+    @property
+    def __array_interface__(self) -> Optional[ArrayInf]:
+        return self._interface
+
+    @__array_interface__.setter
+    def __array_interface__(self, interface: ArrayInf) -> None:
+        self._interface = copy.copy(interface)
+        # Convert some fields to tuple as required by numpy
+        self._interface["shape"] = tuple(self._interface["shape"])
+        self._interface["data"] = (
+            self._interface["data"][0],
+            self._interface["data"][1],
+        )
+        strides = self._interface.get("strides", None)
+        if strides is not None:
+            self._interface["strides"] = tuple(strides)
+
+    @property
+    def __cuda_array_interface__(self) -> Optional[ArrayInf]:
+        return self.__array_interface__
+
+    @__cuda_array_interface__.setter
+    def __cuda_array_interface__(self, interface: ArrayInf) -> None:
+        self.__array_interface__ = interface
+
+    @property
+    def shape(self) -> Tuple[int, ...]:
+        """Shape of the input array."""
+        aif = self.__array_interface__
+        assert aif is not None
+        return aif["shape"]
+
+    @property
+    def size(self) -> np.signedinteger:
+        """Total size of the input array."""
+        return np.prod(self.shape)
+
+
 def from_array_interface(interface: ArrayInf, zero_copy: bool = False) -> NumpyOrCupy:
     """Convert array interface to numpy or cupy array"""
 
-    class Array:
-        """Wrapper type for communicating with numpy and cupy."""
-
-        _interface: Optional[ArrayInf] = None
-
-        @property
-        def __array_interface__(self) -> Optional[ArrayInf]:
-            return self._interface
-
-        @__array_interface__.setter
-        def __array_interface__(self, interface: ArrayInf) -> None:
-            self._interface = copy.copy(interface)
-            # Convert some fields to tuple as required by numpy
-            self._interface["shape"] = tuple(self._interface["shape"])
-            self._interface["data"] = (
-                self._interface["data"][0],
-                self._interface["data"][1],
-            )
-            strides = self._interface.get("strides", None)
-            if strides is not None:
-                self._interface["strides"] = tuple(strides)
-
-        @property
-        def __cuda_array_interface__(self) -> Optional[ArrayInf]:
-            return self.__array_interface__
-
-        @__cuda_array_interface__.setter
-        def __cuda_array_interface__(self, interface: ArrayInf) -> None:
-            self.__array_interface__ = interface
-
-        @property
-        def shape(self) -> Tuple[int, ...]:
-            """Shape of the input array."""
-            aif = self.__array_interface__
-            assert aif is not None
-            return aif["shape"]
-
-        @property
-        def size(self) -> np.signedinteger:
-            """Total size of the input array."""
-            return np.prod(self.shape)
-
-    arr = Array()
+    arr = _ArrayInterfaceProxy()
 
     # Cupy and numpy might run into issue when constructing an empty array from an array
     # interface. we explicitly check for emptiness.
@@ -319,41 +321,38 @@ def _arrow_buf_inf(
     return jaif
 
 
-def _arrow_cat_names_inf(cats: "pa.StringArray") -> Tuple[StringArray, Any]:
-    if not TYPE_CHECKING:
+def _arrow_cat_names_inf(
+    cats: Union["pa.StringArray", "pa.LargeStringArray"],
+) -> Tuple[StringArray, Any]:
+    if TYPE_CHECKING:
+        import pyarrow as pa
+    else:
         pa = import_pyarrow()
 
-    # FIXME(jiamingy): Account for offset, need to find an implementation that returns
-    # offset > 0
-    assert cats.offset == 0
-    buffers: List[pa.Buffer] = cats.buffers()
-    mask, offset, data = buffers
-    assert offset.is_cpu
-
-    off_len = len(cats) + 1
-
-    def get_n_bytes(typ: Type) -> int:
-        return off_len * (np.iinfo(typ).bits // 8)
-
-    if offset.size == get_n_bytes(np.int64):
-        if not isinstance(cats, pa.LargeStringArray):
-            arrow_str_error = "Expecting a `pyarrow.Array`."
-            raise TypeError(arrow_str_error + f" Got: {type(cats)}.")
-        # Convert to 32bit integer, arrow recommends against the use of i64. Also,
-        # XGBoost cannot handle large number of categories (> 2**31).
-        i32cats = cats.cast(pa.string())
-        mask, offset, data = i32cats.buffers()
-
-    if offset.size != get_n_bytes(np.int32):
-        raise TypeError(
-            "Arrow dictionary type offsets is required to be 32-bit integer."
+    if cats.offset != 0:
+        raise ValueError(
+            "Arrow dictionary category names with a non-zero array offset are not "
+            "supported. Materialize the category names before passing them to XGBoost."
         )
 
-    joffset = _arrow_buf_inf(offset.address, "<i4", off_len, None)
-    jdata = _arrow_buf_inf(data.address, "|i1", data.size, None)
-    # Categories should not have missing values.
-    assert mask is None
+    mask, offset, data = cats.buffers()
+    if mask is not None and cats.null_count != 0:
+        raise ValueError(
+            "The *names* of categories (index) should not contain missing values."
+        )
+    if isinstance(cats, pa.LargeStringArray):
+        # Arrow narrows the offsets, validates the range, and keeps the string data.
+        cats = cats.cast(pa.string())
+        mask, offset, data = cats.buffers()
+    assert offset.is_cpu
+    if struct.unpack_from("=i", offset)[0] != 0:
+        raise ValueError(
+            "The first byte offset must be zero for Arrow dictionary category names."
+        )
+    off_len = len(cats) + 1
 
+    joffset = _arrow_buf_inf(offset.address, "<i4", off_len, None)
+    jdata = _arrow_buf_inf(data.address, "|u1", data.size, None)
     jnames: StringArray = {"offsets": joffset, "values": jdata}
     return jnames, (mask, offset, data)
 
@@ -396,7 +395,7 @@ def _arrow_array_inf(
 
 
 def arrow_cat_inf(  # pylint: disable=too-many-locals
-    cats: "pa.StringArray",
+    cats: Union["pa.StringArray", "pa.LargeStringArray"],
     codes: Union[_ArrayLikeArg, _CudaArrayLikeArg, "pa.IntegerArray"],
 ) -> Tuple[StringArray, ArrayInf, Tuple]:
     """Get the array interface representation of a string-based category array."""
@@ -530,7 +529,7 @@ def pd_cat_inf(  # pylint: disable=too-many-locals
     # String index type
     name_offsets, name_values = npstr_to_arrow_strarr(cats.values)
     joffsets = array_interface_dict(name_offsets)
-    name_values_np = np.frombuffer(name_values, dtype=np.int8)
+    name_values_np = np.frombuffer(name_values, dtype=np.uint8)
     jvalues = array_interface_dict(name_values_np)
     jnames: StringArray = {"offsets": joffsets, "values": jvalues}
 
@@ -588,7 +587,7 @@ def _cudf_str_cat_inf(cats: CudfCatIndex) -> Tuple[CudaStringArray, Tuple]:
     # String category index in arrow format
     jdata: CudaArrayInf = _arrow_buf_inf(
         plc_col.data().__cuda_array_interface__["data"][0],
-        "|i1",
+        "|u1",
         0,
         STREAM_PER_THREAD,
     )
