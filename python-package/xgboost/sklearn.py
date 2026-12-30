@@ -1938,8 +1938,10 @@ class XGBClassifier(XGBClassifierMixIn, XGBModel):
                 # If output_margin is active, simply return the scores
                 return class_probs
 
-            if len(class_probs.shape) > 1 and self.n_classes_ != 2:
-                # multi-class, turns softprob into softmax
+            if len(class_probs.shape) > 1 and (
+                self.n_classes_ != 2 or self.objective == "multi:softprob"
+            ):
+                # A multiclass objective can also have just two classes.
                 column_indexes: np.ndarray = np.argmax(class_probs, axis=1)
             elif len(class_probs.shape) > 1 and class_probs.shape[1] != 1:
                 # multi-label
