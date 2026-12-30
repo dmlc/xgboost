@@ -312,6 +312,7 @@ def mkgroupfold(
     dall: DMatrix,
     nfold: int,
     param: BoosterParam,
+    rng: np.random.RandomState,
     evals: Sequence[str] = (),
     fpreproc: Optional[FPreProcCallable] = None,
     shuffle: bool = True,
@@ -330,7 +331,7 @@ def mkgroupfold(
         group_weights = None
 
     if shuffle is True:
-        idx = np.random.permutation(len(group_sizes))
+        idx = rng.permutation(len(group_sizes))
     else:
         idx = np.arange(len(group_sizes))
     # list by fold of test group indexes
@@ -385,7 +386,9 @@ def mknfold(
     Make an n-fold list of CVPack from random indices.
     """
     evals = list(evals)
-    np.random.seed(seed)
+    # Same folds as seeding the global generator with `np.random.seed(seed)`, without
+    # resetting the global NumPy random state of the caller.
+    rng = np.random.RandomState(seed)
 
     if stratified is False and folds is None:
         # Do standard k-fold cross validation. Automatically determine the folds.
@@ -394,13 +397,14 @@ def mknfold(
                 dall=dall,
                 nfold=nfold,
                 param=param,
+                rng=rng,
                 evals=evals,
                 fpreproc=fpreproc,
                 shuffle=shuffle,
             )
 
         if shuffle is True:
-            idx = np.random.permutation(dall.num_row())
+            idx = rng.permutation(dall.num_row())
         else:
             idx = np.arange(dall.num_row())
         out_idset = np.array_split(idx, nfold)
@@ -414,8 +418,15 @@ def mknfold(
             in_idset = [x[0] for x in folds]
             out_idset = [x[1] for x in folds]
         except TypeError:
-            # Custom stratification using Sklearn KFoldSplit object
-            splits = list(folds.split(X=dall.get_label(), y=dall.get_label()))
+            # Custom stratification using Sklearn KFoldSplit object. Without its own
+            # `random_state`, it shuffles with the global NumPy generator, so seed that
+            # one for the split only.
+            state = np.random.get_state()
+            np.random.seed(seed)
+            try:
+                splits = list(folds.split(X=dall.get_label(), y=dall.get_label()))
+            finally:
+                np.random.set_state(state)
             in_idset = [x[0] for x in splits]
             out_idset = [x[1] for x in splits]
         nfold = len(out_idset)
@@ -527,7 +538,7 @@ def cv(
         Whether to display the standard deviation in progress.
         Results are not affected, and always contains std.
     seed : int
-        Seed used to generate the folds (passed to numpy.random.seed).
+        Seed used to generate the folds. The global NumPy random state is not modified.
     callbacks :
         List of callback functions that are applied at end of each iteration.
         It is possible to use predefined callbacks by using

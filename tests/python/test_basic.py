@@ -289,6 +289,81 @@ class TestBasic:
             np.testing.assert_array_equal(train, expected_train)
             np.testing.assert_array_equal(test, expected_test)
 
+    def test_cv_keeps_global_random_state(self) -> None:
+        n_samples = 60
+        X = np.random.RandomState(1).randn(n_samples, 3)
+        y = np.arange(n_samples) % 2
+        dm = xgb.DMatrix(X, y)
+        params = {"max_depth": 2, "objective": "binary:logistic"}
+
+        rank_dm = xgb.DMatrix(X, y, group=[10] * 6)
+        rank_params = {"max_depth": 2, "objective": "rank:ndcg"}
+
+        np.random.seed(2024)
+        expected = np.random.get_state()
+        for d, p in [(dm, params), (rank_dm, rank_params)]:
+            xgb.cv(p, d, num_boost_round=1, nfold=3, seed=7, as_pandas=False)
+            state = np.random.get_state()
+            assert state[0] == expected[0]
+            np.testing.assert_array_equal(state[1], expected[1])
+            assert state[2:] == expected[2:]
+
+    def test_cv_folds_follow_seed(self) -> None:
+        n_samples, nfold, seed = 60, 3, 7
+        dm = xgb.DMatrix(
+            np.random.RandomState(1).randn(n_samples, 3), np.arange(n_samples)
+        )
+        params = {"max_depth": 2, "objective": "reg:squarederror"}
+
+        class Callback(xgb.callback.TrainingCallback):
+            def __init__(self) -> None:
+                super().__init__()
+                self.test_labels: list = []
+
+            def after_iteration(self, model, epoch: int, evals_log) -> bool:
+                self.test_labels = [fold.dtest.get_label() for fold in model.cvfolds]
+                return False
+
+        cb = Callback()
+        xgb.cv(params, dm, num_boost_round=1, nfold=nfold, seed=seed, callbacks=[cb])
+        idx = np.random.RandomState(seed).permutation(n_samples)
+        for labels, fold in zip(
+            cb.test_labels, np.array_split(idx, nfold), strict=True
+        ):
+            np.testing.assert_array_equal(labels, fold)
+
+    @pytest.mark.skipif(**tm.no_sklearn())
+    def test_cv_custom_folds_follow_seed(self) -> None:
+        from sklearn.model_selection import KFold
+
+        n_samples, seed = 60, 7
+        X = np.random.RandomState(1).randn(n_samples, 3)
+        y = np.arange(n_samples, dtype=np.float32)
+        dm = xgb.DMatrix(X, y)
+        params = {"max_depth": 2, "objective": "reg:squarederror"}
+        # Without `random_state`, the splitter uses the global NumPy generator.
+        folds = KFold(n_splits=3, shuffle=True)
+        np.random.seed(seed)
+        expected = [y[test] for _, test in folds.split(y)]
+
+        np.random.seed(2024)
+        before = np.random.get_state()
+        for _ in range(2):
+            actual: list = []
+
+            def fpreproc(dtrain, dtest, param):  # type: ignore
+                actual.append(dtest.get_label())
+                return dtrain, dtest, param
+
+            xgb.cv(
+                params, dm, num_boost_round=1, folds=folds, seed=seed, fpreproc=fpreproc
+            )
+            for labels, fold in zip(actual, expected, strict=True):
+                np.testing.assert_array_equal(labels, fold)
+        after = np.random.get_state()
+        np.testing.assert_array_equal(after[1], before[1])
+        assert after[2:] == before[2:]
+
     def test_cv_explicit_fold_indices(self):
         dm, _ = tm.load_agaricus(__file__)
         params = {"max_depth": 2, "eta": 1, "objective": "binary:logistic"}
