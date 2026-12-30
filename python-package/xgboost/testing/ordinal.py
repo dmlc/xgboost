@@ -375,6 +375,7 @@ def run_cat_predict(device: Device) -> None:
         run_mixed(dm)
 
 
+# pylint: disable=too-many-locals
 def run_cat_missing(device: Device) -> None:
     """The `missing` parameter applies only to the numeric columns of a dataframe."""
     import pandas as pd
