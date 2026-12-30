@@ -181,6 +181,11 @@ If passing \code{strict_shape=TRUE}, the result is always a matrix (if 2D) or ar
 If passing \code{avoid_transpose=TRUE}, then the dimensions in all cases will be in reverse order - for
 example, for \code{predinteraction}, they will be \verb{[nfeats+1, nfeats+1, ngroups, nrows]}
 instead of \verb{[nrows, ngroups, nfeats+1, nfeats+1]}.
+
+Unless passing \code{outputmargin=TRUE}, the values are on the scale of the objective's output
+rather than the raw margin. For example, for objective \code{survival:cox} they are hazard ratios
+(\code{HR = exp(margin)} in the proportional hazard function \code{h(t) = h0(t) * HR}), and for
+objective \code{survival:aft} they are predicted survival times (\code{exp(margin)}).
 }
 \description{
 Predict values on data based on XGBoost model.
