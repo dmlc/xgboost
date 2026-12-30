@@ -1,3 +1,4 @@
+import copy
 import math
 from collections import namedtuple
 from dataclasses import dataclass
@@ -439,6 +440,19 @@ class TestCallbacks:
         # A non-callback gets the callback type error even when it is unhashable.
         with pytest.raises(TypeError, match="must be an instance"):
             xgb.train({}, m, 1, callbacks=[{}])
+
+    def test_cv_before_training_model(self) -> None:
+        class ReplaceModel(xgb.callback.TrainingCallback):
+            def before_training(self, model):
+                self.replacement = copy.copy(model)
+                return self.replacement
+
+            def after_iteration(self, model, epoch: int, evals_log) -> bool:
+                assert model is self.replacement
+                return False
+
+        X, y, _ = tm.make_regression(32, 4, False)
+        xgb.cv({}, xgb.DMatrix(X, y), num_boost_round=1, callbacks=[ReplaceModel()])
 
     def test_cv_stopped_by_custom_callback(self) -> None:
         """A callback other than early stopping can stop `cv`."""
