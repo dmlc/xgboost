@@ -121,13 +121,12 @@ test_that("Models from previous versions of XGBoost can be loaded", {
     nthread = 2
   )
 
-  lapply(list.files(model_dir), function(x) {
-    model_file <- file.path(model_dir, x)
+  lapply(list.files(model_dir), function(model_file) {
     is_skl <- grepl("scikit", model_file, fixed = TRUE)
     if (is_skl) {
       return()
     }
-    booster <- xgb.load(model_file)
+    booster <- xgb.load(file.path(model_dir, model_file))
     xgb.model.parameters(booster) <- list(nthread = 2)
     predict(booster, newdata = pred_data)
     run_booster_check(booster, model_file)
