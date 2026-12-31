@@ -1229,27 +1229,29 @@ test_that("xgb.train works with nrounds=0 (serialization, continuation, callback
   expect_null(xgb.attr(bst_cb, "best_score"))
 
   # Verify that continuation works
-  early_stop <- xgb.cb.early.stop(stopping_rounds = 3, verbose = FALSE, save_best = TRUE)
+  new_early_stop <- function() {
+    xgb.cb.early.stop(stopping_rounds = 3, verbose = FALSE, save_best = TRUE)
+  }
   expect_no_warning(
     bst_cb_cont <- xgb.train(
       params = params,
       data = dtrain,
       nrounds = 5,
       evals = watchlist,
-      callbacks = list(early_stop),
+      callbacks = list(new_early_stop()),
       xgb_model = bst_cb,
       verbose = 0
     )
   )
   expect_false(is.null(attr(bst_cb_cont, "early_stop")))
 
-  # Reusing the callback without training should preserve the previous result.
+  # Continuing for zero rounds should preserve the previous early stopping result.
   bst_unchanged <- xgb.train(
     params = params,
     data = dtrain,
     nrounds = 0,
     evals = watchlist,
-    callbacks = list(early_stop),
+    callbacks = list(new_early_stop()),
     xgb_model = bst_cb_cont,
     verbose = 0
   )
