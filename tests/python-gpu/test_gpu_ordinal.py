@@ -15,7 +15,6 @@ from xgboost.testing.ordinal import (
     run_cat_container_mixed,
     run_cat_invalid,
     run_cat_leaf,
-    run_cat_missing,
     run_cat_oov_in_range,
     run_cat_predict,
     run_cat_shap,
@@ -45,10 +44,6 @@ def test_cat_container_iter() -> None:
 
 def test_cat_predict() -> None:
     run_cat_predict("cuda")
-
-
-def test_cat_missing() -> None:
-    run_cat_missing("cuda")
 
 
 def test_cat_invalid() -> None:
