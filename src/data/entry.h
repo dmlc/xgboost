@@ -24,35 +24,33 @@ struct COOTuple {
 /**
  * @brief Check whether an input element is valid (not missing).
  *
- * The user-provided `missing` applies only to numeric columns. Dataframes have their own
- * representation of missing categories, which the adapters convert to NaN. The codes of
- * a categorical column are never compared with `missing`.
+ * Dataframe adapters represent missing categories as NaN. A user-provided `missing`
+ * can be a valid category code, so it only applies to columns without a dictionary.
  */
 struct IsValidFunctor {
   float missing;
-  // Segment pointer for the categories in each column. A numeric column has an empty
-  // segment. Empty if the input doesn't carry type information, like a numpy array.
+  // Category offsets per column. Empty for inputs without dictionary metadata.
   common::Span<std::int32_t const> cat_segments;
 
-  XGBOOST_DEVICE explicit IsValidFunctor(float missing) : missing(missing) {}
-  XGBOOST_DEVICE IsValidFunctor(float missing, common::Span<std::int32_t const> cat_segments)
-      : missing(missing), cat_segments{cat_segments} {}
+  XGBOOST_DEVICE explicit IsValidFunctor(float missing,
+                                         common::Span<std::int32_t const> segments = {})
+      : missing{missing}, cat_segments{segments} {}
 
   [[nodiscard]] XGBOOST_DEVICE bool IsCat(bst_idx_t fidx) const {
-    return !cat_segments.empty() && cat_segments.data()[fidx] != cat_segments.data()[fidx + 1];
+    // CheckNonEmptyCategory rejects empty dictionaries, so only numeric columns have
+    // an empty segment.
+    return !cat_segments.empty() && cat_segments[fidx] != cat_segments[fidx + 1];
   }
 
-  XGBOOST_DEVICE bool operator()(float value) const {
-    return !(common::CheckNAN(value) || value == missing);
+  XGBOOST_DEVICE bool operator()(float value, bst_idx_t fidx) const {
+    return !common::CheckNAN(value) && (value != missing || this->IsCat(fidx));
   }
 
   XGBOOST_DEVICE bool operator()(const data::COOTuple& e) const {
-    return (*this)(e.value) || (!common::CheckNAN(e.value) && this->IsCat(e.column_idx));
+    return (*this)(e.value, e.column_idx);
   }
 
-  XGBOOST_DEVICE bool operator()(const Entry& e) const {
-    return (*this)(e.fvalue) || (!common::CheckNAN(e.fvalue) && this->IsCat(e.index));
-  }
+  XGBOOST_DEVICE bool operator()(const Entry& e) const { return (*this)(e.fvalue, e.index); }
 };
 
 /**

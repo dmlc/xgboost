@@ -219,7 +219,7 @@ bst_idx_t GetRowCounts(Context const* ctx, const AdapterBatchT batch,
     auto [ridx, fbeg] = linalg::UnravelIndex(idx, n_samples, stride);
     SPAN_CHECK(ridx < n_samples);
     for (bst_feature_t fidx = fbeg; fidx < n_features; fidx += stride) {
-      if (is_valid(COOTuple{ridx, fidx, batch.GetElement(ridx, fidx)})) {
+      if (is_valid(batch.GetElement(ridx, fidx), fidx)) {
         cnt++;
       }
     }
@@ -241,13 +241,10 @@ bst_idx_t GetRowCounts(Context const* ctx, const AdapterBatchT batch,
 template <typename AdapterBatchT>
 bool NoInfInData(Context const* ctx, AdapterBatchT const& batch, IsValidFunctor is_valid) {
   auto it = dh::MakeIndexTransformIter(
-      [=] XGBOOST_DEVICE(std::size_t idx) { return batch.GetElement(idx).value; });
-  return common::AllOf(ctx->CUDACtx()->CTP(), it, it + batch.Size(), [=] XGBOOST_DEVICE(float v) {
-    if (is_valid(v) && isinf(v)) {
-      return false;
-    }
-    return true;
-  });
+      [=] XGBOOST_DEVICE(std::size_t idx) { return batch.GetElement(idx); });
+  return common::AllOf(
+      ctx->CUDACtx()->CTP(), it, it + batch.Size(),
+      [=] XGBOOST_DEVICE(COOTuple const& e) { return !isinf(e.value) || !is_valid(e); });
 }
 }  // namespace xgboost::data
 #endif  // XGBOOST_DATA_DEVICE_ADAPTER_H_
