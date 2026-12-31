@@ -12,6 +12,13 @@ This is a two-part demo, the first one contains a basic example of using XGBoost
 train on relevance degree, and the second part simulates click data and enable the
 position debiasing training.
 
+The helpers for simulating the click data come from XGBoost's testing module, which
+needs two additional packages:
+
+.. code-block:: sh
+
+  pip install pytest hypothesis
+
 For an overview of learning to rank in XGBoost, please see :doc:`Learning to Rank
 </tutorials/learning_to_rank>`.
 """
