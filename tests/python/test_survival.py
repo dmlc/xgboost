@@ -178,3 +178,63 @@ def test_aft_survival_demo_data():
     assert nloglik_rec["normal"][-1] < 4.9
     assert nloglik_rec["logistic"][-1] > 4.9
     assert nloglik_rec["extreme"][-1] > 4.9
+
+
+def test_cox_dominant_hazard() -> None:
+    """A subject with a dominant hazard must not spoil the risk sets after it."""
+    n_samples = 64
+    rng = np.random.default_rng(0)
+    margin = rng.normal(size=n_samples).astype(np.float32)
+    margin[0] = 40.0
+    Xy = xgb.DMatrix(
+        np.arange(n_samples).reshape(-1, 1) > 0,
+        label=np.arange(1, n_samples + 1),
+        base_margin=margin,
+    )
+
+    # Reference values from the definition of the partial likelihood.
+    m = margin.astype(np.float64)
+    log_risk = np.array([np.logaddexp.reduce(m[i:]) for i in range(n_samples)])
+    nloglik = np.mean(log_risk - m)
+    ratio = [np.exp(m[k] - log_risk[: k + 1]) for k in range(n_samples)]
+    grad = np.array([r.sum() - 1.0 for r in ratio])
+    hess = np.array([r.sum() - np.square(r).sum() for r in ratio])
+
+    params = {
+        "objective": "survival:cox",
+        "tree_method": "exact",
+        "max_depth": 1,
+        "learning_rate": 1.0,
+        "reg_lambda": 0.0,
+        "min_child_weight": 0.0,
+    }
+    evals_result: dict = {}
+    xgb.train(
+        params | {"learning_rate": 0.0},
+        Xy,
+        num_boost_round=1,
+        evals=[(Xy, "Train")],
+        evals_result=evals_result,
+        verbose_eval=False,
+    )
+    np.testing.assert_allclose(
+        evals_result["Train"]["cox-nloglik"], [nloglik], rtol=1e-6
+    )
+
+    # The leaf of all rows after the dominant one is the Newton step.
+    booster = xgb.train(params, Xy, num_boost_round=1)
+    leaf = booster.predict(
+        xgb.DMatrix(np.ones((1, 1)), base_margin=[0.0]), output_margin=True
+    )
+    np.testing.assert_allclose(leaf, -grad[1:].sum() / hess[1:].sum(), atol=1e-5)
+
+
+def test_cox_strong_feature() -> None:
+    """Predictions stay finite when a feature separates the risks well."""
+    rng = np.random.default_rng(7)
+    X = rng.normal(size=(1000, 3))
+    time = rng.exponential(np.exp(-4.0 * X[:, 0]))
+    y = np.where(rng.random(1000) < 0.8, time, -time)
+    Xy = xgb.DMatrix(X, label=y)
+    booster = xgb.train({"objective": "survival:cox"}, Xy, num_boost_round=200)
+    assert np.isfinite(booster.predict(Xy)).all()
