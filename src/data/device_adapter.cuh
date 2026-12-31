@@ -240,11 +240,12 @@ bst_idx_t GetRowCounts(Context const* ctx, const AdapterBatchT batch,
  */
 template <typename AdapterBatchT>
 bool NoInfInData(Context const* ctx, AdapterBatchT const& batch, IsValidFunctor is_valid) {
-  auto it = dh::MakeIndexTransformIter(
-      [=] XGBOOST_DEVICE(std::size_t idx) { return batch.GetElement(idx); });
-  return common::AllOf(
-      ctx->CUDACtx()->CTP(), it, it + batch.Size(),
-      [=] XGBOOST_DEVICE(COOTuple const& e) { return !isinf(e.value) || !is_valid(e); });
+  auto it = dh::make_counting_iterator(std::size_t{0});
+  return common::AllOf(ctx->CUDACtx()->CTP(), it, it + batch.Size(),
+                       [=] XGBOOST_DEVICE(std::size_t idx) {
+                         auto e = batch.GetElement(idx);
+                         return !isinf(e.value) || !is_valid(e);
+                       });
 }
 }  // namespace xgboost::data
 #endif  // XGBOOST_DATA_DEVICE_ADAPTER_H_
