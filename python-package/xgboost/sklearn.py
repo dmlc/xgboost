@@ -1229,6 +1229,8 @@ class XGBModel(XGBModelBase):
         meta: Dict[str, Any] = {}
         # For validation.
         meta["_estimator_type"] = self._get_type()
+        if hasattr(self, "n_classes_"):
+            meta["n_classes_"] = self.n_classes_
         meta_str = json.dumps(meta)
         self.get_booster().set_attr(scikit_learn=meta_str)
         self.get_booster().save_model(fname)
@@ -1245,6 +1247,7 @@ class XGBModel(XGBModelBase):
             self.get_booster().load_model(fname)
 
         meta_str = self.get_booster().attr("scikit_learn")
+        meta: Dict[str, Any] = {}
         if meta_str is not None:
             meta = json.loads(meta_str)
             t = meta.get("_estimator_type", None)
@@ -1257,6 +1260,8 @@ class XGBModel(XGBModelBase):
         self.get_booster().set_attr(scikit_learn=None)
         config = json.loads(self.get_booster().save_config())
         self._load_model_attributes(config)
+        if "n_classes_" in meta:
+            self.n_classes_ = int(meta["n_classes_"])
 
     if Booster.load_model.__doc__ is not None:
         load_model.__doc__ = f"""{Booster.load_model.__doc__}"""
@@ -1770,6 +1775,12 @@ PredtT = TypeVar("PredtT", bound=np.ndarray)
 
 def _cls_predict_proba(n_classes: int, prediction: PredtT, vstack: Callable) -> PredtT:
     assert len(prediction.shape) <= 2
+    if n_classes == 1:
+        # The sole class has probability one for every prediction.
+        if len(prediction.shape) == 1:
+            class_probs = prediction * 0.0 + 1.0
+            return vstack((class_probs,)).transpose()
+        return prediction[:, :1] * 0.0 + 1.0
     if len(prediction.shape) == 2 and prediction.shape[1] == n_classes:
         # multi-class
         return prediction
@@ -1938,6 +1949,9 @@ class XGBClassifier(XGBClassifierMixIn, XGBModel):
                 # If output_margin is active, simply return the scores
                 return class_probs
 
+            if self.n_classes_ == 1:
+                return np.full(class_probs.shape[0], self.classes_[0], dtype=np.int32)
+
             if len(class_probs.shape) > 1 and self.n_classes_ != 2:
                 # multi-class, turns softprob into softmax
                 column_indexes: np.ndarray = np.argmax(class_probs, axis=1)
@@ -2005,6 +2019,8 @@ class XGBClassifier(XGBClassifierMixIn, XGBModel):
                 iteration_range=iteration_range,
                 output_margin=True,
             )
+            if self.n_classes_ == 1:
+                return np.ones_like(raw_predt[:, :1])
             return _softmax(raw_predt, axis=1)
         class_probs = super().predict(
             X=X,

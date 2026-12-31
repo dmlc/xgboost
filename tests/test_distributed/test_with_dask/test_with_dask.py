@@ -550,6 +550,34 @@ def test_dask_missing_value_cls(client: "Client") -> None:
     assert hasattr(cls, "missing")
 
 
+@pytest.mark.parametrize("objective", ["binary:logistic", "multi:softmax"])
+def test_dask_single_class_predict_proba(client: "Client", objective: str) -> None:
+    import pandas as pd
+
+    n_samples = 16
+    X = dd.from_pandas(pd.DataFrame({"feature": np.arange(n_samples)}), npartitions=2)
+    y = dd.from_pandas(pd.Series(np.zeros(n_samples)), npartitions=2)
+    if objective == "multi:softmax":
+        base_margin = da.from_array(np.tile([0.0, 10.0], (n_samples, 1)), chunks=(8, 2))
+    else:
+        base_margin = dd.from_pandas(pd.Series(np.full(n_samples, 10.0)), npartitions=2)
+
+    parameters: Dict[str, Any] = {"n_estimators": 0, "base_score": 0.5}
+    if objective == "multi:softmax":
+        parameters["num_class"] = 2
+    clf = dxgb.DaskXGBClassifier(objective=objective, **parameters)
+    clf.client = client
+    clf.fit(X, y)
+
+    proba = clf.predict_proba(X).compute()
+    predt = clf.predict(X, base_margin=base_margin).compute()
+
+    assert clf.classes_.tolist() == [0]
+    assert proba.shape == (n_samples, 1)
+    np.testing.assert_array_equal(proba, np.ones((n_samples, 1)))
+    np.testing.assert_array_equal(predt, np.zeros(n_samples, dtype=np.int32))
+
+
 @pytest.mark.parametrize("model", ["boosting", "rf"])
 def test_dask_regressor(model: str, client: "Client") -> None:
     X, y, w = generate_array(with_weights=True)

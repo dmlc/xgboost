@@ -339,6 +339,47 @@ def test_sklearn_model(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(**tm.no_sklearn())
+def test_single_class_classifier_model_io(tmp_path: Path) -> None:
+    X = np.random.default_rng(0).standard_normal(size=(16, 4))
+    y = np.zeros(X.shape[0])
+    clf = xgb.XGBClassifier(n_estimators=5).fit(X, y)
+    model_path = tmp_path / "single_class.model.json"
+    clf.save_model(model_path)
+
+    loaded = xgb.XGBClassifier()
+    loaded.load_model(model_path)
+
+    assert loaded.n_classes_ == 1
+    np.testing.assert_array_equal(loaded.classes_, np.array([0]))
+    np.testing.assert_array_equal(loaded.predict_proba(X), np.ones((X.shape[0], 1)))
+
+
+@pytest.mark.skipif(**tm.no_sklearn())
+def test_native_training_continuation_clears_sklearn_metadata(tmp_path: Path) -> None:
+    X = np.random.default_rng(0).standard_normal(size=(16, 4))
+    single_class_model = xgb.XGBClassifier(n_estimators=1).fit(X, np.zeros(X.shape[0]))
+    model_path = tmp_path / "single_class.model.json"
+    single_class_model.save_model(model_path)
+
+    y = np.tile([0, 1], X.shape[0] // 2)
+    booster = xgb.train(
+        {"objective": "binary:logistic", "tree_method": "hist"},
+        xgb.DMatrix(X, y),
+        num_boost_round=1,
+        xgb_model=model_path,
+        verbose_eval=False,
+    )
+
+    assert booster.attr("scikit_learn") is None
+    continued_path = tmp_path / "continued.model.json"
+    booster.save_model(continued_path)
+    loaded = xgb.XGBClassifier()
+    loaded.load_model(continued_path)
+    assert loaded.n_classes_ == 2
+    assert loaded.predict_proba(X).shape == (X.shape[0], 2)
+
+
+@pytest.mark.skipif(**tm.no_sklearn())
 def test_with_sklearn_obj_metric(tmp_path: Path) -> None:
     from sklearn.metrics import mean_squared_error
 
