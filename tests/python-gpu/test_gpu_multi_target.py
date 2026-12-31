@@ -5,7 +5,7 @@ from typing import Any, Callable, Dict, Optional
 
 import numpy as np
 import pytest
-from hypothesis import given, note, settings, strategies
+from hypothesis import given, settings, strategies
 
 import xgboost as xgb
 from xgboost import build_info, config_context
@@ -13,6 +13,7 @@ from xgboost import testing as tm
 from xgboost.testing.multi_target import (
     all_reg_objectives,
     check_categorical_mixed,
+    check_tree_method,
     run_absolute_error,
     run_column_sampling,
     run_deterministic,
@@ -31,7 +32,7 @@ from xgboost.testing.multi_target import (
     run_with_iter,
 )
 from xgboost.testing.params import hist_parameter_strategy
-from xgboost.testing.updater import check_quantile_loss_rf, train_result
+from xgboost.testing.updater import check_quantile_loss_rf
 from xgboost.testing.utils import Device
 
 
@@ -173,10 +174,7 @@ def test_feature_importance_strategy_compare() -> None:
 def test_hist(param: Dict[str, Any], num_rounds: int, dataset: tm.TestDataset) -> None:
     param["tree_method"] = "hist"
     param["device"] = "cuda"
-    param = dataset.set_params(param)
-    result = train_result(param, dataset.get_dmat(), num_rounds)
-    note(str(result))
-    assert tm.non_increasing(result["train"][dataset.metric])
+    check_tree_method(param, num_rounds, dataset)
 
 
 @pytest.mark.parametrize("obj_fn", all_reg_objectives())

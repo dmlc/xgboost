@@ -1,11 +1,24 @@
 import itertools
 import re
+from typing import Iterator, Optional, Sequence, TypedDict, cast
 
 import numpy as np
 import scipy.special
 
 import xgboost as xgb
 from xgboost import testing as tm
+
+
+class TreeNode(TypedDict, total=False):
+    yes_ind: int
+    no_ind: int
+    value: Optional[float]
+    threshold: float
+    feature_index: int
+    cover: float
+
+
+Trees = list[list[Optional[TreeNode]]]
 
 
 class TestSHAP:
@@ -78,8 +91,8 @@ class TestSHAP:
         # The quadrature is exact for this tree, up to float32 rounding of its nodes and weights.
         np.testing.assert_allclose(out[0, :3], [0.375, 0.375, 0.25], rtol=1e-6)
 
-        def parse_model(model: xgb.Booster) -> list:
-            trees = []
+        def parse_model(model: xgb.Booster) -> Trees:
+            trees: Trees = []
             r_exp = r"([0-9]+):\[f([0-9]+)<([0-9\.e-]+)\] yes=([0-9]+),no=([0-9]+).*cover=([0-9e\.]+)"
             r_exp_leaf = r"([0-9]+):leaf=([0-9\.e-]+),cover=([0-9e\.]+)"
             for tree in model.get_dump(with_stats=True):
@@ -102,7 +115,7 @@ class TestSHAP:
                             "cover": float(match.group(6)),
                         }
                     else:
-                        match = re.search(r_exp_leaf, line)
+                        match = cast("re.Match[str]", re.search(r_exp_leaf, line))
                         ind = int(match.group(1))
                         while ind >= len(trees[-1]):
                             trees[-1].append(None)
@@ -112,37 +125,51 @@ class TestSHAP:
                         }
             return trees
 
-        def exp_value_rec(tree, z, x, i=0):
-            if tree[i]["value"] is not None:
-                return tree[i]["value"]
+        def exp_value_rec(
+            tree: list[Optional[TreeNode]],
+            z: np.ndarray,
+            x: np.ndarray,
+            i: int = 0,
+        ) -> float:
+            node = cast(TreeNode, tree[i])
+            if node["value"] is not None:
+                return node["value"]
             else:
-                ind = tree[i]["feature_index"]
+                ind = node["feature_index"]
                 if z[ind] == 1:
                     # 1e-6 for numeric error from parsing text dump.
-                    if x[ind] + 1e-6 <= tree[i]["threshold"]:
-                        return exp_value_rec(tree, z, x, tree[i]["yes_ind"])
+                    if x[ind] + 1e-6 <= node["threshold"]:
+                        return exp_value_rec(tree, z, x, node["yes_ind"])
                     else:
-                        return exp_value_rec(tree, z, x, tree[i]["no_ind"])
+                        return exp_value_rec(tree, z, x, node["no_ind"])
                 else:
-                    r_yes = tree[tree[i]["yes_ind"]]["cover"] / tree[i]["cover"]
-                    out = exp_value_rec(tree, z, x, tree[i]["yes_ind"])
+                    yes_node = cast(TreeNode, tree[node["yes_ind"]])
+                    r_yes = yes_node["cover"] / node["cover"]
+                    out = exp_value_rec(tree, z, x, node["yes_ind"])
                     val = out * r_yes
 
-                    r_no = tree[tree[i]["no_ind"]]["cover"] / tree[i]["cover"]
-                    out = exp_value_rec(tree, z, x, tree[i]["no_ind"])
+                    no_node = cast(TreeNode, tree[node["no_ind"]])
+                    r_no = no_node["cover"] / node["cover"]
+                    out = exp_value_rec(tree, z, x, node["no_ind"])
                     val += out * r_no
                     return val
 
-        def exp_value(trees, z, x):
+        def exp_value(trees: Trees, z: np.ndarray, x: np.ndarray) -> float:
             "E[f(z)|Z_s = X_s]"
             return np.sum([exp_value_rec(tree, z, x) for tree in trees])
 
-        def all_subsets(ss):
+        def all_subsets(ss: Sequence[int]) -> Iterator[tuple[int, ...]]:
             return itertools.chain(
                 *map(lambda x: itertools.combinations(ss, x), range(0, len(ss) + 1))
             )
 
-        def shap_value(trees, x, i, cond=None, cond_value=None):
+        def shap_value(
+            trees: Trees,
+            x: np.ndarray,
+            i: int,
+            cond: Optional[int] = None,
+            cond_value: Optional[float] = None,
+        ) -> float:
             M = len(x)
             z = np.zeros(M)
             other_inds = list(set(range(M)) - set([i]))
@@ -163,12 +190,12 @@ class TestSHAP:
                 z[list(subset)] = 0
             return total
 
-        def shap_values(trees, x):
+        def shap_values(trees: Trees, x: np.ndarray) -> np.ndarray:
             vals = [shap_value(trees, x, i) for i in range(len(x))]
             vals.append(exp_value(trees, np.zeros(len(x)), x))
             return np.array(vals)
 
-        def interaction_values(trees, x):
+        def interaction_values(trees: Trees, x: np.ndarray) -> np.ndarray:
             M = len(x)
             out = np.zeros((M + 1, M + 1))
             for i in range(len(x)):
@@ -180,7 +207,7 @@ class TestSHAP:
             out[np.diag_indices_from(out)] = main_effects
             return out
 
-        def interaction_value(trees, x, i, j):
+        def interaction_value(trees: Trees, x: np.ndarray, i: int, j: int) -> float:
             M = len(x)
             z = np.zeros(M)
             other_inds = list(set(range(M)) - set([i, j]))

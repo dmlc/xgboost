@@ -5,13 +5,12 @@
 
 #include <vector>  // for vector
 
-#include "../split_evaluator.h"       // for TreeEvaluator
-#include "../updater_gpu_common.cuh"  // for GPUTrainingParam
-#include "quantiser.cuh"              // for GradientQuantiser
-#include "row_partitioner.cuh"        // for RowIndexT, LeafInfo, RowBuffers
-#include "xgboost/context.h"          // for Context
-#include "xgboost/linalg.h"           // for MatrixView
-#include "xgboost/span.h"             // for Span
+#include "../split_evaluator.h"  // for TreeEvaluator
+#include "quantiser.cuh"         // for GradientQuantiser
+#include "row_partitioner.cuh"   // for RowIndexT, LeafInfo, RowBuffers
+#include "xgboost/context.h"     // for Context
+#include "xgboost/linalg.h"      // for MatrixView
+#include "xgboost/span.h"        // for Span
 
 namespace xgboost::tree::cuda_impl {
 /**

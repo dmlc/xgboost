@@ -1152,6 +1152,9 @@ class LearnerImpl : public LearnerIO {
     this->CheckModelInitialized();
 
     CHECK_LE(multiple_predictions, 1) << "Perform one kind of prediction at a time.";
+    CHECK(!(pred_interactions && approx_contribs))
+        << "Approximate feature interactions are deprecated and no longer supported: they "
+           "only produced zeros off the diagonal. Use exact interactions instead.";
     std::vector<bst_ulong> shape;
     if (pred_contribs) {
       this->ValidateDMatrix(data.get(), false);

@@ -4,14 +4,13 @@ import json
 from typing import Dict, List, Optional
 
 import numpy as np
-from scipy.special import softmax
 from sklearn.datasets import (
     make_classification,
     make_multilabel_classification,
     make_regression,
 )
 
-from ..core import Booster, DMatrix, QuantileDMatrix
+from ..core import Booster, DMatrix, QuantileDMatrix, _softmax
 from ..sklearn import XGBClassifier, XGBRegressor
 from ..training import train
 from .updater import get_basescore
@@ -110,23 +109,23 @@ def run_init_estimation(tree_method: str, device: Device) -> None:
     )
     intercept = run_clf(X, y)
     # un-transformed intercept sums to 0, as a convention.
-    np.testing.assert_allclose(np.sum(softmax(intercept)), 1.0)
+    np.testing.assert_allclose(np.sum(_softmax(intercept)), 1.0)
     np.testing.assert_allclose(np.sum(intercept), 0.0, atol=1e-6)
 
-    assert np.all(softmax(intercept) > 0)
+    assert np.all(_softmax(intercept) > 0)
     np_int = (
         np.histogram(
             y, bins=np.concatenate([np.unique(y), np.array([np.finfo(np.float32).max])])
         )[0]
         / y.shape[0]
     )
-    np.testing.assert_allclose(softmax(intercept), np_int, rtol=1e-6)
+    np.testing.assert_allclose(_softmax(intercept), np_int, rtol=1e-6)
 
     rng = np.random.default_rng(1994)
     w = rng.uniform(low=0, high=1, size=(y.shape[0],))
     intercept = run_clf(X, y, w)
-    np.testing.assert_allclose(np.sum(softmax(intercept)), 1.0)
-    assert np.all(softmax(intercept) > 0)
+    np.testing.assert_allclose(np.sum(_softmax(intercept)), 1.0)
+    assert np.all(_softmax(intercept) > 0)
 
 
 # pylint: disable=too-many-locals

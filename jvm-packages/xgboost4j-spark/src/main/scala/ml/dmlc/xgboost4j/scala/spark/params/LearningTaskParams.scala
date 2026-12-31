@@ -66,7 +66,7 @@ private[spark] trait LearningTaskParams extends Params {
   // Parameters for Tweedie Regression (objective=reg:tweedie)
   final val tweedieVariancePower = new DoubleParam(this, "tweedie_variance_power", "Parameter " +
     "that controls the variance of the Tweedie distribution var(y) ~ E(y)^tweedie_variance_power.",
-    ParamValidators.inRange(1, 2, false, false))
+    ParamValidators.inRange(1, 2, true, false))
 
   final def getTweedieVariancePower: Double = $(tweedieVariancePower)
 
@@ -128,9 +128,9 @@ private[spark] trait LearningTaskParams extends Params {
 }
 
 private[spark] object LearningTaskParams {
-  val SUPPORTED_OBJECTIVES = HashSet("reg:squarederror", "reg:squaredlogerror", "reg:logistic",
-    "reg:pseudohubererror", "reg:absoluteerror", "reg:quantileerror", "reg:expectileerror",
-    "binary:logistic",
+  val SUPPORTED_OBJECTIVES = HashSet("reg:squarederror", "reg:squaredlogerror",
+    "reg:squaredlog1perror", "reg:logistic", "reg:pseudohubererror", "reg:absoluteerror",
+    "reg:quantileerror", "reg:expectileerror", "binary:logistic",
     "binary:logitraw", "binary:hinge", "count:poisson", "survival:cox", "survival:aft",
     "multi:softmax", "multi:softprob", "rank:ndcg", "rank:map", "rank:pairwise", "reg:gamma",
     "reg:tweedie")

@@ -30,7 +30,8 @@ auto AssertEllpackEq(Context const* ctx, EllpackPageImpl const* lhs, EllpackPage
   std::visit(
       [&](auto&& h_acc, auto&& d_acc) {
         for (std::size_t i = 0; i < h_acc.n_rows * h_acc.row_stride; ++i) {
-          ASSERT_EQ(h_acc.gidx_iter[i], d_acc.gidx_iter[i]);
+          ASSERT_EQ(h_acc.GetSymbol(i / h_acc.row_stride, i % h_acc.row_stride),
+                    d_acc.GetSymbol(i / d_acc.row_stride, i % d_acc.row_stride));
         }
       },
       h_acc, d_acc);

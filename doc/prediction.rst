@@ -50,8 +50,7 @@ After 1.4 release, we added a new parameter called ``strict_shape``, one can set
 - When using ``pred_interactions`` with ``strict_shape`` set to ``True``:
 
   Output is a 4-dim array, with ``(rows, groups, columns + 1, columns + 1)`` as shape.
-  Like the predict contribution case, whether ``approx_contribs`` is used does not change
-  the output shape.  If strict shape is set to False, it can have 3 or 4 dims depending on
+  ``approx_contribs`` is deprecated for interactions and raises an error.  If strict shape is set to False, it can have 3 or 4 dims depending on
   the underlying model.
 
 - When using ``pred_leaf`` with ``strict_shape`` set to ``True``:

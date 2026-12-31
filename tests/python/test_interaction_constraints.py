@@ -5,6 +5,7 @@ import xgboost as xgb
 from xgboost import testing as tm
 from xgboost.testing.interaction_constraints import (
     run_interaction_constraints,
+    run_reconfigure_interaction_constraints,
     training_accuracy,
 )
 
@@ -56,6 +57,10 @@ class TestInteractionConstraints:
             feature_names=feature_names,
             interaction_constraints=constraints_lst,
         )
+
+    @pytest.mark.parametrize("tree_method", ["exact", "hist", "approx"])
+    def test_reconfigure_interaction_constraints(self, tree_method: str) -> None:
+        run_reconfigure_interaction_constraints(tree_method=tree_method, device="cpu")
 
     @pytest.mark.parametrize("tree_method", ["exact", "hist", "approx"])
     def test_more_features_than_rows(self, tree_method: str) -> None:

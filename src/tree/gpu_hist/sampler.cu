@@ -26,7 +26,9 @@
 #include <cuda/std/iterator>  // for distance
 #include <limits>
 
+#include "../../common/algorithm.cuh"       // for InclusiveSum
 #include "../../common/cuda_context.cuh"    // for CUDAContext
+#include "../../common/deterministic.cuh"   // for FloatQuantiser
 #include "../../common/device_helpers.cuh"  // for MakeTransformIterator
 #include "../../common/random.cuh"          // for DefaultRng, UniformRealDistribution
 #include "../hist/sampler.h"                // for kDefaultMvsLambda
@@ -229,15 +231,16 @@ std::size_t CalculateThresholdIndex(Context const* ctx, common::Span<float> sort
     return n_samples;
   }
 
-  // scan is not yet made deterministic
+  // Accumulate in fixed point for a deterministic scan.
   double h_total_sum = thrust::reduce(cuctx->CTP(), dh::tbegin(sorted_rag),
                                       dh::tend(sorted_rag) - 1, 0.0, cuda::std::plus{});
-  FloatQuantiser quantiser{h_total_sum, n_samples};
-  auto in_it =
-      dh::MakeTransformIterator<std::int64_t>(dh::tbegin(sorted_rag), ToFixedPointOp{quantiser});
-  auto out_it =
-      thrust::make_transform_output_iterator(dh::tbegin(grad_csum), ToFloatingPointOp{quantiser});
-  thrust::inclusive_scan(cuctx->CTP(), in_it, in_it + n_samples, out_it);
+  common::FloatQuantiser quantiser{h_total_sum, n_samples};
+  auto in_it = dh::MakeTransformIterator<std::int64_t>(
+      dh::tbegin(sorted_rag), [=] __device__(float v) { return quantiser.ToFixedPoint(v); });
+  auto out_it = thrust::make_transform_output_iterator(
+      dh::tbegin(grad_csum),
+      [=] __device__(std::int64_t v) { return quantiser.ToFloatingPoint(v); });
+  common::InclusiveSum(ctx, in_it, out_it, n_samples);
 
   // Find the threshold u for each row.
   thrust::transform(cuctx->CTP(), dh::tbegin(grad_csum), dh::tend(grad_csum),

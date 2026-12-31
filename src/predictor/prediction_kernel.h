@@ -99,8 +99,8 @@ struct PredictApproxContributionKernel {
 /**
  * \brief Write SHAP interaction contributions using explicit tree weights.
  *
- * Zero tree_end selects all trees. CPU supports exact and approximate interactions;
- * CUDA supports exact interactions only. Null tree_weights gives all trees unit weight.
+ * Zero tree_end selects all trees. CPU supports exact and approximate interactions,
+ * but Learner::Predict rejects approximate ones; CUDA supports exact interactions only. Null tree_weights gives all trees unit weight.
  */
 struct PredictInteractionContributionsKernel {
   using Signature = void(Context const*, DMatrix*, HostDeviceVector<float>*,

@@ -6,11 +6,48 @@
 #ifndef XGBOOST_OBJECTIVE_RADIX_SELECT_H_
 #define XGBOOST_OBJECTIVE_RADIX_SELECT_H_
 
+#include <cstddef>  // for std::size_t
+#include <cstdint>  // for std::uint32_t
+#include <cstring>  // for std::memcpy
+
+#include "xgboost/base.h"                // for XGBOOST_DEVICE
 #include "xgboost/context.h"             // for Context
 #include "xgboost/host_device_vector.h"  // for HostDeviceVector
 #include "xgboost/linalg.h"              // for Matrix, Vector
 
 namespace xgboost::obj {
+static_assert(sizeof(float) == sizeof(std::uint32_t));
+constexpr std::size_t kRadixBits{8};
+constexpr std::size_t kRadixBins{std::size_t{1} << kRadixBits};
+constexpr std::size_t kRadixPasses{sizeof(float) * 8 / kRadixBits};
+
+namespace detail {
+constexpr std::uint32_t kSignBit{0x80000000U};
+
+// Flip the sign bit for non-negative values. Negative values have their magnitudes in
+// reverse order, so complement all bits to make unsigned key order match numeric order.
+XGBOOST_DEVICE inline std::uint32_t ToOrderedKey(float value) {
+#if defined(__CUDA_ARCH__)
+  auto bits = __float_as_uint(value);
+#else
+  std::uint32_t bits;
+  std::memcpy(&bits, &value, sizeof(bits));
+#endif  // defined(__CUDA_ARCH__)
+  return (bits & kSignBit) ? ~bits : bits ^ kSignBit;
+}
+
+XGBOOST_DEVICE inline float FromOrderedKey(std::uint32_t key) {
+  std::uint32_t bits = (key & kSignBit) ? key ^ kSignBit : ~key;
+#if defined(__CUDA_ARCH__)
+  return __uint_as_float(bits);
+#else
+  float value;
+  std::memcpy(&value, &bits, sizeof(value));
+  return value;
+#endif  // defined(__CUDA_ARCH__)
+}
+}  // namespace detail
+
 struct RadixSelectKernel {
   using Signature = void(Context const*, linalg::Matrix<float> const&,
                          HostDeviceVector<float> const&, HostDeviceVector<float> const&,

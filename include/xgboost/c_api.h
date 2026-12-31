@@ -1153,7 +1153,7 @@ XGB_DLL int XGBoosterEvalOneIter(BoosterHandle handle, int iter, DMatrixHandle d
  *      - 2: predict contribution
  *      - 3: predict approximated contribution
  *      - 4: predict feature interaction
- *      - 5: predict approximated feature interaction
+ *      - 5: deprecated, raises an error (approximated feature interaction)
  *      - 6: predict leaf
  *    "training": bool
  *      Whether the prediction function is used as part of a training loop.  **Not used

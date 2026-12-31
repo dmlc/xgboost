@@ -1,5 +1,5 @@
 /**
- * Copyright 2020-2025, XGBoost contributors
+ * Copyright 2020-2026, XGBoost contributors
  *
  * \brief Front end and utilities for GPU based sketching.  Works on sliding window
  *        instead of stream.
@@ -177,8 +177,8 @@ void MakeEntriesFromAdapter(CUDAContext const* cuctx, AdapterBatch const& batch,
          is_valid);
 }
 
-void SortByWeight(Context const* ctx, dh::device_vector<float>* weights,
-                  dh::device_vector<Entry>* sorted_entries);
+void SortByWeight(Context const* ctx, Span<std::size_t const> columns_ptr,
+                  dh::device_vector<float>* weights, dh::device_vector<Entry>* sorted_entries);
 
 void RemoveDuplicatedCategories(Context const* ctx, MetaInfo const& info,
                                 dh::device_vector<Entry>* p_sorted_entries,
@@ -291,7 +291,7 @@ void ProcessWeightedSlidingWindow(Context const* ctx, Batch batch, MetaInfo cons
     CHECK_EQ(retit - d_temp_weights.data(), d_temp_weights.size());
   }
 
-  detail::SortByWeight(ctx, &temp_weights, &sorted_entries);
+  detail::SortByWeight(ctx, dh::ToSpan(column_sizes_scan), &temp_weights, &sorted_entries);
 
   if (sketch_container->HasCategorical()) {
     detail::RemoveDuplicatedCategories(ctx, info, &sorted_entries, &temp_weights,

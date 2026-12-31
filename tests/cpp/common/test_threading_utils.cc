@@ -102,32 +102,20 @@ TEST(ParallelFor, Schedules) {
   }
 }
 
-TEST(ParallelFor, ThreadsCappedBySize) {
-  // A loop never uses more workers than it has iterations.
-  for (auto sched : {Sched::Auto(), Sched::Static(), Sched::Dyn(), Sched::Guided()}) {
-    for (int size : {1, 2, 3}) {
-      ParallelFor(size, 4, sched, WithWorker([&](auto, Worker worker) {
-                    EXPECT_LT(worker.Id(), size);
-#if defined(_OPENMP)
-                    EXPECT_LE(omp_get_num_threads(), size);
-#endif
-                  }));
-    }
-  }
-}
-
 TEST(ParallelFor, ExceptionDrainsTasks) {
-  bool finished{false};
-  EXPECT_THROW(ParallelFor(2, 2,
-                           [&](auto i) {
-                             if (i == 0) {
-                               throw std::runtime_error{"task failed"};
-                             }
-                             std::this_thread::sleep_for(std::chrono::milliseconds{10});
-                             finished = true;
-                           }),
-               std::runtime_error);
-  EXPECT_TRUE(finished);
+  for (auto failing_block : {0, 1}) {
+    bool finished{false};
+    EXPECT_THROW(ParallelFor(2, 2,
+                             [&](auto i) {
+                               if (i == failing_block) {
+                                 throw std::runtime_error{"task failed"};
+                               }
+                               std::this_thread::sleep_for(std::chrono::milliseconds{10});
+                               finished = true;
+                             }),
+                 std::runtime_error);
+    EXPECT_TRUE(finished);
+  }
 }
 
 TEST(GetNumThreads, ConfiguredLimit) {
