@@ -380,7 +380,7 @@ class EarlyStopping(TrainingCallback):
         self.maximize = maximize
         self.stopping_history: EvalsLog = {}
         self._min_delta = min_delta
-        if self._min_delta < 0:
+        if numpy.isnan(self._min_delta) or self._min_delta < 0:
             raise ValueError("min_delta must be greater or equal to 0.")
 
         self.current_rounds: int = 0
@@ -406,11 +406,17 @@ class EarlyStopping(TrainingCallback):
 
         def maximize(new: _Score, best: _Score) -> bool:
             """New score should be greater than the old one."""
-            return numpy.greater(get_s(new) - self._min_delta, get_s(best))
+            new_s, best_s = get_s(new), get_s(best)
+            if numpy.isnan(best_s) and not numpy.isnan(new_s):
+                return True
+            return numpy.greater(new_s - self._min_delta, best_s)
 
         def minimize(new: _Score, best: _Score) -> bool:
             """New score should be lesser than the old one."""
-            return numpy.greater(get_s(best) - self._min_delta, get_s(new))
+            new_s, best_s = get_s(new), get_s(best)
+            if numpy.isnan(best_s) and not numpy.isnan(new_s):
+                return True
+            return numpy.greater(best_s - self._min_delta, new_s)
 
         if self.maximize is None:
             # Just to be compatibility with old behavior before 1.3.  We should let

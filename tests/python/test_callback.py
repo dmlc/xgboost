@@ -523,3 +523,28 @@ def test_aggcv() -> None:
     assert by_name["eval-mae"] == pytest.approx((0.4, 0.2))
     with pytest.raises(AssertionError):
         _aggcv(["[0]\ttrain-rmse:0.5", "[1]\ttrain-rmse:0.7"])
+
+
+def test_early_stopping_nan_min_delta_and_recovery() -> None:
+    with pytest.raises(ValueError, match="min_delta"):
+        xgb.callback.EarlyStopping(rounds=2, min_delta=float("nan"))
+
+    class _DummyModel:
+        def __init__(self) -> None:
+            self.attrs: dict[str, str] = {}
+
+        def set_attr(self, **kwargs: str) -> None:
+            self.attrs.update(kwargs)
+
+    for maximize in (False, True):
+        es = xgb.callback.EarlyStopping(rounds=2, maximize=maximize)
+        model = _DummyModel()
+        assert not es._update_rounds(
+            score=float("nan"), name="val", metric="rmse", model=model, epoch=0  # type: ignore[arg-type]
+        )
+        assert not es._update_rounds(
+            score=0.5, name="val", metric="rmse", model=model, epoch=1  # type: ignore[arg-type]
+        )
+        assert model.attrs["best_score"] == "0.5"
+        assert model.attrs["best_iteration"] == "1"
+        assert es.current_rounds == 0
