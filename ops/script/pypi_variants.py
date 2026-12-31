@@ -11,7 +11,10 @@ IN_PATH = os.path.join(PY_PACKAGE, "pyproject.toml.in")
 STUB_IN_PATH = os.path.join(PY_PACKAGE, "pyproject.toml.stub.in")
 OUT_PATH = os.path.join(PY_PACKAGE, "pyproject.toml")
 
-NCCL_WHL = """    \"nvidia-nccl-{0} ; platform_system == 'Linux'\","""
+NCCL_WHL = (
+    r"""    "nvidia-nccl-{} ; platform_system == 'Linux' and """
+    r"""(platform_machine == 'x86_64' or platform_machine == 'aarch64')","""
+)
 
 NAME = "{{ name }}"
 NCCL = "{{ nccl }}"
@@ -71,6 +74,7 @@ def make_pyproject(
         copyfile(readme_cpu, readme)
     else:
         copyfile(readme_dft, readme)
+
     pyproject = pyproject.replace(
         NCCL, NCCL_WHL.format(require_nccl_dep) if require_nccl_dep != "na" else ""
     )

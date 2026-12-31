@@ -152,5 +152,6 @@ __declspec(dllexport)
 void attribute_visible R_init_xgboost(DllInfo *dll) {
   R_registerRoutines(dll, NULL, CallEntries, NULL, NULL);
   R_useDynamicSymbols(dll, FALSE);
+  R_forceSymbols(dll, TRUE);
   XGBInitializeAltrepClass_R(dll);
 }
