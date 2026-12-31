@@ -366,6 +366,48 @@ class TestCallbacks:
         for i in range(1, 10):
             assert (tmp_path / f"model_{i}.pkl").exists()
 
+    def test_all_callbacks_run_on_stop(self) -> None:
+        """A callback stopping the training doesn't skip the ones after it."""
+
+        class Stop(xgb.callback.TrainingCallback):
+            def before_iteration(self, model, epoch: int, evals_log) -> bool:
+                return epoch == 3
+
+            def after_iteration(self, model, epoch: int, evals_log) -> bool:
+                return epoch == 2
+
+        class Record(xgb.callback.TrainingCallback):
+            def __init__(self) -> None:
+                self.before: list = []
+                self.after: list = []
+
+            def before_iteration(self, model, epoch: int, evals_log) -> bool:
+                self.before.append(epoch)
+                return False
+
+            def after_iteration(self, model, epoch: int, evals_log) -> bool:
+                self.after.append(epoch)
+                return False
+
+        X, y, _ = tm.make_regression(64, 4, False)
+        m = xgb.DMatrix(X, y)
+
+        record = Record()
+        booster = xgb.train({}, m, num_boost_round=10, callbacks=[Stop(), record])
+        assert booster.num_boosted_rounds() == 3
+        assert record.before == [0, 1, 2]
+        assert record.after == [0, 1, 2]
+
+        class StopBefore(Stop):
+            def after_iteration(self, model, epoch: int, evals_log) -> bool:
+                return False
+
+        record = Record()
+        booster = xgb.train({}, m, num_boost_round=10, callbacks=[StopBefore(), record])
+        assert booster.num_boosted_rounds() == 3
+        assert record.before == [0, 1, 2, 3]
+        assert record.after == [0, 1, 2]
+
     def test_callback_list(self) -> None:
         @dataclass
         class Counter(xgb.callback.TrainingCallback):
