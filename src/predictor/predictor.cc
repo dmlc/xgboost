@@ -1,5 +1,5 @@
 /**
- * Copyright 2017-2025, XGBoost Contributors
+ * Copyright 2017-2026, XGBoost Contributors
  */
 #include <dmlc/registry.h>  // for DMLC_REGISTRY_LINK_TAG
 
@@ -59,6 +59,8 @@ void InitOutPredictions(Context const* ctx, MetaInfo const& info,
     ValidateBaseMarginShape(info.base_margin_, info.num_row_,
                             model.learner_model_state->OutputLength());
     out_preds->Copy(*base_margin);
+    // `Copy` moves the output to the device of the base margin.
+    out_preds->SetDevice(ctx->Device());
     return;
   }
 
