@@ -496,6 +496,13 @@ def pandas_transform_data(
     data: "PdDataFrame",
 ) -> List[Union[np.ndarray, DfCatAccessor]]:
     """Handle categorical dtype and extension types from pandas."""
+    dtypes = data.dtypes
+    # Read NumPy columns in frame order without creating a Series per column.
+    # This pandas iterator is private and may not be available in all versions.
+    iter_arrays = getattr(type(data), "_iter_column_arrays", None)
+    if iter_arrays is not None and all(isinstance(dt, np.dtype) for dt in dtypes):
+        return [_ensure_np_dtype(col, col.dtype)[0] for col in iter_arrays(data)]
+
     Float32Dtype, Float64Dtype = _lazy_load_pd_floats()
 
     result: List[Union[np.ndarray, DfCatAccessor]] = []
@@ -539,7 +546,7 @@ def pandas_transform_data(
             array = ser.to_numpy(dtype=np.float32, na_value=np.nan)
         return _ensure_np_dtype(array, array.dtype)[0]
 
-    for dtype, (_, ser) in zip(data.dtypes, data.items()):
+    for dtype, (_, ser) in zip(dtypes, data.items()):
         if is_pa_ext_categorical_dtype(dtype):
             raise ValueError(
                 "pyarrow dictionary type is not supported. Use pandas category instead."
