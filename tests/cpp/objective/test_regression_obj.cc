@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 #include <xgboost/context.h>
 #include <xgboost/json.h>
+#include <xgboost/metric.h>
 #include <xgboost/objective.h>
 #include <xgboost/tree_model.h>  // for RegTree
 
@@ -395,6 +396,16 @@ void TestTweedieRegressionBasic(const Context* ctx) {
   auto& preds = io_preds.HostVector();
   for (int i = 0; i < static_cast<int>(io_preds.Size()); ++i) {
     EXPECT_NEAR(preds[i], out_preds[i], 0.01f);
+  }
+
+  // Rounding either power to six significant digits selects the Poisson
+  // endpoint or produces an invalid metric at the excluded upper bound.
+  for (auto power : {"1.0000001", "1.9999999"}) {
+    obj->Configure({{"tweedie_variance_power", power}});
+    auto expected = std::string("tweedie-nloglik@") + power;
+    EXPECT_EQ(obj->DefaultEvalMetric(), expected);
+    std::unique_ptr<Metric> metric{Metric::Create(expected, ctx)};
+    EXPECT_EQ(metric->Name(), expected);
   }
 }
 
