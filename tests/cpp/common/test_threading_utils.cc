@@ -103,17 +103,19 @@ TEST(ParallelFor, Schedules) {
 }
 
 TEST(ParallelFor, ExceptionDrainsTasks) {
-  bool finished{false};
-  EXPECT_THROW(ParallelFor(2, 2,
-                           [&](auto i) {
-                             if (i == 0) {
-                               throw std::runtime_error{"task failed"};
-                             }
-                             std::this_thread::sleep_for(std::chrono::milliseconds{10});
-                             finished = true;
-                           }),
-               std::runtime_error);
-  EXPECT_TRUE(finished);
+  for (auto failing_block : {0, 1}) {
+    bool finished{false};
+    EXPECT_THROW(ParallelFor(2, 2,
+                             [&](auto i) {
+                               if (i == failing_block) {
+                                 throw std::runtime_error{"task failed"};
+                               }
+                               std::this_thread::sleep_for(std::chrono::milliseconds{10});
+                               finished = true;
+                             }),
+                 std::runtime_error);
+    EXPECT_TRUE(finished);
+  }
 }
 
 TEST(GetNumThreads, ConfiguredLimit) {

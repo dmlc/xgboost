@@ -1,0 +1,17 @@
+name: linux_ppc64le_test
+channels:
+- conda-forge
+dependencies:
+- python=3.12
+- cmake
+- ninja
+- c-compiler
+- cxx-compiler
+- gtest
+- pip
+- numpy
+- scipy
+- scikit-learn
+- joblib
+- pytest
+- hypothesis

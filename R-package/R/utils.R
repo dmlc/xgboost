@@ -52,16 +52,16 @@ NVL <- function(x, val) {
 
 .REGRESSION_OBJECTIVES <- function() {
   return(c(
-    "reg:squarederror", "reg:squaredlogerror", "reg:logistic", "reg:pseudohubererror",
-    "reg:absoluteerror", "reg:quantileerror", "reg:expectileerror", "count:poisson",
-    "reg:gamma", "reg:tweedie"
+    "reg:squarederror", "reg:squaredlogerror", "reg:squaredlog1perror", "reg:logistic",
+    "reg:pseudohubererror", "reg:absoluteerror", "reg:quantileerror", "reg:expectileerror",
+    "count:poisson", "reg:gamma", "reg:tweedie"
   ))
 }
 
 .MULTI_TARGET_OBJECTIVES <- function() {
   return(c(
-    "reg:squarederror", "reg:squaredlogerror", "reg:logistic", "reg:pseudohubererror",
-    "reg:quantileerror", "reg:gamma"
+    "reg:squarederror", "reg:squaredlogerror", "reg:squaredlog1perror", "reg:logistic",
+    "reg:pseudohubererror", "reg:quantileerror", "reg:gamma"
   ))
 }
 
@@ -292,6 +292,9 @@ generate.cv.folds <- function(nfold, nrows, stratified, label, group, params) {
       )
     }
     return(generate.group.folds(nfold, group))
+  }
+  if (nrows < nfold) {
+    stop("DMatrix has fewer rows than folds.")
   }
   objective <- params$objective
   if (stratified && !is.character(objective)) {

@@ -2,6 +2,7 @@
  * Copyright 2026, XGBoost Contributors
  */
 #pragma once
+
 #include <dmlc/common.h>  // for OMPException
 #include <dmlc/omp.h>     // for omp_get_thread_num, omp_get_max_threads, omp_in_parallel
 

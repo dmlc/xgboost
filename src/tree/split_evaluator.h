@@ -72,7 +72,7 @@ class TreeEvaluator {
   HostDeviceVector<float> upper_bounds_;
   HostDeviceVector<int32_t> monotone_;
   DeviceOrd device_;
-  bst_target_t n_targets_;
+  bst_target_t const n_targets_;
   bool has_constraint_;
 
   void EnsureBounds(bst_node_t max_nidx, bst_target_t n_targets) {
@@ -117,6 +117,7 @@ class TreeEvaluator {
       monotone_.ConstDeviceSpan();
     }
   }
+  [[nodiscard]] bst_target_t Targets() const { return this->n_targets_; }
 
   template <typename ParamT>
   struct SplitEvaluator {

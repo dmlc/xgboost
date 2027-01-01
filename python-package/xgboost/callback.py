@@ -209,9 +209,8 @@ class CallbackContainer:
         evals: Optional[List[Tuple[DMatrix, str]]],
     ) -> bool:
         """Function called before training iteration."""
-        return any(
-            c.before_iteration(model, epoch, self.history) for c in self.callbacks
-        )
+        stops = [c.before_iteration(model, epoch, self.history) for c in self.callbacks]
+        return any(stops)
 
     def _update_history(
         self,
@@ -267,8 +266,8 @@ class CallbackContainer:
             score: str = model.eval_set(evals, epoch, self.metric, self._output_margin)
             metric_score = _parse_eval_str(score)
             self._update_history(metric_score, epoch)
-        ret = any(c.after_iteration(model, epoch, self.history) for c in self.callbacks)
-        return ret
+        stops = [c.after_iteration(model, epoch, self.history) for c in self.callbacks]
+        return any(stops)
 
 
 class LearningRateScheduler(TrainingCallback):

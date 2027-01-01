@@ -24,6 +24,7 @@
 #include "../split_gain.h"             // for ThresholdLossChange
 #include "expand_entry.h"              // for CPUExpandEntry
 #include "hist_cache.h"                // for BoundedHistCollection
+#include "scan_bins.h"                 // for ReverseBin, PartitionScanSize, PartitionRightSize
 #include "xgboost/base.h"              // for bst_node_t, bst_target_t, bst_feature_t
 #include "xgboost/context.h"           // for Context
 #include "xgboost/linalg.h"            // for Constants, Vector
@@ -68,23 +69,15 @@ class HistEvaluator {
         }
       }();
       auto n_split_targets = kSingleTarget ? 1 : hist.size();
-      // ibegin, iend: smallest/largest cut points for feature fid use int to allow for
-      // value -1
-      bst_bin_t ibegin, iend;
-      if (d_step > 0) {
-        ibegin = static_cast<bst_bin_t>(cut_ptr[fidx]);
-        iend = static_cast<bst_bin_t>(cut_ptr[fidx + 1]);
-      } else {
-        ibegin = static_cast<bst_bin_t>(cut_ptr[fidx + 1]) - 1;
-        iend = static_cast<bst_bin_t>(cut_ptr[fidx]) - 1;
-      }
-      for (bst_bin_t i = ibegin; i != iend; i += d_step) {
+      bst_bin_t begin = cut_ptr[fidx], end = cut_ptr[fidx + 1];
+      for (bst_bin_t pos = begin; pos < end; ++pos) {
+        auto i = d_step > 0 ? pos : RevBinIdx(begin, end, pos);
         if constexpr (kSingleTarget) {
           auto const &bin = hist[0][i];
           // Keep the first threshold. Later empty bins repeat the previous candidate's
           // statistics, and equal gains retain the first threshold within this feature
           // in either scan direction.
-          if (i != ibegin && bin.GetGrad() == 0.0 && bin.GetHess() == 0.0) {
+          if (pos != begin && bin.GetGrad() == 0.0 && bin.GetHess() == 0.0) {
             continue;
           }
         }
@@ -239,16 +232,7 @@ class HistEvaluator {
     bst_bin_t f_begin = cut_ptr[fidx];
     bst_bin_t f_end = cut_ptr[fidx + 1];
     bst_bin_t n_bins_feature{f_end - f_begin};
-    auto n_bins = std::min(param_->max_cat_threshold, n_bins_feature);
-
-    bst_bin_t it_begin, it_end;
-    if (d_step > 0) {
-      it_begin = f_begin;
-      it_end = it_begin + n_bins - 1;
-    } else {
-      it_begin = f_end - 1;
-      it_end = it_begin - n_bins + 1;
-    }
+    auto n_candidates = PartitionScanSize(n_bins_feature, param_->max_cat_threshold);
 
     std::array<GradientPairPrecise, 2> single_sum{};
     // Isolate heap scratch from other workers' candidate buffers.
@@ -258,16 +242,16 @@ class HistEvaluator {
     auto left_sum = linalg::MakeVec(data, n_split_targets);
     auto right_sum = linalg::MakeVec(data + n_split_targets, n_split_targets);
 
-    bst_bin_t best_thresh{-1};
-    for (bst_bin_t i = it_begin; i != it_end; i += d_step) {
-      auto j = i - f_begin;  // index local to current feature
+    bst_bin_t n_right = 0;
+    for (bst_bin_t offset = 0; offset < n_candidates; ++offset) {
+      auto sorted_pos = d_step > 0 ? offset : RevBinIdx(0, n_bins_feature, offset);
+      auto bin = f_begin + sorted_idx[sorted_pos];
       for (bst_target_t t = 0; t < n_split_targets; ++t) {
-        auto f_hist = hist[t].subspan(f_begin, n_bins_feature);
         if (d_step == 1) {
-          right_sum(t) += f_hist[sorted_idx[j]];
+          right_sum(t) += hist[t][bin];
           left_sum(t) = parent_sum(t) - right_sum(t);  // missing on left
         } else {
-          left_sum(t) += f_hist[sorted_idx[j]];
+          left_sum(t) += hist[t][bin];
           right_sum(t) = parent_sum(t) - left_sum(t);  // missing on right
         }
       }
@@ -277,20 +261,18 @@ class HistEvaluator {
       // We don't have a numeric split point, nan here is a dummy split.
       if (p_best->Update(loss_chg, fidx, std::numeric_limits<float>::quiet_NaN(), d_step == 1, true,
                          left_sum, right_sum)) {
-        best_thresh = i;
+        n_right = PartitionRightSize(sorted_pos, d_step > 0);
       }
     }
 
-    if (best_thresh != -1) {
+    if (n_right > 0) {
       auto n = common::CatBitField::ComputeStorageSize(n_bins_feature);
       p_best->cat_bits.assign(n, 0);
       common::CatBitField cat_bits{p_best->cat_bits};
-      bst_bin_t partition = d_step == 1 ? (best_thresh - it_begin + 1) : (best_thresh - f_begin);
-      CHECK_GT(partition, 0);
-      std::for_each(sorted_idx.begin(), sorted_idx.begin() + partition, [&](std::size_t c) {
+      for (auto c : sorted_idx.first(n_right)) {
         auto cat = cut_val[c + f_begin];
         cat_bits.Set(cat);
-      });
+      }
     }
   }
 

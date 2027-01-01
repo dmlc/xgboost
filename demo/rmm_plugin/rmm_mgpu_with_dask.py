@@ -11,7 +11,7 @@ from sklearn.datasets import make_classification
 import xgboost as xgb
 
 
-def main(client):
+def main(client: Client) -> None:
     # Optionally force XGBoost to use RMM for all GPU memory allocation, see ./README.md
     # xgb.set_config(use_rmm=True)
 

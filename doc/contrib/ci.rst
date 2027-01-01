@@ -74,7 +74,7 @@ To make changes to the CI container, carry out the following steps:
 6. Now submit a pull request to `dmlc/xgboost <https://github.com/dmlc/xgboost>`_. The CI will
    run tests using the new container. Verify that all tests pass.
 7. Merge the pull request in ``dmlc/xgboost-devops``. Wait until the CI completes on the ``main`` branch.
-8. Go back to the the pull request for ``dmlc/xgboost`` and change ``ops/pipeline/get-image-tag.sh``
+8. Go back to the pull request for ``dmlc/xgboost`` and change ``ops/pipeline/get-image-tag.sh``
    back to ``IMAGE_TAG=main``.
 9. Merge the pull request in ``dmlc/xgboost``.
 
