@@ -234,6 +234,23 @@ def test_lambdarank_parameters(params):
 
 @pytest.mark.skipif(**tm.no_pandas())
 @pytest.mark.skipif(**tm.no_sklearn())
+@pytest.mark.parametrize("metric", [None, "map@2", ["ndcg", "map@2"]])
+def test_ranker_score_after_load(metric) -> None:
+    import pandas as pd
+
+    X, y, qid, _ = make_ltr(128, 4, 4, 1)
+    df = pd.DataFrame(X)
+    df["qid"] = qid
+    ranker = xgboost.XGBRanker(n_estimators=3, eval_metric=metric)
+    ranker.fit(df, y)
+
+    loaded = xgboost.XGBRanker(eval_metric=metric)
+    loaded.load_model(ranker.get_booster().save_raw())
+    assert loaded.score(df, y) == ranker.score(df, y)
+
+
+@pytest.mark.skipif(**tm.no_pandas())
+@pytest.mark.skipif(**tm.no_sklearn())
 def test_unbiased() -> None:
     import pandas as pd
     from sklearn.model_selection import train_test_split
