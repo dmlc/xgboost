@@ -465,6 +465,7 @@ class TestPandas:
         )
         m = xgb.DMatrix(df)
         assert m.feature_types == ["float", "int", "i", "float"]
+        assert m.num_nonmissing() == df.size - 1
         np.testing.assert_array_equal(
             m.get_data().toarray(), [[0.5, 1, 1, 3.5], [0, 2, 0, 4.5]]
         )
