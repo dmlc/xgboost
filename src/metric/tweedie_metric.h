@@ -8,12 +8,12 @@
 
 #include <cmath>    // for exp, log
 #include <cstdlib>  // for atof
-#include <sstream>  // for ostringstream
 #include <string>   // for string
 
+#include "../common/tweedie.h"   // for TweedieMetricName
 #include "elementwise_metric.h"  // for elementwise kernels
 #include "poisson_metric.h"      // for PoissonNegLogLikNoConst
-#include "xgboost/base.h"        // for bst_float, kRtEps
+#include "xgboost/base.h"        // for bst_float
 
 namespace xgboost::metric {
 struct EvalTweedieNLogLik {
@@ -24,9 +24,7 @@ struct EvalTweedieNLogLik {
   }
   [[nodiscard]] const char* Name() const {
     static thread_local std::string name;
-    std::ostringstream os;
-    os << "tweedie-nloglik@" << rho_;
-    name = os.str();
+    name = common::TweedieMetricName(rho_);
     return name.c_str();
   }
 
