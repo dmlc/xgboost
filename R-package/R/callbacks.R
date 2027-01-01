@@ -759,6 +759,9 @@ xgb.cb.early.stop <- function(
       return(FALSE)
     },
     f_after_training = function(env, model, data, evals, iteration, final_feval, prev_cb_res) {
+      if (!env$checked_evnames) {
+        return(prev_cb_res)
+      }
       if (inherits(model, "xgb.Booster") && env$save_best && env$best_iteration < iteration) {
         # Note: it loses the attributes after being sliced,
         # so they have to be re-assigned afterwards.
