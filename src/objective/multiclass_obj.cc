@@ -9,7 +9,7 @@
 
 #include <algorithm>  // for max, min
 #include <cassert>    // for assert
-#include <cmath>      // for expf, fmaxf
+#include <cmath>      // for expf, fabsf
 #include <cstddef>    // for size_t
 #include <cstdint>    // for int32_t, int64_t
 #include <limits>     // for numeric_limits
@@ -21,7 +21,7 @@
 #include "../common/math.h"             // for FindMaxIndex, Softmax
 #include "../common/optional_weight.h"  // for OptionalWeights
 #include "../common/stats.h"            // for Mean
-#include "../common/threading_utils.h"  // for ParallelFor
+#include "../common/threading_utils.h"  // for MemStackAllocator, ParallelFor, ParallelForBlock
 #include "multiclass_param.h"           // for SoftmaxMultiClassParam
 #include "xgboost/json.h"               // for FromJson, Json, String, ToJson
 #include "xgboost/logging.h"            // for CHECK
@@ -32,40 +32,85 @@ DMLC_REGISTRY_FILE_TAG(multiclass_obj);
 DMLC_REGISTER_PARAMETER(SoftmaxMultiClassParam);
 
 namespace {
+constexpr std::size_t kSoftmaxStackBufferSize = 256;
+constexpr std::int64_t kMaxExactFloatClass = std::int64_t{1} << 24;
+constexpr float kMinHess = 1e-16f;
+
 void MulticlassGradientCpu(Context const* ctx, HostDeviceVector<float> const& preds,
                            MetaInfo const& info, std::int64_t n_classes,
                            linalg::Matrix<GradientPair>* out_gpair) {
   auto n_samples = info.num_row_;
-  auto predt =
-      linalg::MakeTensorView(DeviceOrd::CPU(), preds.ConstHostSpan(), n_samples, n_classes);
+  auto const* XGBOOST_RESTRICT preds_ptr = preds.ConstHostSpan().data();
   auto labels = info.labels.HostView();
   common::OptionalWeights weights{info.weights_.ConstHostSpan()};
   out_gpair->SetDevice(DeviceOrd::CPU());
   out_gpair->Reshape(n_samples, n_classes);
   auto gpair = out_gpair->HostView();
+  auto* XGBOOST_RESTRICT gpair_ptr = gpair.Values().data();
+  auto const n_classes_u = static_cast<std::size_t>(n_classes);
 
-  common::ParallelFor(n_samples, ctx->Threads(), [&](std::size_t row) {
-    auto point = predt.Slice(row, linalg::All());
-    float wmax = std::numeric_limits<float>::lowest();
-    for (std::size_t k{0}; k < point.Size(); ++k) {
-      wmax = fmaxf(point(k), wmax);
-    }
-    double wsum{0.0};
-    for (std::size_t k{0}; k < point.Size(); ++k) {
-      wsum += expf(point(k) - wmax);
-    }
-    auto label = labels(row, 0);
-    auto weight = weights[row];
-    for (std::int64_t k{0}; k < n_classes; ++k) {
-      auto probability = expf(point(k) - wmax) / static_cast<float>(wsum);
-      auto grad = label == k ? probability - 1.0f : probability;
+  common::ParallelForBlock(n_samples, ctx->Threads(), [&](common::Range1d r) {
+    common::MemStackAllocator<float, kSoftmaxStackBufferSize> exps_buf(n_classes_u);
+    float* XGBOOST_RESTRICT exps = exps_buf.data();
+
+    for (std::size_t row = r.begin(); row < r.end(); ++row) {
+      float const* XGBOOST_RESTRICT point = preds_ptr + row * n_classes_u;
+      GradientPair* XGBOOST_RESTRICT row_gpair = gpair_ptr + row * n_classes_u;
+
+      // Equivalent to fmaxf(point[k], wmax): wmax starts non-NaN (lowest()), so NaN
+      // inputs leave wmax unchanged without a per-element libm call.
+      float wmax = std::numeric_limits<float>::lowest();
+      for (std::size_t k{0}; k < n_classes_u; ++k) {
+        float const v = point[k];
+        wmax = v > wmax ? v : wmax;
+      }
+
+      double wsum{0.0};
+      for (std::size_t k{0}; k < n_classes_u; ++k) {
+        float const e = expf(point[k] - wmax);
+        exps[k] = e;
+        wsum += e;
+      }
+
+      float const denom = static_cast<float>(wsum);
+      auto const label = labels(row, 0);
+      auto const weight = weights[row];
+
       // Absolute-residual pseudo-Hessian |p - y|.  Because sum|g| >= |sum g| in every
       // leaf, the leaf value -G/H is bounded by 1, and the curvature never vanishes on a
       // mis-predicted class.  The diagonal-dominance bound 2p(1-p) used previously
       // collapses to ~0 for rare classes while the gradient stays O(1), producing
       // unbounded leaf values at small reg_lambda.
-      auto hess = fmaxf(fabsf(grad) * weight, 1e-16f);
-      gpair(row, k) = {grad * weight, hess};
+      //
+      // Because kMinHess > 0 is non-NaN, `abs_grad_w > kMinHess ? abs_grad_w : kMinHess`
+      // matches fmaxf(abs_grad_w, kMinHess) bit-for-bit on all IEEE-754 inputs.
+      if (n_classes <= kMaxExactFloatClass) {
+        for (std::size_t k{0}; k < n_classes_u; ++k) {
+          float const probability = exps[k] / denom;
+          float const abs_grad_w = fabsf(probability) * weight;
+          float const hess = abs_grad_w > kMinHess ? abs_grad_w : kMinHess;
+          row_gpair[k] = {probability * weight, hess};
+        }
+        if (label >= 0.0f && label < static_cast<float>(n_classes)) {
+          auto const label_idx = static_cast<std::size_t>(label);
+          if (static_cast<float>(label_idx) == label) {
+            float const probability = exps[label_idx] / denom;
+            float const grad = probability - 1.0f;
+            float const abs_grad_w = fabsf(grad) * weight;
+            float const hess = abs_grad_w > kMinHess ? abs_grad_w : kMinHess;
+            row_gpair[label_idx] = {grad * weight, hess};
+          }
+        }
+      } else {
+        for (std::int64_t k{0}; k < n_classes; ++k) {
+          auto const ku = static_cast<std::size_t>(k);
+          float const probability = exps[ku] / denom;
+          float const grad = label == k ? probability - 1.0f : probability;
+          float const abs_grad_w = fabsf(grad) * weight;
+          float const hess = abs_grad_w > kMinHess ? abs_grad_w : kMinHess;
+          row_gpair[ku] = {grad * weight, hess};
+        }
+      }
     }
   });
 }
