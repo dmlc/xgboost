@@ -2242,6 +2242,17 @@ class XGBRanker(XGBRankerMixIn, XGBModel):
         if "rank:" not in objective:
             raise ValueError("please use XGBRanker for ranking task")
 
+    def _load_model_attributes(self, config: dict) -> None:
+        super()._load_model_attributes(config)
+        # Model files omit evaluation metrics, but score() uses the booster's metrics.
+        _, _, params = self._configure_fit(None, {})
+        if "eval_metric" in params:
+            # Explicit NDCG metrics do not inherit the objective's gain function.
+            ranking = config["learner"]["objective"].get("lambdarank_param", {})
+            if "ndcg_exp_gain" in ranking:
+                params["ndcg_exp_gain"] = ranking["ndcg_exp_gain"]
+            self.get_booster().set_param(_configure_metrics(params))
+
     def _create_ltr_dmatrix(
         self, ref: Optional[DMatrix], data: ArrayLike, qid: ArrayLike, **kwargs: Any
     ) -> DMatrix:
