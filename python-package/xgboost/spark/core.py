@@ -775,6 +775,13 @@ class _SparkXGBEstimator(Estimator, _SparkXGBParams, MLReadable, MLWritable):
                 features_cols = _validate_and_convert_feature_col_as_float_col_list(
                     dataset, features_cols_names
                 )
+                if alias.weight in features_cols_names:
+                    # Keep feature columns separate from the worker's weight column.
+                    features_cols_names = [f"f{i}" for i in range(len(features_cols))]
+                    features_cols = [
+                        c.alias(name)
+                        for c, name in zip(features_cols, features_cols_names)
+                    ]
                 select_cols.extend(features_cols)
             else:
                 features_array_col = _validate_and_convert_feature_col_as_array_col(
@@ -1035,6 +1042,9 @@ class _SparkXGBEstimator(Estimator, _SparkXGBParams, MLReadable, MLWritable):
             train_call_kwargs_params,
             dmatrix_kwargs,
         ) = self._get_xgb_parameters(dataset)
+        feature_names = self.getOrDefault(self.features_cols)
+        if feature_names and feature_prop.features_cols_names != feature_names:
+            dmatrix_kwargs.setdefault("feature_names", feature_names)
 
         run_on_gpu = self._run_on_gpu(dataset.sparkSession)
 
