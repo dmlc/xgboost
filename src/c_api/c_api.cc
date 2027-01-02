@@ -1359,6 +1359,27 @@ XGB_DLL int XGBoosterPredictFromDense(BoosterHandle handle, char const *data,
   API_END();
 }
 
+XGB_DLL int XGBoosterPredictFromMat(BoosterHandle handle, float const *values,
+                                    xgboost::bst_ulong nrow, xgboost::bst_ulong ncol,
+                                    char const *config, DMatrixHandle m,
+                                    xgboost::bst_ulong const **out_shape,
+                                    xgboost::bst_ulong *out_dim, float const **out_result) {
+  API_BEGIN();
+  CHECK_HANDLE();
+  xgboost_CHECK_C_ARG_PTR(values);
+  CHECK_GT(ncol, 0);
+  CHECK_LE(ncol, std::numeric_limits<xgboost::bst_feature_t>::max());
+  CHECK_LE(nrow, std::numeric_limits<std::size_t>::max() / sizeof(float) / ncol);
+  auto proxy =
+      m ? std::dynamic_pointer_cast<data::DMatrixProxy>(*static_cast<std::shared_ptr<DMatrix> *>(m))
+        : std::make_shared<data::DMatrixProxy>();
+  CHECK(proxy) << "Invalid input type for inplace predict.";
+  proxy->SetDense(values, nrow, ncol);
+  auto *learner = static_cast<xgboost::Learner *>(handle);
+  InplacePredictImpl(proxy, config, learner, out_shape, out_dim, out_result);
+  API_END();
+}
+
 XGB_DLL int XGBoosterPredictFromColumnar(BoosterHandle handle, char const *array_interface,
                                          char const *c_json_config, DMatrixHandle m,
                                          xgboost::bst_ulong const **out_shape,

@@ -1232,6 +1232,28 @@ XGB_DLL int XGBoosterPredictFromDense(BoosterHandle handle, char const *values, 
  */
 
 /**
+ * @brief In-place prediction from a contiguous row-major CPU buffer of floats.
+ *
+ * @note As with @ref XGBoosterPredictFromDense, a CUDA booster falls back to DMatrix prediction.
+ *
+ * @param handle     Booster handle.
+ * @param values     Pointer to nrow * ncol floats, valid for the duration of the call.
+ * @param nrow       Number of samples.
+ * @param ncol       Number of features per sample.
+ * @param config     Prediction configuration as in @ref XGBoosterPredictFromDense.
+ * @param m          Optional proxy DMatrix with meta info, or NULL.
+ * @param out_shape  See @ref XGBoosterPredictFromDense.
+ * @param out_dim    See @ref XGBoosterPredictFromDense.
+ * @param out_result See @ref XGBoosterPredictFromDense.
+ *
+ * @return 0 on success, -1 on failure.
+ */
+XGB_DLL int XGBoosterPredictFromMat(BoosterHandle handle, float const *values, bst_ulong nrow,
+                                    bst_ulong ncol, char const *config, DMatrixHandle m,
+                                    bst_ulong const **out_shape, bst_ulong *out_dim,
+                                    float const **out_result);
+
+/**
  * @brief Inplace prediction from CPU columnar data. (Table)
  *
  * @note If the booster is configured to run on a CUDA device, XGBoost falls back to run

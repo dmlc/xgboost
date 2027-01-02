@@ -88,6 +88,7 @@ class DMatrixProxy : public DMatrix {
    */
   void SetColumnar(StringView data);
   void SetArray(StringView data);
+  void SetDense(float const* data, bst_idx_t n_rows, bst_feature_t n_cols);
   void SetCsr(char const* c_indptr, char const* c_indices, char const* c_values,
               bst_feature_t n_features, bool on_host);
 
@@ -212,7 +213,7 @@ decltype(auto) DispatchAny(Context const* ctx, std::any x, Fn&& fn, bool* type_e
       return fn(value);
     } else {
       auto value = std::any_cast<AddPtrT<DenseAdapter>>(x);
-      fn(value);
+      return fn(value);
     }
   } else if (x.type() == typeid(AddPtrT<ArrayAdapter>)) {
     has_type();

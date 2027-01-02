@@ -1,5 +1,5 @@
 /**
- * Copyright 2021-2025, XGBoost Contributors
+ * Copyright 2021-2026, XGBoost Contributors
  */
 
 #include "proxy_dmatrix.h"
@@ -9,7 +9,7 @@
 #include <utility>      // for move
 
 #include "../common/type.h"   // for GetValueT
-#include "adapter.h"          // for ColumnarAdapter
+#include "adapter.h"          // for ColumnarAdapter, DenseAdapter
 #include "xgboost/context.h"  // for Context
 #include "xgboost/data.h"     // for DMatrix
 #include "xgboost/logging.h"
@@ -33,6 +33,13 @@ void DMatrixProxy::SetArray(StringView data) {
   this->Info().num_col_ = adapter->NumColumns();
   this->Info().num_row_ = adapter->NumRows();
   this->batch_ = std::move(adapter);
+  this->ctx_.Init(Args{{"device", DeviceSym::CPU()}});
+}
+
+void DMatrixProxy::SetDense(float const *data, bst_idx_t n_rows, bst_feature_t n_cols) {
+  this->batch_ = std::make_shared<DenseAdapter>(data, n_rows, n_cols);
+  this->Info().num_row_ = n_rows;
+  this->Info().num_col_ = n_cols;
   this->ctx_.Init(Args{{"device", DeviceSym::CPU()}});
 }
 
