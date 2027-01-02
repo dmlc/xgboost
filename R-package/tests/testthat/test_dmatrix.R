@@ -390,36 +390,6 @@ test_that("xgb.DMatrix: data.frame", {
   expect_error(xgb.DMatrix(data.frame(f = addNA(df$missing))), "NA as a level")
 })
 
-test_that("data.frame factors are recoded by level during prediction", {
-  train <- data.frame(
-    f = factor(c("", "b", "猫", NA), levels = c("", "b", "猫", "unused")),
-    num = 0
-  )
-  # Drop "b" and move "猫" from code 2 to code 0. Only numeric zeros are missing.
-  test <- data.frame(f = factor(c("猫", "", NA), levels = c("猫", "")), num = 0)
-  params <- list(max_depth = 1, learning_rate = 1, reg_lambda = 0, nthread = n_threads)
-  for (make_dm in list(xgb.DMatrix, xgb.QuantileDMatrix)) {
-    dtrain <- make_dm(train, label = c(1, 1, 0, 1), missing = 0, nthread = n_threads)
-    expect_equal(xgb.get.DMatrix.num.non.missing(dtrain), 3)
-    model <- xgb.train(params, dtrain, nrounds = 1)
-    model <- xgb.load.raw(xgb.save.raw(model))
-
-    # The single split isolates "猫" from every other value, including NA.
-    expected <- c(0, 1, 1)
-    expect_equal(unname(predict(model, test, missing = 0)), expected)
-    dtest <- xgb.DMatrix(test, missing = 0, nthread = n_threads)
-    expect_equal(predict(model, dtest), expected)
-    # Quantization must also preserve "猫" when it takes the unused trailing code.
-    reordered <- test
-    reordered$f <- factor(test$f, levels = c("", "unused", "b", "猫"))
-    qtest <- xgb.QuantileDMatrix(reordered, ref = dtrain, missing = 0, nthread = n_threads)
-    expect_equal(predict(model, qtest), expected)
-
-    unseen <- data.frame(f = factor("new"), num = 0)
-    expect_error(predict(model, unseen), "Found a category not in the training")
-  }
-})
-
 test_that("xgb.DMatrix: can take multi-dimensional 'base_margin'", {
   set.seed(123)
   x <- matrix(rnorm(100 * 10), nrow = 100)

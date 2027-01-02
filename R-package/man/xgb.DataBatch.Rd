@@ -30,8 +30,8 @@ as such - see the documentation for parameter \code{missing} in \code{\link[=xgb
 for details on this.
 \item \code{data.frame}, with the same types as supported by 'xgb.DMatrix' and same
 conversions applied to it. See the documentation for parameter \code{data} in
-\code{\link[=xgb.DMatrix]{xgb.DMatrix()}} for details on it. Use the same factor levels in the same order
-across all batches.
+\code{\link[=xgb.DMatrix]{xgb.DMatrix()}} for details. If factor levels vary across batches, pass the
+same \code{\link[=xgb.get.categories]{xgb.get.categories()}} result as \code{feature_types} in every batch.
 \item CSR matrices, as class \code{dgRMatrix} from package "Matrix".
 }}
 
@@ -56,11 +56,13 @@ must be the same as in the DMatrix construction, regardless of the column names.
 
 \item{feature_types}{Set types for features.
 
-If \code{data} is a \code{data.frame} and passing \code{feature_types} is not supplied,
-feature types will be deduced automatically from the column types.
+For a \code{data.frame}, XGBoost infers feature types from the columns. To reuse the
+factor encoding from a model or training DMatrix, pass the result of
+\code{\link[=xgb.get.categories]{xgb.get.categories()}} as \code{feature_types}. Keep columns in the same order.
+Factor levels can appear in any order and can be a subset of the original levels.
 
-Otherwise, one can pass a character vector with the same length as number of columns in \code{data},
-with the following possible values:
+To specify types manually, pass a character vector with one entry per column.  The
+supported values are
 \itemize{
 \item "c", which represents categorical columns.
 \item "q", which represents numeric columns.

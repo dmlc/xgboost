@@ -72,14 +72,18 @@ XGB_DLL SEXP XGDMatrixCreateFromURI_R(SEXP uri, SEXP silent);
  */
 XGB_DLL SEXP XGDMatrixCreateFromMat_R(SEXP mat, SEXP missing, SEXP n_threads);
 
+/** @brief Copy the reference categories from a booster or DMatrix for dataframe construction. */
+XGB_DLL SEXP XGBGetCategories_R(SEXP handle, SEXP is_booster);
+
 /**
  * @brief Create matrix content from a data frame.
- * @param data R data.frame object
+ * @param df Encoded data frame columns
  * @param missing which value to represent missing value
- * @param n_threads Number of threads used to construct DMatrix from dense matrix.
+ * @param n_threads Number of threads used to construct DMatrix.
+ * @param ref_categories Optional reference categories
  * @return created dmatrix
  */
-XGB_DLL SEXP XGDMatrixCreateFromDF_R(SEXP df, SEXP missing, SEXP n_threads);
+XGB_DLL SEXP XGDMatrixCreateFromDF_R(SEXP df, SEXP missing, SEXP n_threads, SEXP ref_categories);
 
 /*!
  * \brief create a matrix content from CSC format
@@ -186,11 +190,12 @@ XGB_DLL SEXP XGProxyDMatrixSetDataDense_R(SEXP handle, SEXP R_mat);
 XGB_DLL SEXP XGProxyDMatrixSetDataCSR_R(SEXP handle, SEXP lst);
 
 /*!
- * \brief Set dense matrix data on a proxy dmatrix
+ * \brief Set data frame columns on a proxy dmatrix
  * \param handle R externalptr pointing to a ProxyDMatrix
- * \param lst R list or data.frame object containing its columns as numeric vectors
+ * \param lst Encoded data frame columns
+ * \param ref_categories Optional reference categories
  */
-XGB_DLL SEXP XGProxyDMatrixSetDataColumnar_R(SEXP handle, SEXP lst);
+XGB_DLL SEXP XGProxyDMatrixSetDataColumnar_R(SEXP handle, SEXP lst, SEXP ref_categories);
 
 /*!
  * \brief Create a DMatrix from a DataIter with callbacks

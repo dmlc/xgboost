@@ -55,7 +55,7 @@ Supported input types are as follows:
 XGBoost converts factors to zero-based codes and saves their levels in the model.
 At prediction time, factor levels can be reordered or omitted. New levels cause an error.
 Factors must have at least one level. Missing observations are supported, but \code{NA} cannot
-itself be a level. For training continuation, keep the original levels in the same order.
+itself be a level.
 
 Other column types are not supported.
 \itemize{
@@ -98,11 +98,13 @@ must be the same as in the DMatrix construction, regardless of the column names.
 
 \item{feature_types}{Set types for features.
 
-If \code{data} is a \code{data.frame} and passing \code{feature_types} is not supplied,
-feature types will be deduced automatically from the column types.
+For a \code{data.frame}, XGBoost infers feature types from the columns. To reuse the
+factor encoding from a model or training DMatrix, pass the result of
+\code{\link[=xgb.get.categories]{xgb.get.categories()}} as \code{feature_types}. Keep columns in the same order.
+Factor levels can appear in any order and can be a subset of the original levels.
 
-Otherwise, one can pass a character vector with the same length as number of columns in \code{data},
-with the following possible values:
+To specify types manually, pass a character vector with one entry per column.  The
+supported values are
 \itemize{
 \item "c", which represents categorical columns.
 \item "q", which represents numeric columns.
@@ -148,10 +150,8 @@ a deprecated or renamed argument, a warning or error will be thrown depending on
 deprecation warnings will become errors. Please use only arguments that form part of
 the function signature.}
 
-\item{ref}{The training dataset that provides quantile information, needed when creating
-validation/test dataset with \code{\link[=xgb.QuantileDMatrix]{xgb.QuantileDMatrix()}}. Supplying the training DMatrix
-as a reference means that the same quantisation applied to the training data is
-applied to the validation/test data}
+\item{ref}{Training DMatrix whose quantile cuts to reuse for validation or test data.
+To also reuse its factor encoding, set \code{feature_types = xgb.get.categories(ref)}.}
 
 \item{max_bin}{The number of histogram bin, should be consistent with the training parameter
 \code{max_bin}.

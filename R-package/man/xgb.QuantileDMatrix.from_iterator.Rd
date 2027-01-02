@@ -31,10 +31,8 @@ This should not pose any problem for \code{numeric} types, since they do have an
 
 \item{nthread}{Number of threads used for creating DMatrix.}
 
-\item{ref}{The training dataset that provides quantile information, needed when creating
-validation/test dataset with \code{\link[=xgb.QuantileDMatrix]{xgb.QuantileDMatrix()}}. Supplying the training DMatrix
-as a reference means that the same quantisation applied to the training data is
-applied to the validation/test data}
+\item{ref}{Training DMatrix whose quantile cuts to reuse for validation or test data.
+To also reuse its factor encoding, set \code{feature_types = xgb.get.categories(ref)}.}
 
 \item{max_bin}{The number of histogram bin, should be consistent with the training parameter
 \code{max_bin}.

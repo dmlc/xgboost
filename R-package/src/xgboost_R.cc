@@ -163,7 +163,7 @@ SEXP SafeAllocInteger(size_t size, SEXP continuation_token) {
   return "";
 }
 
-[[nodiscard]] std::string MakeArrayInterfaceFromRDataFrame(SEXP R_df) {
+[[nodiscard]] std::string MakeArrayInterfaceFromRDataFrame(SEXP R_df, SEXP ref_categories) {
   auto make_vec = [&](auto const *ptr, std::size_t len) {
     auto v = xgboost::linalg::MakeVec(ptr, len);
     return xgboost::linalg::ArrayInterface(v);
@@ -193,6 +193,17 @@ SEXP SafeAllocInteger(size_t size, SEXP continuation_token) {
   }
 
   xgboost::Json jinterface{std::move(array)};
+  if (!Rf_isNull(ref_categories)) {
+    CHECK(TYPEOF(ref_categories) == EXTPTRSXP &&
+          R_ExternalPtrTag(ref_categories) == Rf_install("xgb.Categories") &&
+          R_ExternalPtrAddr(ref_categories))
+        << "Invalid reference categories. Extract them again with xgb.get.categories().";
+    xgboost::Json df{xgboost::Object{}};
+    df["columns"] = std::move(jinterface);
+    df["ref_categories"] =
+        xgboost::Integer{reinterpret_cast<std::intptr_t>(R_ExternalPtrAddr(ref_categories))};
+    return xgboost::Json::Dump(df);
+  }
   return xgboost::Json::Dump(jinterface);
 }
 
@@ -330,7 +341,27 @@ void _DMatrixFinalizer(SEXP ext) {
   R_ClearExternalPtr(ext);
   R_API_END();
 }
+
+void CategoriesFinalizer(SEXP ext) {
+  if (auto handle = R_ExternalPtrAddr(ext)) {
+    CHECK_CALL(XGBCategoriesFree(handle));
+    R_ClearExternalPtr(ext);
+  }
+}
 } /* namespace */
+
+XGB_DLL SEXP XGBGetCategories_R(SEXP handle, SEXP is_booster) {
+  SEXP ret = Rf_protect(R_MakeExternalPtr(nullptr, Rf_install("xgb.Categories"), R_NilValue));
+  CategoriesHandle cats{nullptr};
+  auto get_categories = Rf_asLogical(is_booster) ? XGBoosterGetCategories : XGDMatrixGetCategories;
+  CHECK_CALL(get_categories(R_ExternalPtrAddr(handle), nullptr, &cats));
+  if (cats) {
+    R_SetExternalPtrAddr(ret, cats);
+    R_RegisterCFinalizerEx(ret, CategoriesFinalizer, TRUE);
+  }
+  Rf_unprotect(1);
+  return cats ? ret : R_NilValue;
+}
 
 XGB_DLL SEXP XGBSetGlobalConfig_R(SEXP json_str) {
   R_API_BEGIN();
@@ -385,14 +416,14 @@ XGB_DLL SEXP XGDMatrixCreateFromMat_R(SEXP mat, SEXP missing, SEXP n_threads) {
   return ret;
 }
 
-XGB_DLL SEXP XGDMatrixCreateFromDF_R(SEXP df, SEXP missing, SEXP n_threads) {
+XGB_DLL SEXP XGDMatrixCreateFromDF_R(SEXP df, SEXP missing, SEXP n_threads, SEXP ref_categories) {
   SEXP ret = Rf_protect(R_MakeExternalPtr(nullptr, R_NilValue, R_NilValue));
   R_API_BEGIN();
 
   DMatrixHandle handle;
   std::int32_t rc{0};
   {
-    const std::string sinterface = MakeArrayInterfaceFromRDataFrame(df);
+    const std::string sinterface = MakeArrayInterfaceFromRDataFrame(df, ref_categories);
     xgboost::Json jconfig{xgboost::Object{}};
     jconfig["missing"] = Rf_asReal(missing);
     jconfig["nthread"] = Rf_asInteger(n_threads);
@@ -692,12 +723,12 @@ XGB_DLL SEXP XGProxyDMatrixSetDataCSR_R(SEXP handle, SEXP lst) {
   return R_NilValue;
 }
 
-XGB_DLL SEXP XGProxyDMatrixSetDataColumnar_R(SEXP handle, SEXP lst) {
+XGB_DLL SEXP XGProxyDMatrixSetDataColumnar_R(SEXP handle, SEXP lst, SEXP ref_categories) {
   R_API_BEGIN();
   DMatrixHandle proxy_dmat = R_ExternalPtrAddr(handle);
   int res_code;
   {
-    std::string sinterface = MakeArrayInterfaceFromRDataFrame(lst);
+    std::string sinterface = MakeArrayInterfaceFromRDataFrame(lst, ref_categories);
     res_code = XGProxyDMatrixSetDataColumnar(proxy_dmat, sinterface.c_str());
   }
   CHECK_CALL(res_code);
@@ -1309,7 +1340,7 @@ SEXP XGBoosterPredictGeneric(SEXP handle, SEXP input_data, SEXP json_config,
             GetProxyDMatrixWithBaseMargin(base_margin);
         DMatrixHandle proxy_dmat_handle = proxy_dmat.get() ? proxy_dmat->get_handle() : nullptr;
 
-        const std::string df_str = MakeArrayInterfaceFromRDataFrame(input_data);
+        const std::string df_str = MakeArrayInterfaceFromRDataFrame(input_data, R_NilValue);
 
         xgboost::StringView json_str(c_json_config);
         xgboost::Json new_json = xgboost::Json::Load(json_str);

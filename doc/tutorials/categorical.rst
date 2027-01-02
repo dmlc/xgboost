@@ -186,8 +186,8 @@ Auto-recoding (Data Consistency)
 
 .. versionchanged:: 3.6
 
-  The **R** interface saves factor levels and automatically recodes factors during
-  prediction.
+  The **R** interface saves factor levels and supports recoding for prediction and
+  training continuation.
 
 XGBoost identifies categorical features from dataframe column types or the
 ``feature_types`` parameter. For manually encoded features, XGBoost only sees the codes.
@@ -228,6 +228,12 @@ encoder. To clarify, the type here refers to the type of the name of categories 
   # depending on the dataframe implementation, it can be signed or unsigned.
   {5: 0, 1: 1, 3: 2, 7: 3}
 
+In **R**, use factors in a data frame to let XGBoost save the levels in the model.
+XGBoost matches factor levels by name, so the test data can omit or reorder levels.  A new
+level raises an error. Only missing observations (``NA``) are missing in a factor, even
+when a code equals the ``missing`` parameter. For older R models without saved levels,
+keep the original levels in the same order.
+
 Internally, XGBoost attempts to extract the categories from the dataframe inputs. For
 inference (predict), the re-coding happens on the fly and there's no data copy (baring
 some internal transformations performed by the dataframe itself). For training
@@ -235,30 +241,74 @@ continuation however, re-coding requires some extra steps if you are using the n
 interface. The sklearn interface and the Dask interface can handle training continuation
 automatically. Last, please note that using the re-coder with the native interface is
 still experimental. It's ready for testing, but we want to observe the feature usage for a
-period of time and might make some breaking changes if needed. The following is a snippet
-of using the native interface:
+period of time and might make some breaking changes if needed.
 
-.. code-block:: python
+==========
+Prediction
+==========
 
-  import pandas as pd
+When the new data omits ``"b"``, ``"c"`` moves from the third category to the second.
+XGBoost matches ``"c"`` to its original code automatically.
 
-  X = pd.DataFrame()
-  Xy = xgboost.QuantileDMatrix(X, y, enable_categorical=True)
-  booster = xgboost.train({}, Xy)
+.. tabs::
 
-  # XGBoost can handle re-coding for inference without user intervention
-  X_new = pd.DataFrame()
-  booster.inplace_predict(X_new)
+    .. code-tab:: python
 
-  # Get categories saved in the model for training continuation
-  categories = booster.get_categories()
-  # Use saved categories as a reference for re-coding.
-  # Training continuation requires a re-coded DMatrix, pass the categories as feature_types
-  Xy_new = xgboost.QuantileDMatrix(
-    X_new, y_new, feature_types=categories, enable_categorical=True, ref=Xy
-  )
-  booster_1 = xgboost.train({}, Xy_new, xgb_model=booster)
+        import pandas as pd
+        import xgboost as xgb
 
+        X = pd.DataFrame({"f": pd.Categorical(["a", "b", "c"])})
+        dtrain = xgb.QuantileDMatrix(X, label=[0, 0, 1], enable_categorical=True)
+        booster = xgb.train({}, dtrain, num_boost_round=2)
+
+        X_new = pd.DataFrame({"f": pd.Categorical(["a", "c"])})
+        booster.inplace_predict(X_new)
+
+    .. code-tab:: r R
+
+        library(xgboost)
+
+        X <- data.frame(f = factor(c("a", "b", "c")))
+        dtrain <- xgb.QuantileDMatrix(X, label = c(0, 0, 1))
+        booster <- xgb.train(data = dtrain, nrounds = 2)
+
+        X_new <- data.frame(f = factor(c("a", "c")))
+        predict(booster, X_new)
+
+===================
+Continuing training
+===================
+
+To continue training with the native interface, pass the original encoding through
+``feature_types`` when constructing the new DMatrix. This keeps category codes consistent
+across trees. For a ``QuantileDMatrix``, use ``ref`` to reuse the training quantile cuts.
+
+.. tabs::
+
+    .. code-tab:: python
+
+        dnew = xgb.QuantileDMatrix(
+            X_new,
+            label=[0, 1],
+            feature_types=booster.get_categories(),
+            enable_categorical=True,
+            ref=dtrain,
+        )
+        booster = xgb.train({}, dnew, num_boost_round=2, xgb_model=booster)
+
+    .. code-tab:: r R
+
+        dnew <- xgb.QuantileDMatrix(
+          X_new,
+          label = c(0, 1),
+          feature_types = xgb.get.categories(booster),
+          ref = dtrain
+        )
+        booster <- xgb.train(data = dnew, nrounds = 2, xgb_model = booster)
+
+You can also reuse the training DMatrix's encoding with
+``feature_types=dtrain.get_categories()`` in Python or
+``feature_types = xgb.get.categories(dtrain)`` in R.
 
 No extra step is required for using the scikit-learn interface as long as the inputs are
 dataframes. During training continuation, XGBoost will either extract the categories from
@@ -276,6 +326,10 @@ In addition to the notes above, there's a `blog post
 <https://developer.nvidia.com/blog/training-xgboost-models-with-gpu-accelerated-polars-dataframes/>`__
 about using XGBoost with Polars for categorical features with various examples.
 
+=================
+Unseen categories
+=================
+
 The re-coder handles missing categories at inference time. However, if there's a new
 category during inference that's unseen during training (missing during training), a
 re-coder doesn't help as it doesn't know what would be a valid code. There are various
@@ -286,21 +340,6 @@ the type is considered to be different. In addition, one might add an "unknown" 
 during training and synthesize some samples with this category as missing values. Lastly,
 you might consider the new category similar to an existing one based on your domain
 knowledge, and map to that category during ETL.
-
-In **R**, use factors in a data frame to let XGBoost save the levels in the model.
-For example, the code for ``"c"`` changes when the test data omits ``"b"``:
-
-.. code-block:: R
-
-    train <- data.frame(f = factor(c("a", "b", "c")))
-    test <- data.frame(f = factor(c("a", "c")))
-    model <- xgboost::xgboost(train, c(0, 0, 1), nrounds = 2)
-    predict(model, test)
-
-XGBoost matches factor levels by name, so the test data can omit or reorder levels.
-A new level raises an error. Only missing observations (``NA``) are missing in a factor,
-even when a code equals the ``missing`` parameter. Keep the original levels in the same
-order when continuing training or predicting with older R models that lack saved levels.
 
 
 *************

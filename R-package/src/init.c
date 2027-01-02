@@ -55,14 +55,15 @@ extern SEXP XGDMatrixCreateFromURI_R(SEXP, SEXP);
 extern SEXP XGDMatrixCreateFromMat_R(SEXP, SEXP, SEXP);
 extern SEXP XGDMatrixGetFloatInfo_R(SEXP, SEXP);
 extern SEXP XGDMatrixGetUIntInfo_R(SEXP, SEXP);
-extern SEXP XGDMatrixCreateFromDF_R(SEXP, SEXP, SEXP);
+extern SEXP XGBGetCategories_R(SEXP, SEXP);
+extern SEXP XGDMatrixCreateFromDF_R(SEXP, SEXP, SEXP, SEXP);
 extern SEXP XGDMatrixGetStrFeatureInfo_R(SEXP, SEXP);
 extern SEXP XGDMatrixNumCol_R(SEXP);
 extern SEXP XGDMatrixNumRow_R(SEXP);
 extern SEXP XGProxyDMatrixCreate_R(void);
 extern SEXP XGProxyDMatrixSetDataDense_R(SEXP, SEXP);
 extern SEXP XGProxyDMatrixSetDataCSR_R(SEXP, SEXP);
-extern SEXP XGProxyDMatrixSetDataColumnar_R(SEXP, SEXP);
+extern SEXP XGProxyDMatrixSetDataColumnar_R(SEXP, SEXP, SEXP);
 extern SEXP XGDMatrixCreateFromCallback_R(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP);
 extern SEXP XGQuantileDMatrixCreateFromCallback_R(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP);
 extern SEXP XGDMatrixFree_R(SEXP);
@@ -120,14 +121,15 @@ static const R_CallMethodDef CallEntries[] = {
     {"XGDMatrixCreateFromMat_R", (DL_FUNC)&XGDMatrixCreateFromMat_R, 3},
     {"XGDMatrixGetFloatInfo_R", (DL_FUNC)&XGDMatrixGetFloatInfo_R, 2},
     {"XGDMatrixGetUIntInfo_R", (DL_FUNC)&XGDMatrixGetUIntInfo_R, 2},
-    {"XGDMatrixCreateFromDF_R", (DL_FUNC)&XGDMatrixCreateFromDF_R, 3},
+    {"XGBGetCategories_R", (DL_FUNC)&XGBGetCategories_R, 2},
+    {"XGDMatrixCreateFromDF_R", (DL_FUNC)&XGDMatrixCreateFromDF_R, 4},
     {"XGDMatrixGetStrFeatureInfo_R", (DL_FUNC)&XGDMatrixGetStrFeatureInfo_R, 2},
     {"XGDMatrixNumCol_R", (DL_FUNC)&XGDMatrixNumCol_R, 1},
     {"XGDMatrixNumRow_R", (DL_FUNC)&XGDMatrixNumRow_R, 1},
     {"XGProxyDMatrixCreate_R", (DL_FUNC)&XGProxyDMatrixCreate_R, 0},
     {"XGProxyDMatrixSetDataDense_R", (DL_FUNC)&XGProxyDMatrixSetDataDense_R, 2},
     {"XGProxyDMatrixSetDataCSR_R", (DL_FUNC)&XGProxyDMatrixSetDataCSR_R, 2},
-    {"XGProxyDMatrixSetDataColumnar_R", (DL_FUNC)&XGProxyDMatrixSetDataColumnar_R, 2},
+    {"XGProxyDMatrixSetDataColumnar_R", (DL_FUNC)&XGProxyDMatrixSetDataColumnar_R, 3},
     {"XGDMatrixCreateFromCallback_R", (DL_FUNC)&XGDMatrixCreateFromCallback_R, 7},
     {"XGQuantileDMatrixCreateFromCallback_R", (DL_FUNC)&XGQuantileDMatrixCreateFromCallback_R, 8},
     {"XGDMatrixFree_R", (DL_FUNC)&XGDMatrixFree_R, 1},
