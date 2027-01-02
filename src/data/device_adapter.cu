@@ -83,11 +83,6 @@ CudfAdapter::CudfAdapter(StringView cuda_arrinf) {
   });
   CHECK(consistent) << "All columns should have the same number of rows.";
 
-  // Categories
-  this->n_total_cats_ = cat_segments.back();
-  this->cat_segments_ = std::move(cat_segments);
-  this->d_cats_ = this->cats_;  // thrust copy
-
   CHECK(!columns.empty());
   if (device < 0) {
     // Empty dataset
@@ -99,8 +94,12 @@ CudfAdapter::CudfAdapter(StringView cuda_arrinf) {
   CHECK(device_.IsCUDA());
   curt::SetDevice(device_.ordinal);
 
+  this->n_total_cats_ = cat_segments.back();
+  this->cat_segments_ = std::move(cat_segments);
+  this->d_cats_ = this->cats_;  // thrust copy
   this->columns_ = columns;
-  batch_ = CudfAdapterBatch(dh::ToSpan(columns_), NoOpAccessor{}, num_rows_);
+  batch_ = CudfAdapterBatch(dh::ToSpan(columns_), NoOpAccessor{}, num_rows_,
+                            dh::ToSpan(this->cat_segments_));
 
   if (!this->ref_cats_.Empty()) {
     CHECK_EQ(this->ref_cats_.Size(), this->columns_.size())

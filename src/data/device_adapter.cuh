@@ -6,6 +6,7 @@
 #define XGBOOST_DATA_DEVICE_ADAPTER_H_
 
 #include <cstddef>           // for size_t
+#include <cstdint>           // for int32_t
 #include <cuda/std/variant>  // for variant
 #include <limits>            // for numeric_limits
 #include <memory>            // for make_unique
@@ -27,12 +28,16 @@ class EncCudfAdapterBatchImpl : public detail::NoMetaInfo {
   common::Span<ArrayInterface<1> const> columns_;
   bst_idx_t n_samples_{0};
   EncAccessor acc_;
+  common::Span<std::int32_t const> cat_segments_;
 
  public:
   EncCudfAdapterBatchImpl() = default;
   EncCudfAdapterBatchImpl(common::Span<ArrayInterface<1> const> columns, EncAccessor acc,
-                          bst_idx_t n_samples)
-      : columns_(columns), n_samples_(n_samples), acc_{std::move(acc)} {}
+                          bst_idx_t n_samples, common::Span<std::int32_t const> cat_segments)
+      : columns_(columns),
+        n_samples_(n_samples),
+        acc_{std::move(acc)},
+        cat_segments_{cat_segments} {}
   [[nodiscard]] std::size_t Size() const { return n_samples_ * columns_.size(); }
   [[nodiscard]] __device__ __forceinline__ COOTuple GetElement(bst_idx_t idx) const {
     auto column_idx = idx % columns_.size();
@@ -52,6 +57,9 @@ class EncCudfAdapterBatchImpl : public detail::NoMetaInfo {
   [[nodiscard]] XGBOOST_DEVICE bst_idx_t NumRows() const { return n_samples_; }
   [[nodiscard]] XGBOOST_DEVICE bst_idx_t NumCols() const { return columns_.size(); }
   [[nodiscard]] common::Span<ArrayInterface<1> const> Columns() const { return this->columns_; }
+  [[nodiscard]] XGBOOST_DEVICE common::Span<std::int32_t const> CatSegments() const {
+    return this->cat_segments_;
+  }
 };
 
 using CudfAdapterBatch = EncCudfAdapterBatchImpl<NoOpAccessor>;
@@ -142,7 +150,8 @@ inline auto MakeEncColumnarBatch(Context const* ctx, CudfAdapter const* adapter)
   auto cats = std::make_unique<CatContainer>(ctx, adapter->RefCats(), true);
   cats->Sort(ctx);
   auto [acc, mapping] = ::xgboost::cuda_impl::MakeCatAccessor(ctx, adapter->DCats(), cats.get());
-  return std::tuple{EncCudfAdapterBatch{adapter->Columns(), acc, adapter->NumRows()},
+  return std::tuple{EncCudfAdapterBatch{adapter->Columns(), acc, adapter->NumRows(),
+                                        adapter->DCats().feature_segments},
                     std::move(mapping)};
 }
 
@@ -185,7 +194,7 @@ template <typename AdapterBatchT>
 bst_idx_t GetRowCounts(Context const* ctx, const AdapterBatchT batch,
                        common::Span<bst_idx_t> offset, DeviceOrd device, float missing) {
   dh::safe_cuda(cudaSetDevice(device.ordinal));
-  IsValidFunctor is_valid(missing);
+  auto is_valid = MakeIsValid(batch, missing);
   dh::safe_cuda(
       cudaMemsetAsync(offset.data(), '\0', offset.size_bytes(), ctx->CUDACtx()->Stream()));
 
@@ -210,7 +219,7 @@ bst_idx_t GetRowCounts(Context const* ctx, const AdapterBatchT batch,
     auto [ridx, fbeg] = linalg::UnravelIndex(idx, n_samples, stride);
     SPAN_CHECK(ridx < n_samples);
     for (bst_feature_t fidx = fbeg; fidx < n_features; fidx += stride) {
-      if (is_valid(batch.GetElement(ridx, fidx))) {
+      if (is_valid(batch.GetElement(ridx, fidx), fidx)) {
         cnt++;
       }
     }
@@ -231,14 +240,12 @@ bst_idx_t GetRowCounts(Context const* ctx, const AdapterBatchT batch,
  */
 template <typename AdapterBatchT>
 bool NoInfInData(Context const* ctx, AdapterBatchT const& batch, IsValidFunctor is_valid) {
-  auto it = dh::MakeIndexTransformIter(
-      [=] XGBOOST_DEVICE(std::size_t idx) { return batch.GetElement(idx).value; });
-  return common::AllOf(ctx->CUDACtx()->CTP(), it, it + batch.Size(), [=] XGBOOST_DEVICE(float v) {
-    if (is_valid(v) && isinf(v)) {
-      return false;
-    }
-    return true;
-  });
+  auto it = dh::make_counting_iterator(std::size_t{0});
+  return common::AllOf(ctx->CUDACtx()->CTP(), it, it + batch.Size(),
+                       [=] XGBOOST_DEVICE(std::size_t idx) {
+                         auto e = batch.GetElement(idx);
+                         return !isinf(e.value) || !is_valid(e);
+                       });
 }
 }  // namespace xgboost::data
 #endif  // XGBOOST_DATA_DEVICE_ADAPTER_H_

@@ -14,6 +14,7 @@
 #include "../common/hist_util.h"     // for DispatchBinType, HistogramCuts
 #include "../common/math.h"          // for CheckNAN
 #include "../data/cat_container.h"   // for NoOpAccessor
+#include "../data/entry.h"           // for IsValidFunctor, MakeIsValid
 #include "../data/gradient_index.h"  // for GHistIndexMatrix
 #include "xgboost/data.h"            // for HostSparsePageView
 #include "xgboost/span.h"            // for Span
@@ -159,12 +160,14 @@ class GHistIndexMatrixView : public DataToFeatVec<GHistIndexMatrixView<EncAccess
 template <typename Adapter, typename EncAccessor = NoOpAccessor>
 class AdapterView : public DataToFeatVec<AdapterView<Adapter, EncAccessor>> {
   Adapter const* adapter_;
-  float missing_;
+  data::IsValidFunctor is_valid_;
   EncAccessor acc_;
 
  public:
   explicit AdapterView(Adapter const* adapter, float missing, EncAccessor acc)
-      : adapter_{adapter}, missing_{missing}, acc_{std::move(acc)} {}
+      : adapter_{adapter},
+        is_valid_{data::MakeIsValid(adapter->Value(), missing)},
+        acc_{std::move(acc)} {}
 
   [[nodiscard]] bst_idx_t DoFill(bst_idx_t ridx, float* out) const {
     auto const& batch = adapter_->Value();
@@ -172,9 +175,8 @@ class AdapterView : public DataToFeatVec<AdapterView<Adapter, EncAccessor>> {
     bst_idx_t n_non_missings = 0;
     for (size_t c = 0; c < row.Size(); ++c) {
       auto e = row.GetElement(c);
-      if (missing_ != e.value && !common::CheckNAN(e.value)) {
-        auto fvalue = this->acc_(e);
-        out[e.column_idx] = fvalue;
+      if (is_valid_(e)) {
+        out[e.column_idx] = this->acc_(e);
         n_non_missings++;
       }
     }
