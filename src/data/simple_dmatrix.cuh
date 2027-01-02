@@ -37,14 +37,14 @@ void CopyDataToDMatrix(Context const* ctx, AdapterBatchT batch, common::Span<Ent
       counting, transform_op);
   auto begin_output = thrust::device_pointer_cast(data.data());
   common::CopyIf(ctx->CUDACtx(), transform_iter, transform_iter + batch.Size(), begin_output,
-                 IsValidFunctor(missing));
+                 MakeIsValid(batch, missing));
 }
 
 template <typename AdapterBatchT>
 void CountRowOffsets(Context const* ctx, const AdapterBatchT& batch, common::Span<bst_idx_t> offset,
                      DeviceOrd device, float missing) {
   dh::safe_cuda(cudaSetDevice(device.ordinal));
-  IsValidFunctor is_valid(missing);
+  auto is_valid = MakeIsValid(batch, missing);
   auto cuctx = ctx->CUDACtx();
   // Count elements per row
   dh::LaunchN(batch.Size(), cuctx->Stream(), [=] __device__(size_t idx) {
@@ -64,7 +64,7 @@ void CountRowOffsets(Context const* ctx, const AdapterBatchT& batch, common::Spa
 template <typename AdapterBatchT>
 bst_idx_t CopyToSparsePage(Context const* ctx, AdapterBatchT const& batch, DeviceOrd device,
                            float missing, SparsePage* page) {
-  bool valid = NoInfInData(ctx, batch, IsValidFunctor{missing});
+  bool valid = NoInfInData(ctx, batch, MakeIsValid(batch, missing));
   CHECK(valid) << error::InfInData();
 
   page->offset.SetDevice(device);

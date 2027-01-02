@@ -15,7 +15,7 @@
 #include <cstdint>    // for uint32_t
 #include <limits>     // for numeric_limits
 
-#include "../data/entry.h"   // for IsValidFunctor
+#include "../data/entry.h"   // for IsValidFunctor, MakeIsValid
 #include "algorithm.cuh"     // for CopyIf
 #include "cuda_compat.cuh"   // for CUDA compatibility
 #include "cuda_context.cuh"  // for CUDAContext
@@ -167,7 +167,7 @@ void MakeEntriesFromAdapter(CUDAContext const* cuctx, AdapterBatch const& batch,
       });
   auto n = range.end() - range.begin();
   auto span = IterSpan{batch_iter + range.begin(), n};
-  data::IsValidFunctor is_valid(missing);
+  auto is_valid = data::MakeIsValid(batch, missing);
   // Work out how many valid entries we have in each column
   GetColumnSizesScan(cuctx, device, columns, span, is_valid, column_sizes_scan);
   size_t num_valid = column_sizes_scan->back();
@@ -257,7 +257,7 @@ void ProcessWeightedSlidingWindow(Context const* ctx, Batch batch, MetaInfo cons
   dh::caching_device_vector<size_t> column_sizes_scan;
   detail::MakeEntriesFromAdapter(cuctx, batch, batch_iter, {begin, end}, missing, columns,
                                  ctx->Device(), &column_sizes_scan, &sorted_entries);
-  data::IsValidFunctor is_valid(missing);
+  auto is_valid = data::MakeIsValid(batch, missing);
 
   dh::device_vector<float> temp_weights(sorted_entries.size());
   auto d_temp_weights = dh::ToSpan(temp_weights);
