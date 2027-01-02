@@ -125,6 +125,16 @@ TEST(MetricInvalidInput, QuantileShape) {
   CheckInvalidQuantileShape(&ctx, "expectile", "expectile_alpha");
 }
 
+TEST(MetricInvalidInput, PseudoHuberShape) {
+  auto ctx = MakeCUDACtx(GPUIDX);
+  auto metric = CreateMetricForTest(&ctx, "mphe");
+  HostDeviceVector<float> predts{0.0f, 1.0f, 1.0f, 0.0f};
+  EXPECT_THROW(GetMetricEval(metric.get(), predts, {0.0f, 1.0f}), dmlc::Error);
+
+  linalg::Tensor<float, 2> labels{{0.0f, 1.0f, 1.0f, 0.0f}, {2, 2}, DeviceOrd::CPU()};
+  EXPECT_EQ(GetMultiMetricEval(metric.get(), predts, labels), 0.0);
+}
+
 TEST(MetricInvalidInput, MultiTargetLabels) {
   auto ctx = MakeCUDACtx(GPUIDX);
   linalg::Tensor<float, 2> labels{{0.0f, 1.0f, 0.0f, 1.0f}, {2, 2}, DeviceOrd::CPU()};
