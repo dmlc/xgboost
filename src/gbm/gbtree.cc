@@ -13,6 +13,7 @@
 #include <algorithm>  // for equal, any_of
 #include <cstddef>    // for size_t
 #include <cstdint>    // for uint32_t
+#include <cstring>    // for strlen
 #include <memory>
 #include <string>
 #include <utility>
@@ -99,11 +100,19 @@ std::set<std::string> GBTree::Configure(Args const& cfg) {
     model_.InitTreesToUpdate();
   }
 
-  // `updater` parameter was manually specified
-  specified_updater_ =
-      std::any_of(cfg.cbegin(), cfg.cend(), [](auto const& arg) { return arg.first == "updater"; });
-  if (specified_updater_) {
+  // `cfg` contains only the parameters of the current call. A manually specified `updater`
+  // stays in effect until `tree_method` is specified without it, or until new trees are needed
+  // while it can only modify existing ones.
+  auto specified = [&](StringView key) {
+    return std::any_of(cfg.cbegin(), cfg.cend(), [&](auto const& arg) { return key == arg.first; });
+  };
+  if (specified("updater")) {
+    specified_updater_ = true;
     error::WarnManualUpdater();
+  } else if (specified("tree_method") ||
+             (tparam_.process_type == TreeProcessType::kDefault && !updaters_.empty() &&
+              updaters_.front()->CanModifyTree())) {
+    specified_updater_ = false;
   }
   LOG(DEBUG) << "Using tree method: " << static_cast<int>(tparam_.tree_method);
 
@@ -432,6 +441,11 @@ void GBTree::LoadConfig(Json const& in) {
     if (n_gpus == 0 && name == "grow_gpu_hist") {
       name = "grow_quantile_histmaker";
       LOG(WARNING) << "Changing updater from `grow_gpu_hist` to `grow_quantile_histmaker`.";
+      // `Configure` rebuilds a manually specified sequence from the parameter.
+      auto pos = tparam_.updater_seq.find("grow_gpu_hist");
+      if (pos != std::string::npos) {
+        tparam_.updater_seq.replace(pos, std::strlen("grow_gpu_hist"), name);
+      }
     }
     updaters_.emplace_back(TreeUpdater::Create(name, ctx_, &model_.learner_model_state->task));
     updaters_.back()->LoadConfig(config);

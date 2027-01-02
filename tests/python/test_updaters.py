@@ -1,3 +1,5 @@
+import json
+import pickle
 from typing import Any, Dict
 
 import numpy as np
@@ -125,6 +127,54 @@ class TestTreeMethod:
         result = train_result(param, dataset.get_dmat(), num_rounds)
         note(str(result))
         assert tm.non_increasing(result["train"][dataset.metric])
+
+    @pytest.mark.skipif(**tm.no_sklearn())
+    def test_manual_updater_is_kept(self) -> None:
+        X, y, _ = tm.make_regression(128, 4, False)
+        Xy = xgb.DMatrix(X, y)
+        manual = ["grow_colmaker", "prune"]
+
+        def updaters(booster: xgb.Booster) -> list:
+            config = json.loads(booster.save_config())
+            return [u["name"] for u in config["learner"]["gradient_booster"]["updater"]]
+
+        booster = xgb.train({"updater": ",".join(manual)}, Xy, num_boost_round=1)
+        # `train` resets the booster before returning it.
+        assert updaters(booster) == manual
+
+        booster.set_param({"eta": 0.1})
+        booster.update(Xy, 1)
+        assert updaters(booster) == manual
+
+        assert updaters(pickle.loads(pickle.dumps(booster))) == manual
+        booster.load_config(booster.save_config())
+        assert updaters(booster) == manual
+
+        # A GPU updater loaded on a CPU-only build falls back to the CPU one.
+        if not xgb.build_info()["USE_CUDA"]:
+            hist = xgb.train(
+                {"updater": "grow_quantile_histmaker"}, Xy, num_boost_round=1
+            )
+            config = hist.save_config().replace(
+                "grow_quantile_histmaker", "grow_gpu_hist"
+            )
+            hist.load_config(config)
+            assert updaters(hist) == ["grow_quantile_histmaker"]
+
+        # A new `tree_method` replaces the manually specified sequence.
+        booster.set_param({"tree_method": "approx"})
+        booster.update(Xy, 2)
+        assert updaters(booster) == ["grow_histmaker"]
+
+        # `refresh` can't create trees, continuing the training uses the default again.
+        refreshed = xgb.train(
+            {"process_type": "update", "updater": "refresh"},
+            Xy,
+            num_boost_round=1,
+            xgb_model=booster,
+        )
+        continued = xgb.train({}, Xy, num_boost_round=1, xgb_model=refreshed)
+        assert updaters(continued) == ["grow_histmaker"]
 
     @pytest.mark.skipif(**tm.no_sklearn())
     def test_pruner(self) -> None:
