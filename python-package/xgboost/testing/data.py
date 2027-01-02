@@ -80,7 +80,7 @@ def np_dtypes(
         np.double,
     ]
     for dtype in dtypes:
-        X = np.array(orig, dtype=dtype)
+        X: np.ndarray = np.array(orig, dtype=dtype)
         yield orig, X
         yield orig.tolist(), X.tolist()
 

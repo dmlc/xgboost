@@ -110,7 +110,7 @@ def check_split_gain_extremes(
     }
 
     # Tiny gains should still separate the four groups. Each group has constant labels.
-    labels = np.repeat(np.arange(4, dtype=np.float32) * 1e-8, 32)
+    labels: np.ndarray = np.repeat(np.arange(4, dtype=np.float32) * 1e-8, 32)
     if multi_strategy == "multi_output_tree":
         labels = np.column_stack((labels, -labels))
     data = DMatrix(np.arange(len(labels)).reshape(-1, 1), label=labels)
