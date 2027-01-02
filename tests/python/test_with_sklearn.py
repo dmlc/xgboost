@@ -1427,12 +1427,81 @@ def test_estimator_type(tmp_path: Path) -> None:
     path = tmp_path / "cls.json"
     cls.save_model(path)
 
-    reg = xgb.XGBRegressor()
-    with pytest.raises(TypeError):
-        reg.load_model(path)
-
     cls = xgb.XGBClassifier()
     cls.load_model(path)  # no error
+
+
+@pytest.mark.parametrize("fitted", [False, True])
+@pytest.mark.parametrize("as_buffer", [False, True])
+def test_load_model_type_mismatch(
+    tmp_path: Path, fitted: bool, as_buffer: bool
+) -> None:
+    X = np.arange(8).reshape(4, 2)
+    cls = xgb.XGBClassifier(n_estimators=1, n_jobs=1).fit(X, [0, 0, 1, 1])
+    path = tmp_path / "classifier.ubj"
+    cls.save_model(path)
+
+    reg = xgb.XGBRegressor(n_estimators=1, n_jobs=1)
+    if fitted:
+        reg.fit(X, X[:, 0] + 10)
+        booster = reg.get_booster()
+        expected = reg.predict(X)
+
+    model = bytearray(path.read_bytes()) if as_buffer else path
+    with pytest.raises(TypeError, match="Expecting: regressor, got: classifier"):
+        reg.load_model(model)
+
+    if fitted:
+        assert reg.get_booster() is booster
+        np.testing.assert_array_equal(reg.predict(X), expected)
+    else:
+        assert not reg.__sklearn_is_fitted__()
+
+
+def test_load_model_preserves_runtime_configuration(tmp_path: Path) -> None:
+    X = np.arange(8).reshape(4, 2)
+    y = X[:, 0]
+    source = xgb.XGBRegressor(n_estimators=1, n_jobs=1).fit(X, y)
+    path = tmp_path / "regressor.ubj"
+    source.save_model(path)
+
+    reg = xgb.XGBRegressor(n_estimators=1, n_jobs=1).fit(X, y + 10)
+    booster = reg.get_booster()
+    booster.set_param("nthread", 2)
+    reg.load_model(path)
+
+    assert reg.get_booster() is booster
+    expected = source.predict(X)
+    np.testing.assert_array_equal(reg.predict(X), expected)
+    np.testing.assert_array_equal(booster.predict(xgb.DMatrix(X)), expected)
+    config = json.loads(booster.save_config())
+    assert int(config["learner"]["generic_param"]["nthread"]) == 2
+
+
+def test_load_model_legacy_feature_info(tmp_path: Path) -> None:
+    pd = pytest.importorskip("pandas")
+    X = pd.DataFrame({"a": [1, 2, 3, 4], "b": [2.0, 4.0, 6.0, 9.0]})
+    source = xgb.XGBRegressor(n_estimators=1, n_jobs=1).fit(X, X["a"])
+    path = tmp_path / "legacy.json"
+    source.save_model(path)
+    model = json.loads(path.read_text())
+    # Models saved before 1.4 omitted both fields.
+    del model["learner"]["feature_names"]
+    del model["learner"]["feature_types"]
+    path.write_text(json.dumps(model))
+
+    reg = xgb.XGBRegressor(n_estimators=1, n_jobs=1).fit(X, X["a"] + 10)
+    booster = reg.get_booster()
+    reg.load_model(path)
+
+    assert reg.get_booster() is booster
+    np.testing.assert_array_equal(reg.predict(X), source.predict(X))
+    reordered = X[["b", "a"]]
+    with pytest.raises(ValueError, match="feature_names mismatch"):
+        reg.predict(reordered)
+    with pytest.raises(ValueError, match="feature_names mismatch"):
+        booster.predict(xgb.DMatrix(reordered))
+    assert reg.feature_types == booster.feature_types == ["int", "float"]
 
 
 def test_multilabel_classification() -> None:
