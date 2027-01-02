@@ -1098,27 +1098,15 @@ setinfo.xgb.DMatrix <- function(object, name, info) {
     return(TRUE)
   }
 
-  set_feat_info <- function(name) {
-    msg <- sprintf(
-      "The number of %s must equal to the number of columns in the input data. %s vs. %s",
-      name,
-      length(info),
-      ncol(object)
-    )
-    if (!is.null(info)) {
-      info <- as.list(info)
-      if (length(info) != ncol(object)) {
-        stop(msg)
-      }
+  if (name %in% c("feature_name", "feature_type")) {
+    features <- as.character(info)
+    if (!is.null(info) && length(features) != ncol(object)) {
+      stop(sprintf(
+        "The number of %s must equal to the number of columns in the input data. %s vs. %s",
+        name, length(features), ncol(object)
+      ))
     }
-    .Call(XGDMatrixSetStrFeatureInfo_R, object, name, info)
-  }
-  if (name == "feature_name") {
-    set_feat_info("feature_name")
-    return(TRUE)
-  }
-  if (name == "feature_type") {
-    set_feat_info("feature_type")
+    .Call(XGDMatrixSetStrFeatureInfo_R, object, name, features)
     return(TRUE)
   }
   stop("setinfo: unknown info name ", name)

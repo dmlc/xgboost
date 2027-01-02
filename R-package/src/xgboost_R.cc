@@ -18,6 +18,7 @@
 #include <limits>
 #include <memory>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -378,67 +379,48 @@ XGB_DLL SEXP XGBGetGlobalConfig_R() {
   return Rf_mkString(json_str);
 }
 
-XGB_DLL SEXP XGDMatrixCreateFromURI_R(SEXP uri, SEXP silent) {
+namespace {
+template <typename Fn>
+SEXP MakeDMatrix(Fn create) {
   SEXP ret = Rf_protect(R_MakeExternalPtr(nullptr, R_NilValue, R_NilValue));
-  SEXP uri_char = Rf_protect(Rf_asChar(uri));
-  const char *uri_ptr = CHAR(uri_char);
-  R_API_BEGIN();
-  xgboost::Json jconfig{xgboost::Object{}};
-  jconfig["uri"] = std::string(uri_ptr);
-  jconfig["silent"] = Rf_asLogical(silent);
-  const std::string sconfig = xgboost::Json::Dump(jconfig);
-  DMatrixHandle handle;
-  CHECK_CALL(XGDMatrixCreateFromURI(sconfig.c_str(), &handle));
-  R_SetExternalPtrAddr(ret, handle);
   R_RegisterCFinalizerEx(ret, _DMatrixFinalizer, TRUE);
+  R_API_BEGIN();
+  DMatrixHandle handle{nullptr};
+  // Let the creator destroy its C++ temporaries before CHECK_CALL can raise an R error.
+  CHECK_CALL(create(&handle));
+  R_SetExternalPtrAddr(ret, handle);
   R_API_END();
-  Rf_unprotect(2);
+  Rf_unprotect(1);
+  return ret;
+}
+}  // namespace
+
+XGB_DLL SEXP XGDMatrixCreateFromURI_R(SEXP uri, SEXP silent) {
+  SEXP uri_char = Rf_protect(Rf_asChar(uri));
+  SEXP ret = MakeDMatrix([&](DMatrixHandle *out) {
+    xgboost::Json config{xgboost::Object{}};
+    config["uri"] = std::string{CHAR(uri_char)};
+    config["silent"] = Rf_asLogical(silent);
+    return XGDMatrixCreateFromURI(xgboost::Json::Dump(config).c_str(), out);
+  });
+  Rf_unprotect(1);
   return ret;
 }
 
 XGB_DLL SEXP XGDMatrixCreateFromMat_R(SEXP mat, SEXP missing, SEXP n_threads) {
-  SEXP ret = Rf_protect(R_MakeExternalPtr(nullptr, R_NilValue, R_NilValue));
-  R_API_BEGIN();
-
-  DMatrixHandle handle;
-  int res_code;
-  {
-    auto array_str = MakeArrayInterfaceFromRMat(mat);
-    auto config_str = MakeJsonConfigForArray(missing, n_threads, TYPEOF(mat));
-
-    res_code = XGDMatrixCreateFromDense(array_str.c_str(), config_str.c_str(), &handle);
-  }
-  CHECK_CALL(res_code);
-  R_SetExternalPtrAddr(ret, handle);
-  R_RegisterCFinalizerEx(ret, _DMatrixFinalizer, TRUE);
-  R_API_END();
-  Rf_unprotect(1);
-  return ret;
+  return MakeDMatrix([&](DMatrixHandle *out) {
+    auto array = MakeArrayInterfaceFromRMat(mat);
+    auto config = MakeJsonConfigForArray(missing, n_threads, TYPEOF(mat));
+    return XGDMatrixCreateFromDense(array.c_str(), config.c_str(), out);
+  });
 }
 
 XGB_DLL SEXP XGDMatrixCreateFromDF_R(SEXP df, SEXP missing, SEXP n_threads, SEXP ref_categories) {
-  SEXP ret = Rf_protect(R_MakeExternalPtr(nullptr, R_NilValue, R_NilValue));
-  R_API_BEGIN();
-
-  DMatrixHandle handle;
-  std::int32_t rc{0};
-  {
-    const std::string sinterface = MakeArrayInterfaceFromRDataFrame(df, ref_categories);
-    xgboost::Json jconfig{xgboost::Object{}};
-    jconfig["missing"] = Rf_asReal(missing);
-    jconfig["nthread"] = Rf_asInteger(n_threads);
-    std::string sconfig = xgboost::Json::Dump(jconfig);
-
-    rc = XGDMatrixCreateFromColumnar(sinterface.c_str(), sconfig.c_str(), &handle);
-  }
-
-  CHECK_CALL(rc);
-  R_SetExternalPtrAddr(ret, handle);
-  R_RegisterCFinalizerEx(ret, _DMatrixFinalizer, TRUE);
-  R_API_END();
-  Rf_unprotect(1);
-
-  return ret;
+  return MakeDMatrix([&](DMatrixHandle *out) {
+    auto array = MakeArrayInterfaceFromRDataFrame(df, ref_categories);
+    auto config = MakeJsonConfigForArray(missing, n_threads, REALSXP);
+    return XGDMatrixCreateFromColumnar(array.c_str(), config.c_str(), out);
+  });
 }
 
 namespace {
@@ -454,85 +436,35 @@ void CreateFromSparse(SEXP indptr, SEXP indices, SEXP data, std::string *indptr_
   xgboost::detail::MakeSparseFromPtr(p_indptr, p_indices, p_data, nindptr, indptr_str, indices_str,
                                      data_str);
 }
+
+SEXP MakeSparseDMatrix(SEXP indptr, SEXP indices, SEXP data, SEXP dim, SEXP missing, SEXP n_threads,
+                       decltype(&XGDMatrixCreateFromCSR) create) {
+  return MakeDMatrix([&](DMatrixHandle *out) {
+    std::string sindptr, sindices, sdata;
+    CreateFromSparse(indptr, indices, data, &sindptr, &sindices, &sdata);
+    auto config = MakeJsonConfigForArray(missing, n_threads, TYPEOF(data));
+    return create(sindptr.c_str(), sindices.c_str(), sdata.c_str(), INTEGER(dim)[0], config.c_str(),
+                  out);
+  });
+}
 }  // namespace
 
 XGB_DLL SEXP XGDMatrixCreateFromCSC_R(SEXP indptr, SEXP indices, SEXP data, SEXP num_row,
                                       SEXP missing, SEXP n_threads) {
-  SEXP ret = Rf_protect(R_MakeExternalPtr(nullptr, R_NilValue, R_NilValue));
-  R_API_BEGIN();
-  std::int32_t threads = Rf_asInteger(n_threads);
-  DMatrixHandle handle;
-
-  int res_code;
-  {
-    using xgboost::Integer;
-    using xgboost::Json;
-    using xgboost::Object;
-    std::string sindptr, sindices, sdata;
-    CreateFromSparse(indptr, indices, data, &sindptr, &sindices, &sdata);
-    auto nrow = static_cast<std::size_t>(INTEGER(num_row)[0]);
-
-    Json jconfig{Object{}};
-    // Construct configuration
-    jconfig["nthread"] = Integer{threads};
-    AddMissingToJson(&jconfig, missing, TYPEOF(data));
-    std::string config;
-    Json::Dump(jconfig, &config);
-    res_code = XGDMatrixCreateFromCSC(sindptr.c_str(), sindices.c_str(), sdata.c_str(), nrow,
-                                      config.c_str(), &handle);
-  }
-  CHECK_CALL(res_code);
-
-  R_SetExternalPtrAddr(ret, handle);
-  R_RegisterCFinalizerEx(ret, _DMatrixFinalizer, TRUE);
-  R_API_END();
-  Rf_unprotect(1);
-  return ret;
+  return MakeSparseDMatrix(indptr, indices, data, num_row, missing, n_threads,
+                           XGDMatrixCreateFromCSC);
 }
 
 XGB_DLL SEXP XGDMatrixCreateFromCSR_R(SEXP indptr, SEXP indices, SEXP data, SEXP num_col,
                                       SEXP missing, SEXP n_threads) {
-  SEXP ret = Rf_protect(R_MakeExternalPtr(nullptr, R_NilValue, R_NilValue));
-  R_API_BEGIN();
-  std::int32_t threads = Rf_asInteger(n_threads);
-  DMatrixHandle handle;
-
-  int res_code;
-  {
-    using xgboost::Integer;
-    using xgboost::Json;
-    using xgboost::Object;
-
-    std::string sindptr, sindices, sdata;
-    CreateFromSparse(indptr, indices, data, &sindptr, &sindices, &sdata);
-    auto ncol = static_cast<std::size_t>(INTEGER(num_col)[0]);
-
-    Json jconfig{Object{}};
-    // Construct configuration
-    jconfig["nthread"] = Integer{threads};
-    AddMissingToJson(&jconfig, missing, TYPEOF(data));
-    std::string config;
-    Json::Dump(jconfig, &config);
-    res_code = XGDMatrixCreateFromCSR(sindptr.c_str(), sindices.c_str(), sdata.c_str(), ncol,
-                                      config.c_str(), &handle);
-  }
-  CHECK_CALL(res_code);
-  R_SetExternalPtrAddr(ret, handle);
-  R_RegisterCFinalizerEx(ret, _DMatrixFinalizer, TRUE);
-  R_API_END();
-  Rf_unprotect(1);
-  return ret;
+  return MakeSparseDMatrix(indptr, indices, data, num_col, missing, n_threads,
+                           XGDMatrixCreateFromCSR);
 }
 
 XGB_DLL SEXP XGDMatrixSliceDMatrix_R(SEXP handle, SEXP idxset, SEXP allow_groups) {
-  SEXP ret = Rf_protect(R_MakeExternalPtr(nullptr, R_NilValue, R_NilValue));
-  R_API_BEGIN();
-  R_xlen_t len = Rf_xlength(idxset);
-  const int *idxset_ = INTEGER(idxset);
-  DMatrixHandle res;
-
-  int res_code;
-  {
+  return MakeDMatrix([&](DMatrixHandle *out) {
+    R_xlen_t len = Rf_xlength(idxset);
+    const int *idxset_ = INTEGER(idxset);
     std::vector<int> idxvec(len);
 #ifndef _MSC_VER
 #pragma omp simd
@@ -540,15 +472,9 @@ XGB_DLL SEXP XGDMatrixSliceDMatrix_R(SEXP handle, SEXP idxset, SEXP allow_groups
     for (R_xlen_t i = 0; i < len; ++i) {
       idxvec[i] = idxset_[i] - 1;
     }
-    res_code = XGDMatrixSliceDMatrixEx(R_ExternalPtrAddr(handle), BeginPtr(idxvec), len, &res,
-                                       Rf_asLogical(allow_groups));
-  }
-  CHECK_CALL(res_code);
-  R_SetExternalPtrAddr(ret, res);
-  R_RegisterCFinalizerEx(ret, _DMatrixFinalizer, TRUE);
-  R_API_END();
-  Rf_unprotect(1);
-  return ret;
+    return XGDMatrixSliceDMatrixEx(R_ExternalPtrAddr(handle), BeginPtr(idxvec), len, out,
+                                   Rf_asLogical(allow_groups));
+  });
 }
 
 XGB_DLL SEXP XGDMatrixSaveBinary_R(SEXP handle, SEXP fname, SEXP silent) {
@@ -559,16 +485,37 @@ XGB_DLL SEXP XGDMatrixSaveBinary_R(SEXP handle, SEXP fname, SEXP silent) {
   return R_NilValue;
 }
 
+namespace {
+int SetDMatrixInfo(DMatrixHandle handle, char const *field, SEXP array) {
+  auto array_str = Rf_isNull(Rf_getAttrib(array, R_DimSymbol))
+                       ? MakeArrayInterfaceFromRVector(array)
+                       : MakeArrayInterfaceFromRMat(array);
+  return XGDMatrixSetInfoFromInterface(handle, field, array_str.c_str());
+}
+}  // namespace
+
 XGB_DLL SEXP XGDMatrixSetInfo_R(SEXP handle, SEXP field, SEXP array) {
   R_API_BEGIN();
   SEXP field_ = Rf_protect(Rf_asChar(field));
-  SEXP arr_dim = Rf_getAttrib(array, R_DimSymbol);
+  CHECK_CALL(SetDMatrixInfo(R_ExternalPtrAddr(handle), CHAR(field_), array));
+  Rf_unprotect(1);
+  R_API_END();
+  return R_NilValue;
+}
+
+namespace {
+SEXP SetStrFeatureInfo(SEXP handle, SEXP field, SEXP features,
+                       decltype(&XGDMatrixSetStrFeatureInfo) set) {
+  R_API_BEGIN();
+  SEXP field_char = Rf_protect(Rf_asChar(field));
+  auto len = Rf_xlength(features);
   int res_code;
   {
-    const std::string array_str = Rf_isNull(arr_dim) ? MakeArrayInterfaceFromRVector(array)
-                                                     : MakeArrayInterfaceFromRMat(array);
-    res_code =
-        XGDMatrixSetInfoFromInterface(R_ExternalPtrAddr(handle), CHAR(field_), array_str.c_str());
+    std::vector<char const *> values(len);
+    for (R_xlen_t i = 0; i < len; ++i) {
+      values[i] = CHAR(STRING_ELT(features, i));
+    }
+    res_code = set(R_ExternalPtrAddr(handle), CHAR(field_char), values.data(), len);
   }
   CHECK_CALL(res_code);
   Rf_unprotect(1);
@@ -576,63 +523,29 @@ XGB_DLL SEXP XGDMatrixSetInfo_R(SEXP handle, SEXP field, SEXP array) {
   return R_NilValue;
 }
 
-XGB_DLL SEXP XGDMatrixSetStrFeatureInfo_R(SEXP handle, SEXP field, SEXP array) {
+SEXP GetStrFeatureInfo(SEXP handle, SEXP field, decltype(&XGDMatrixGetStrFeatureInfo) get) {
+  SEXP out;
   R_API_BEGIN();
-  size_t len{0};
-  if (!Rf_isNull(array)) {
-    len = Rf_xlength(array);
+  SEXP field_char = Rf_protect(Rf_asChar(field));
+  bst_ulong len{0};
+  char const **values{nullptr};
+  CHECK_CALL(get(R_ExternalPtrAddr(handle), CHAR(field_char), &len, &values));
+  out = Rf_protect(Rf_allocVector(STRSXP, len));
+  for (bst_ulong i = 0; i < len; ++i) {
+    SET_STRING_ELT(out, i, Rf_mkChar(values[i]));
   }
-
-  SEXP str_info_holder = Rf_protect(Rf_allocVector(VECSXP, len));
-  if (TYPEOF(array) == STRSXP) {
-    for (size_t i = 0; i < len; ++i) {
-      SET_VECTOR_ELT(str_info_holder, i, STRING_ELT(array, i));
-    }
-  } else {
-    for (size_t i = 0; i < len; ++i) {
-      SET_VECTOR_ELT(str_info_holder, i, Rf_asChar(VECTOR_ELT(array, i)));
-    }
-  }
-
-  SEXP field_ = Rf_protect(Rf_asChar(field));
-  const char *name = CHAR(field_);
-  int res_code;
-  {
-    std::vector<std::string> str_info;
-    str_info.reserve(len);
-    for (size_t i = 0; i < len; ++i) {
-      str_info.emplace_back(CHAR(VECTOR_ELT(str_info_holder, i)));
-    }
-    std::vector<char const *> vec(len);
-    std::transform(str_info.cbegin(), str_info.cend(), vec.begin(),
-                   [](std::string const &str) { return str.c_str(); });
-    res_code = XGDMatrixSetStrFeatureInfo(R_ExternalPtrAddr(handle), name, vec.data(), len);
-  }
-  CHECK_CALL(res_code);
   Rf_unprotect(2);
   R_API_END();
-  return R_NilValue;
+  return out;
+}
+}  // namespace
+
+XGB_DLL SEXP XGDMatrixSetStrFeatureInfo_R(SEXP handle, SEXP field, SEXP array) {
+  return SetStrFeatureInfo(handle, field, array, XGDMatrixSetStrFeatureInfo);
 }
 
 XGB_DLL SEXP XGDMatrixGetStrFeatureInfo_R(SEXP handle, SEXP field) {
-  SEXP ret;
-  R_API_BEGIN();
-  char const **out_features{nullptr};
-  bst_ulong len{0};
-  const char *name = CHAR(Rf_asChar(field));
-  XGDMatrixGetStrFeatureInfo(R_ExternalPtrAddr(handle), name, &len, &out_features);
-
-  if (len > 0) {
-    ret = Rf_protect(Rf_allocVector(STRSXP, len));
-    for (size_t i = 0; i < len; ++i) {
-      SET_STRING_ELT(ret, i, Rf_mkChar(out_features[i]));
-    }
-  } else {
-    ret = Rf_protect(R_NilValue);
-  }
-  R_API_END();
-  Rf_unprotect(1);
-  return ret;
+  return GetStrFeatureInfo(handle, field, XGDMatrixGetStrFeatureInfo);
 }
 
 XGB_DLL SEXP XGDMatrixGetFloatInfo_R(SEXP handle, SEXP field) {
@@ -681,17 +594,7 @@ XGB_DLL SEXP XGDMatrixNumCol_R(SEXP handle) {
   return Rf_ScalarInteger(static_cast<int>(ncol));
 }
 
-XGB_DLL SEXP XGProxyDMatrixCreate_R() {
-  SEXP out = Rf_protect(R_MakeExternalPtr(nullptr, R_NilValue, R_NilValue));
-  R_API_BEGIN();
-  DMatrixHandle proxy_dmat_handle;
-  CHECK_CALL(XGProxyDMatrixCreate(&proxy_dmat_handle));
-  R_SetExternalPtrAddr(out, proxy_dmat_handle);
-  R_RegisterCFinalizerEx(out, _DMatrixFinalizer, TRUE);
-  R_API_END();
-  Rf_unprotect(1);
-  return out;
-}
+XGB_DLL SEXP XGProxyDMatrixCreate_R() { return MakeDMatrix(XGProxyDMatrixCreate); }
 
 XGB_DLL SEXP XGProxyDMatrixSetDataDense_R(SEXP handle, SEXP R_mat) {
   R_API_BEGIN();
@@ -769,15 +672,9 @@ SEXP XGDMatrixCreateFromCallbackGeneric_R(SEXP f_next, SEXP f_reset, SEXP callin
                                           SEXP max_bin, SEXP ref_dmat, SEXP cache_prefix,
                                           bool as_quantile_dmatrix) {
   SEXP continuation_token = Rf_protect(R_MakeUnwindCont());
-  SEXP out = Rf_protect(R_MakeExternalPtr(nullptr, R_NilValue, R_NilValue));
-  R_API_BEGIN();
-  DMatrixHandle out_dmat;
-
-  int res_code;
-  try {
+  auto create = [&](DMatrixHandle *out) {
     _RDataIterator data_iterator(f_next, f_reset, calling_env, continuation_token);
 
-    std::string str_cache_prefix;
     xgboost::Json jconfig{xgboost::Object{}};
     jconfig["missing"] = Rf_asReal(missing);
     if (!Rf_isNull(n_threads)) {
@@ -788,35 +685,28 @@ SEXP XGDMatrixCreateFromCallbackGeneric_R(SEXP f_next, SEXP f_reset, SEXP callin
         jconfig["max_bin"] = Rf_asInteger(max_bin);
       }
     } else {
-      str_cache_prefix = std::string(CHAR(Rf_asChar(cache_prefix)));
-      jconfig["cache_prefix"] = str_cache_prefix;
+      jconfig["cache_prefix"] = std::string{CHAR(Rf_asChar(cache_prefix))};
     }
     std::string json_str = xgboost::Json::Dump(jconfig);
 
-    DMatrixHandle ref_dmat_handle = nullptr;
-    if (as_quantile_dmatrix && !Rf_isNull(ref_dmat)) {
-      ref_dmat_handle = R_ExternalPtrAddr(ref_dmat);
-    }
-
+    auto proxy = R_ExternalPtrAddr(proxy_dmat);
     if (as_quantile_dmatrix) {
-      res_code = XGQuantileDMatrixCreateFromCallback(
-          &data_iterator, R_ExternalPtrAddr(proxy_dmat), ref_dmat_handle, _reset_RDataIterator,
-          _next_RDataIterator, json_str.c_str(), &out_dmat);
-    } else {
-      res_code = XGDMatrixCreateFromCallback(&data_iterator, R_ExternalPtrAddr(proxy_dmat),
-                                             _reset_RDataIterator, _next_RDataIterator,
-                                             json_str.c_str(), &out_dmat);
+      auto ref = Rf_isNull(ref_dmat) ? nullptr : R_ExternalPtrAddr(ref_dmat);
+      return XGQuantileDMatrixCreateFromCallback(&data_iterator, proxy, ref, _reset_RDataIterator,
+                                                 _next_RDataIterator, json_str.c_str(), out);
     }
-  } catch (ErrorWithUnwind &e) {
-    R_ContinueUnwind(continuation_token);
-  }
-  CHECK_CALL(res_code);
+    return XGDMatrixCreateFromCallback(&data_iterator, proxy, _reset_RDataIterator,
+                                       _next_RDataIterator, json_str.c_str(), out);
+  };
 
-  R_SetExternalPtrAddr(out, out_dmat);
-  R_RegisterCFinalizerEx(out, _DMatrixFinalizer, TRUE);
-  R_API_END();
-  Rf_unprotect(2);
-  return out;
+  try {
+    SEXP out = MakeDMatrix(create);
+    Rf_unprotect(1);
+    return out;
+  } catch (ErrorWithUnwind const &) {
+    // Leave the catch block before resuming R's non-local jump.
+  }
+  R_ContinueUnwind(continuation_token);
 }
 
 } /* namespace */
@@ -1062,62 +952,24 @@ XGB_DLL SEXP XGBoosterReset_R(SEXP handle) {
 
 XGB_DLL SEXP XGBoosterCopyInfoFromDMatrix_R(SEXP booster, SEXP dmat) {
   R_API_BEGIN();
-  char const **feature_names;
-  bst_ulong len_feature_names = 0;
-  CHECK_CALL(XGDMatrixGetStrFeatureInfo(R_ExternalPtrAddr(dmat), "feature_name", &len_feature_names,
-                                        &feature_names));
-  if (len_feature_names) {
-    CHECK_CALL(XGBoosterSetStrFeatureInfo(R_ExternalPtrAddr(booster), "feature_name", feature_names,
-                                          len_feature_names));
-  }
-
-  char const **feature_types;
-  bst_ulong len_feature_types = 0;
-  CHECK_CALL(XGDMatrixGetStrFeatureInfo(R_ExternalPtrAddr(dmat), "feature_type", &len_feature_types,
-                                        &feature_types));
-  if (len_feature_types) {
-    CHECK_CALL(XGBoosterSetStrFeatureInfo(R_ExternalPtrAddr(booster), "feature_type", feature_types,
-                                          len_feature_types));
+  for (auto field : {"feature_name", "feature_type"}) {
+    char const **values{nullptr};
+    bst_ulong len{0};
+    CHECK_CALL(XGDMatrixGetStrFeatureInfo(R_ExternalPtrAddr(dmat), field, &len, &values));
+    if (len != 0) {
+      CHECK_CALL(XGBoosterSetStrFeatureInfo(R_ExternalPtrAddr(booster), field, values, len));
+    }
   }
   R_API_END();
   return R_NilValue;
 }
 
 XGB_DLL SEXP XGBoosterSetStrFeatureInfo_R(SEXP handle, SEXP field, SEXP features) {
-  R_API_BEGIN();
-  SEXP field_char = Rf_protect(Rf_asChar(field));
-  bst_ulong len_features = Rf_xlength(features);
-
-  int res_code;
-  {
-    std::vector<const char *> str_arr(len_features);
-    for (bst_ulong idx = 0; idx < len_features; idx++) {
-      str_arr[idx] = CHAR(STRING_ELT(features, idx));
-    }
-    res_code = XGBoosterSetStrFeatureInfo(R_ExternalPtrAddr(handle), CHAR(field_char),
-                                          str_arr.data(), len_features);
-  }
-  CHECK_CALL(res_code);
-  Rf_unprotect(1);
-  R_API_END();
-  return R_NilValue;
+  return SetStrFeatureInfo(handle, field, features, XGBoosterSetStrFeatureInfo);
 }
 
 XGB_DLL SEXP XGBoosterGetStrFeatureInfo_R(SEXP handle, SEXP field) {
-  R_API_BEGIN();
-  bst_ulong len;
-  const char **out_features;
-  SEXP field_char = Rf_protect(Rf_asChar(field));
-  CHECK_CALL(
-      XGBoosterGetStrFeatureInfo(R_ExternalPtrAddr(handle), CHAR(field_char), &len, &out_features));
-  SEXP out = Rf_protect(Rf_allocVector(STRSXP, len));
-  for (bst_ulong idx = 0; idx < len; idx++) {
-    SET_STRING_ELT(out, idx, Rf_mkChar(out_features[idx]));
-  }
-  Rf_unprotect(2);
-  return out;
-  R_API_END();
-  return R_NilValue; /* <- should not be reached */
+  return GetStrFeatureInfo(handle, field, XGBoosterGetStrFeatureInfo);
 }
 
 XGB_DLL SEXP XGBoosterBoostedRounds_R(SEXP handle) {
@@ -1225,49 +1077,22 @@ XGB_DLL SEXP XGBoosterEvalOneIter_R(SEXP handle, SEXP iter, SEXP dmats, SEXP evn
 
 namespace {
 
-struct ProxyDmatrixError : public std::exception {};
+using ProxyDMatrix = std::unique_ptr<void, decltype(&XGDMatrixFree)>;
 
-struct ProxyDmatrixWrapper {
-  DMatrixHandle proxy_dmat_handle;
-
-  ProxyDmatrixWrapper() {
-    int res_code = XGProxyDMatrixCreate(&this->proxy_dmat_handle);
-    if (res_code != 0) {
-      throw ProxyDmatrixError();
-    }
-  }
-
-  ~ProxyDmatrixWrapper() {
-    if (this->proxy_dmat_handle) {
-      XGDMatrixFree(this->proxy_dmat_handle);
-      this->proxy_dmat_handle = nullptr;
-    }
-  }
-
-  DMatrixHandle get_handle() { return this->proxy_dmat_handle; }
-};
-
-std::unique_ptr<ProxyDmatrixWrapper> GetProxyDMatrixWithBaseMargin(SEXP base_margin) {
+ProxyDMatrix GetProxyDMatrixWithBaseMargin(SEXP base_margin) {
   if (Rf_isNull(base_margin)) {
-    return std::unique_ptr<ProxyDmatrixWrapper>(nullptr);
+    return {nullptr, XGDMatrixFree};
   }
 
-  SEXP base_margin_dim = Rf_getAttrib(base_margin, R_DimSymbol);
-  int res_code;
-  try {
-    const std::string array_str = Rf_isNull(base_margin_dim)
-                                      ? MakeArrayInterfaceFromRVector(base_margin)
-                                      : MakeArrayInterfaceFromRMat(base_margin);
-    std::unique_ptr<ProxyDmatrixWrapper> proxy_dmat(new ProxyDmatrixWrapper());
-    res_code =
-        XGDMatrixSetInfoFromInterface(proxy_dmat->get_handle(), "base_margin", array_str.c_str());
-    if (res_code != 0) {
-      throw ProxyDmatrixError();
-    }
-    return proxy_dmat;
-  } catch (ProxyDmatrixError &err) {
-    Rf_error("%s", XGBGetLastError());
+  DMatrixHandle handle{nullptr};
+  if (XGProxyDMatrixCreate(&handle) != 0) {
+    throw std::runtime_error(XGBGetLastError());
   }
+  ProxyDMatrix proxy{handle, XGDMatrixFree};
+  if (SetDMatrixInfo(proxy.get(), "base_margin", base_margin) != 0) {
+    throw std::runtime_error(XGBGetLastError());
+  }
+  return proxy;
 }
 
 enum class PredictionInputType { DMatrix, DenseMatrix, CSRMatrix, DataFrame };
@@ -1277,81 +1102,38 @@ SEXP XGBoosterPredictGeneric(SEXP handle, SEXP input_data, SEXP json_config,
   SEXP r_out_result = R_NilValue;
   R_API_BEGIN();
   SEXP json_config_ = Rf_protect(Rf_asChar(json_config));
-  char const *c_json_config = CHAR(json_config_);
-
+  auto booster = R_ExternalPtrAddr(handle);
   bst_ulong out_dim;
   bst_ulong const *out_shape;
   float const *out_result;
 
   int res_code;
-  {
-    switch (input_type) {
-      case PredictionInputType::DMatrix: {
-        res_code =
-            XGBoosterPredictFromDMatrix(R_ExternalPtrAddr(handle), R_ExternalPtrAddr(input_data),
-                                        c_json_config, &out_shape, &out_dim, &out_result);
-        break;
-      }
+  if (input_type == PredictionInputType::DMatrix) {
+    res_code = XGBoosterPredictFromDMatrix(booster, R_ExternalPtrAddr(input_data),
+                                           CHAR(json_config_), &out_shape, &out_dim, &out_result);
+  } else {
+    auto proxy = GetProxyDMatrixWithBaseMargin(base_margin);
+    bool dense = input_type == PredictionInputType::DenseMatrix;
+    auto config = xgboost::Json::Load(xgboost::StringView{CHAR(json_config_)});
+    AddMissingToJson(&config, missing, dense ? TYPEOF(input_data) : REALSXP);
+    auto config_str = xgboost::Json::Dump(config);
 
-      case PredictionInputType::CSRMatrix: {
-        std::unique_ptr<ProxyDmatrixWrapper> proxy_dmat =
-            GetProxyDMatrixWithBaseMargin(base_margin);
-        DMatrixHandle proxy_dmat_handle = proxy_dmat.get() ? proxy_dmat->get_handle() : nullptr;
-
-        SEXP indptr = VECTOR_ELT(input_data, 0);
-        SEXP indices = VECTOR_ELT(input_data, 1);
-        SEXP data = VECTOR_ELT(input_data, 2);
-        const int ncol_csr = Rf_asInteger(VECTOR_ELT(input_data, 3));
-        const SEXPTYPE type_data = TYPEOF(data);
-        CHECK_EQ(type_data, REALSXP);
-        std::string sindptr, sindices, sdata;
-        CreateFromSparse(indptr, indices, data, &sindptr, &sindices, &sdata);
-
-        xgboost::StringView json_str(c_json_config);
-        xgboost::Json new_json = xgboost::Json::Load(json_str);
-        AddMissingToJson(&new_json, missing, type_data);
-        const std::string new_c_json = xgboost::Json::Dump(new_json);
-
-        res_code = XGBoosterPredictFromCSR(
-            R_ExternalPtrAddr(handle), sindptr.c_str(), sindices.c_str(), sdata.c_str(), ncol_csr,
-            new_c_json.c_str(), proxy_dmat_handle, &out_shape, &out_dim, &out_result);
-        break;
-      }
-
-      case PredictionInputType::DenseMatrix: {
-        std::unique_ptr<ProxyDmatrixWrapper> proxy_dmat =
-            GetProxyDMatrixWithBaseMargin(base_margin);
-        DMatrixHandle proxy_dmat_handle = proxy_dmat.get() ? proxy_dmat->get_handle() : nullptr;
-        const std::string array_str = MakeArrayInterfaceFromRMat(input_data);
-
-        xgboost::StringView json_str(c_json_config);
-        xgboost::Json new_json = xgboost::Json::Load(json_str);
-        AddMissingToJson(&new_json, missing, TYPEOF(input_data));
-        const std::string new_c_json = xgboost::Json::Dump(new_json);
-
-        res_code = XGBoosterPredictFromDense(R_ExternalPtrAddr(handle), array_str.c_str(),
-                                             new_c_json.c_str(), proxy_dmat_handle, &out_shape,
-                                             &out_dim, &out_result);
-        break;
-      }
-
-      case PredictionInputType::DataFrame: {
-        std::unique_ptr<ProxyDmatrixWrapper> proxy_dmat =
-            GetProxyDMatrixWithBaseMargin(base_margin);
-        DMatrixHandle proxy_dmat_handle = proxy_dmat.get() ? proxy_dmat->get_handle() : nullptr;
-
-        const std::string df_str = MakeArrayInterfaceFromRDataFrame(input_data, R_NilValue);
-
-        xgboost::StringView json_str(c_json_config);
-        xgboost::Json new_json = xgboost::Json::Load(json_str);
-        AddMissingToJson(&new_json, missing, REALSXP);
-        const std::string new_c_json = xgboost::Json::Dump(new_json);
-
-        res_code = XGBoosterPredictFromColumnar(R_ExternalPtrAddr(handle), df_str.c_str(),
-                                                new_c_json.c_str(), proxy_dmat_handle, &out_shape,
-                                                &out_dim, &out_result);
-        break;
-      }
+    if (input_type == PredictionInputType::CSRMatrix) {
+      SEXP data = VECTOR_ELT(input_data, 2);
+      CHECK_EQ(TYPEOF(data), REALSXP);
+      auto ncol = Rf_asInteger(VECTOR_ELT(input_data, 3));
+      std::string sindptr, sindices, sdata;
+      CreateFromSparse(VECTOR_ELT(input_data, 0), VECTOR_ELT(input_data, 1), data, &sindptr,
+                       &sindices, &sdata);
+      res_code = XGBoosterPredictFromCSR(booster, sindptr.c_str(), sindices.c_str(), sdata.c_str(),
+                                         ncol, config_str.c_str(), proxy.get(), &out_shape,
+                                         &out_dim, &out_result);
+    } else {
+      auto array = dense ? MakeArrayInterfaceFromRMat(input_data)
+                         : MakeArrayInterfaceFromRDataFrame(input_data, R_NilValue);
+      auto predict = dense ? XGBoosterPredictFromDense : XGBoosterPredictFromColumnar;
+      res_code = predict(booster, array.c_str(), config_str.c_str(), proxy.get(), &out_shape,
+                         &out_dim, &out_result);
     }
   }
   CHECK_CALL(res_code);

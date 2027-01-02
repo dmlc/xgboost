@@ -164,6 +164,12 @@ test_that("xgb.DMatrix: getinfo & setinfo", {
 
   # any other label should error
   expect_error(setinfo(dtest, 'asdf', test_label))
+
+  # getinfo() validates the field before calling the native getter.
+  expect_error(
+    .Call(XGDMatrixGetStrFeatureInfo_R, dtest, "invalid"),
+    "Unknown feature info: invalid"
+  )
 })
 
 test_that("xgb.DMatrix: slice, dim", {
