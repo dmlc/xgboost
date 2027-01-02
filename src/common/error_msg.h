@@ -94,7 +94,7 @@ inline void WarnOldSerialization() {
 
 [[nodiscard]] std::string OldBinaryModel(StringView fname);
 
-void WarnManualUpdater();
+void WarnManualUpdater(bool has_tree_method);
 
 void WarnEmptyDataset();
 

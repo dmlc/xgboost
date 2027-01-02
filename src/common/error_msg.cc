@@ -40,14 +40,19 @@ for more info.
   return ss.str();
 }
 
-void WarnManualUpdater() {
+void WarnManualUpdater(bool has_tree_method) {
   static std::once_flag flag;
   std::call_once(flag, [] {
-    LOG(WARNING)
-        << "You have manually specified the `updater` parameter. The `tree_method` parameter "
-           "will be ignored. Incorrect sequence of updaters will produce undefined "
-           "behavior. For common uses, we recommend using `tree_method` parameter instead.";
+    LOG(WARNING) << "You have manually specified the `updater` parameter. Incorrect sequence of "
+                    "updaters will produce undefined behavior. For common uses, we recommend "
+                    "using `tree_method` parameter instead.";
   });
+  if (has_tree_method) {
+    static std::once_flag ignored_flag;
+    std::call_once(ignored_flag, [] {
+      LOG(WARNING) << "The `tree_method` parameter will be ignored because `updater` is specified.";
+    });
+  }
 }
 
 void WarnEmptyDataset() {
