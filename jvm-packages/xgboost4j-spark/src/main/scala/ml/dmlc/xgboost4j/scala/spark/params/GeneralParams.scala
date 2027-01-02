@@ -24,9 +24,9 @@ import org.apache.spark.ml.param._
  */
 private[spark] trait GeneralParams extends Params {
 
-  final val booster = new Param[String](this, "booster", "Which booster to use. Can be gbtree, " +
-    "gblinear or dart; gbtree and dart use tree based models while gblinear uses linear " +
-    "functions.", ParamValidators.inArray(Array("gbtree", "dart")))
+  final val booster = new Param[String](this, "booster",
+    "Use gbtree (default) or the deprecated dart alias.",
+    ParamValidators.inArray(Array("gbtree", "dart")))
 
   final def getBooster: String = $(booster)
 

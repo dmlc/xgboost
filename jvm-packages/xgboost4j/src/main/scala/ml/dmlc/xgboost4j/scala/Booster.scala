@@ -275,20 +275,22 @@ class Booster private[xgboost4j](private[xgboost4j] var booster: JBooster)
 
 
   /**
-   * Get importance of each feature based on weight only (number of splits)
-   *
-   * @return featureScoreMap  key: feature index, value: feature importance score
-   */
+    * Get split counts with an optional feature map.
+    *
+    * @return A map from feature names to split counts across all trees. Names come from
+    *         the feature map, then the model, or default to `f0`, `f1`, etc.
+    *         Features never used in a split are omitted.
+    */
   @throws(classOf[XGBoostError])
   def getFeatureScore(featureMap: String = null): mutable.Map[String, Integer] = {
     booster.getFeatureScore(featureMap).asScala
   }
 
   /**
-    * Get importance of each feature based on weight only
-    * (number of splits), with specified feature names.
+    * Get split counts with custom feature names.
     *
-    * @return featureScoreMap  key: feature name, value: feature importance score
+    * @return A map from each supplied feature name to the number of splits that use it
+    *         across all trees. Features never used in a split are omitted.
     */
   @throws(classOf[XGBoostError])
   def getFeatureScore(featureNames: Array[String]): mutable.Map[String, Integer] = {
@@ -296,10 +298,12 @@ class Booster private[xgboost4j](private[xgboost4j] var booster: JBooster)
   }
 
   /**
-    * Get importance of each feature based on information gain or cover
-    * Supported: ["gain, "cover", "total_gain", "total_cover"]
+    * Get scores by feature name, with an optional feature map.
+    * Supported types include weight, gain, cover, total_gain and total_cover.
     *
-    * @return featureScoreMap  key: feature index, value: feature importance score
+    * @return A map from feature names to scores for the requested importance type.
+    *         Names come from the feature map, then the model, or default to `f0`,
+    *         `f1`, etc. Features never used in a split are omitted.
     */
   @throws(classOf[XGBoostError])
   def getScore(featureMap: String, importanceType: String): Map[String, Double] = {
@@ -308,11 +312,11 @@ class Booster private[xgboost4j](private[xgboost4j] var booster: JBooster)
   }
 
   /**
-    * Get importance of each feature based on information gain or cover
-    * , with specified feature names.
-    * Supported: ["gain, "cover", "total_gain", "total_cover"]
+    * Get feature scores with custom feature names.
+    * Supported types include weight, gain, cover, total_gain and total_cover.
     *
-    * @return featureScoreMap  key: feature name, value: feature importance score
+    * @return A map from each supplied feature name to its score for the requested
+    *         importance type. Features never used in a split are omitted.
     */
   @throws(classOf[XGBoostError])
   def getScore(featureNames: Array[String], importanceType: String): Map[String, Double] = {

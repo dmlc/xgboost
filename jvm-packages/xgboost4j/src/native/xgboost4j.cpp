@@ -27,8 +27,9 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>  // for function
-#include <memory>      // for unique_ptr
-#include <numeric>     // for accumulate
+#include <limits>
+#include <memory>   // for unique_ptr
+#include <numeric>  // for accumulate
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -1082,6 +1083,40 @@ JNIEXPORT jint JNICALL Java_ml_dmlc_xgboost4j_java_XGBoostJNI_XGBoosterDumpModel
   jenv->SetObjectArrayElement(jout, 0, jinfos.get());
 
   return ret;
+}
+
+/*
+ * Class:     ml_dmlc_xgboost4j_java_XGBoostJNI
+ * Method:    XGBoosterFeatureScore
+ * Signature: (JLjava/lang/String;[[Ljava/lang/String;[[F)I
+ */
+JNIEXPORT jint JNICALL Java_ml_dmlc_xgboost4j_java_XGBoostJNI_XGBoosterFeatureScore(
+    JNIEnv *jenv, jclass, jlong jhandle, jstring jconfig, jobjectArray jfeatures,
+    jobjectArray jscores) {
+  API_BEGIN();
+  auto handle = reinterpret_cast<BoosterHandle>(jhandle);
+  std::unique_ptr<char const, Deleter<char const>> config{
+      jenv->GetStringUTFChars(jconfig, nullptr),
+      [&](char const *ptr) { jenv->ReleaseStringUTFChars(jconfig, ptr); }};
+  bst_ulong n_features{0}, dim{0};
+  bst_ulong const *shape{nullptr};
+  char const **features{nullptr};
+  float const *scores{nullptr};
+  JVM_CHECK_CALL(
+      XGBoosterFeatureScore(handle, config.get(), &n_features, &features, &dim, &shape, &scores));
+  CHECK_EQ(dim, 1) << "Expected one score per feature.";
+  CHECK_EQ(shape[0], n_features);
+  CHECK_LE(n_features, std::numeric_limits<jsize>::max());
+
+  auto len = static_cast<jsize>(n_features);
+  auto names = MakeJniLocalRef(jenv, MakeJStringArray(jenv, len, features));
+  auto values = MakeJniLocalRef(jenv, jenv->NewFloatArray(len));
+  if (len > 0) {
+    jenv->SetFloatArrayRegion(values.get(), 0, len, scores);
+  }
+  jenv->SetObjectArrayElement(jfeatures, 0, names.get());
+  jenv->SetObjectArrayElement(jscores, 0, values.get());
+  API_END();
 }
 
 /*
