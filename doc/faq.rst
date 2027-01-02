@@ -75,4 +75,15 @@ This could happen, due to non-determinism in floating point summation order and 
 Why do I see different results with sparse and dense data?
 **********************************************************
 
-"Sparse" elements are treated as if they were "missing" by the tree booster, and as zeros by the linear booster. However, if we convert the sparse matrix back to dense matrix, the sparse matrix might fill the missing entries with 0, which is a valid value for xgboost. In short, sparse matrix implementations like scipy treats 0 as missing, while 0 is a valid split value for XGBoost decision trees.
+The tree booster treats entries that are not stored in a sparse matrix as
+missing values. A stored zero is a valid feature value when zero is not the
+configured missing value. For example, removing explicit zeros from a SciPy
+sparse matrix can change how a tree routes those rows. Converting that matrix
+to a dense array instead fills the omitted entries with zeros, which can also
+change the result. The linear booster treats omitted entries as zeros.
+
+When a tree separates missing values from observed values, a model dump can
+show a split threshold outside the range of the observed values. Such a
+threshold lets all observed values go to one child while the missing values
+follow the other child. It does not mean that an out-of-range value was present
+in the training data.
