@@ -1,3 +1,7 @@
+<div align="right">
+  <b>English</b> · <a href="README.zh.md">简体中文</a>
+</div>
+
 <img src="https://xgboost.ai/images/logo/xgboost-logo-trimmed.png" width=200/> eXtreme Gradient Boosting
 ===========
 
