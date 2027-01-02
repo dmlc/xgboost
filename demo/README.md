@@ -34,7 +34,7 @@ This is a list of short codes introducing different functionalities of xgboost p
   [python](guide-python/basic_walkthrough.py)
   [Julia](https://github.com/antinucleon/XGBoost.jl/blob/master/demo/basic_walkthrough.jl)
 * Customize loss function, and evaluation metric
-  [python](guide-python/custom_objective.py)
+  [python](guide-python/custom_rmsle.py)
   [Julia](https://github.com/antinucleon/XGBoost.jl/blob/master/demo/custom_objective.jl)
 * Boosting from existing prediction
   [python](guide-python/boost_from_prediction.py)
