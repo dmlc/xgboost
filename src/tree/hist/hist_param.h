@@ -3,10 +3,12 @@
  */
 #pragma once
 
-#include <cstddef>  // for size_t
-#include <limits>   // for numeric_limits
+#include <algorithm>  // for clamp, max
+#include <cstddef>    // for size_t
+#include <limits>     // for numeric_limits
 
-#include "xgboost/context.h"     // for DeviceOrd
+#include "xgboost/base.h"        // for GradientPairInt64
+#include "xgboost/context.h"     // for Context
 #include "xgboost/parameter.h"   // for XGBoostParameter
 #include "xgboost/tree_model.h"  // for RegTree
 
@@ -18,19 +20,22 @@ struct HistMakerTrainParam : public XGBoostParameter<HistMakerTrainParam> {
   std::size_t max_cached_hist_node{NotSet()};  // NOLINT
 
  public:
-  // Smaller for GPU due to memory limitation.
   constexpr static std::size_t CpuDefaultNodes() { return static_cast<std::size_t>(1) << 16; }
-  constexpr static std::size_t CudaDefaultNodes() { return static_cast<std::size_t>(1) << 12; }
+  // Aim for 2 GiB of cached GPU histograms. Each split target contributes one pair per bin.
+  constexpr static std::size_t CudaDefaultNodes(bst_bin_t n_total_bins) {
+    constexpr std::size_t kBinBudget = (std::size_t{2} << 30) / sizeof(GradientPairInt64);
+    return std::clamp<std::size_t>(kBinBudget / std::max<bst_bin_t>(1, n_total_bins), 1, 4096);
+  }
 
   bool debug_synchronize{false};
 
   void CheckTreesSynchronized(Context const* ctx, RegTree const* local_tree) const;
 
-  std::size_t MaxCachedHistNodes(DeviceOrd device) const {
+  std::size_t MaxCachedHistNodes(DeviceOrd device, bst_bin_t n_total_bins) const {
     if (max_cached_hist_node != NotSet()) {
       return max_cached_hist_node;
     }
-    return device.IsCPU() ? CpuDefaultNodes() : CudaDefaultNodes();
+    return device.IsCPU() ? CpuDefaultNodes() : CudaDefaultNodes(n_total_bins);
   }
 
   // declare parameters

@@ -41,7 +41,7 @@ void TestPartitionBasedSplit::SetUp() {
 
   Context ctx;
   HistMakerTrainParam hist_param;
-  hist_.Reset(cuts_.TotalBins(), hist_param.MaxCachedHistNodes(ctx.Device()));
+  hist_.Reset(cuts_.TotalBins(), hist_param.MaxCachedHistNodes(ctx.Device(), cuts_.TotalBins()));
   hist_.AllocateHistograms({0});
   auto node_hist = hist_[0];
 

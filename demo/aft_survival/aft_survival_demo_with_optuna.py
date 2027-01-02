@@ -44,7 +44,7 @@ base_params = {
 }  # Hyperparameters common to all trials
 
 
-def objective(trial):
+def objective(trial: optuna.Trial) -> float:
     params = {
         "learning_rate": trial.suggest_loguniform("learning_rate", 0.01, 1.0),
         "aft_loss_distribution": trial.suggest_categorical(

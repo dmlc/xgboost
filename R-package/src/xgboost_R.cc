@@ -619,7 +619,9 @@ XGB_DLL SEXP XGDMatrixGetFloatInfo_R(SEXP handle, SEXP field) {
   const float *res;
   CHECK_CALL(XGDMatrixGetFloatInfo(R_ExternalPtrAddr(handle), CHAR(Rf_asChar(field)), &olen, &res));
   ret = Rf_protect(Rf_allocVector(REALSXP, olen));
-  std::copy(res, res + olen, REAL(ret));
+  if (olen != 0) {
+    std::copy(res, res + olen, REAL(ret));
+  }
   R_API_END();
   Rf_unprotect(1);
   return ret;
@@ -632,7 +634,9 @@ XGB_DLL SEXP XGDMatrixGetUIntInfo_R(SEXP handle, SEXP field) {
   const unsigned *res;
   CHECK_CALL(XGDMatrixGetUIntInfo(R_ExternalPtrAddr(handle), CHAR(Rf_asChar(field)), &olen, &res));
   ret = Rf_protect(Rf_allocVector(INTSXP, olen));
-  std::copy(res, res + olen, INTEGER(ret));
+  if (olen != 0) {
+    std::copy(res, res + olen, INTEGER(ret));
+  }
   R_API_END();
   Rf_unprotect(1);
   return ret;

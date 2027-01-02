@@ -1,6 +1,7 @@
 #!/usr/bin/python
 # this is the example script to use xgboost to train
 import time
+from typing import Any, Dict
 
 import numpy as np
 from sklearn.ensemble import GradientBoostingClassifier
@@ -39,7 +40,7 @@ print(
 xgmat = xgb.DMatrix(data, label=label, missing=-999.0, weight=weight)
 
 # setup parameters for xgboost
-param = {}
+param: Dict[str, Any] = {}
 # use logistic regression loss
 param["objective"] = "binary:logitraw"
 # scale weight of positive examples
@@ -49,7 +50,7 @@ param["bst:max_depth"] = 6
 param["eval_metric"] = "auc"
 param["nthread"] = 4
 
-plst = param.items() + [("eval_metric", "ams@0.15")]
+plst = list(param.items()) + [("eval_metric", "ams@0.15")]
 
 watchlist = [(xgmat, "train")]
 # boost 10 trees
@@ -66,7 +67,7 @@ threads = [1, 2, 4, 16]
 for i in threads:
     param["nthread"] = i
     tmp = time.time()
-    plst = param.items() + [("eval_metric", "ams@0.15")]
+    plst = list(param.items()) + [("eval_metric", "ams@0.15")]
     bst = xgb.train(plst, xgmat, num_round, watchlist)
     print("XGBoost with %d thread costs: %s seconds" % (i, str(time.time() - tmp)))
 
