@@ -229,7 +229,7 @@ class EvalRank : public Metric {
     CHECK_EQ(preds.Size(), info.labels.Size());
 
     auto p_cache = cache_.CacheItem(p_fmat, ctx_, info, param_);
-    if (p_cache->Param() != param_) {
+    if (p_cache->Param() != param_ || p_cache->InfoGeneration() != info.Generation()) {
       p_cache = cache_.ResetItem(p_fmat, ctx_, info, param_);
     }
     CHECK(p_cache->Param() == param_);

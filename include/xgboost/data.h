@@ -169,6 +169,11 @@ class MetaInfo {
    * @param in_array String representation of json format array interface.
    */
   void SetInfo(Context const& ctx, StringView key, StringView in_array);
+  /**
+   * @brief Used for invalidating caches. Renewed by `SetInfo`. Objects constructed
+   *        separately never share a value, a move carries the value over.
+   */
+  [[nodiscard]] std::uint64_t Generation() const { return generation_; }
   /** @brief Return an array reference for a meta info. */
   [[nodiscard]] TypedArrayRef GetInfo(Context const* ctx, StringView key) const;
 
@@ -210,7 +215,9 @@ class MetaInfo {
  private:
   void SetInfoFromHost(Context const* ctx, StringView key, Json arr);
   void SetInfoFromCUDA(Context const* ctx, StringView key, Json arr);
+  [[nodiscard]] static std::uint64_t NextGeneration();
 
+  std::uint64_t generation_{NextGeneration()};
   /*! \brief argsort of labels */
   mutable std::vector<size_t> label_order_cache_;
   bool has_categorical_{false};

@@ -56,7 +56,8 @@ void LambdaRankUpdatePositionBias(Context const* ctx, linalg::VectorView<double 
     auto begin = gptr[g];
     auto end = gptr[g + 1];
     std::size_t group_size = end - begin;
-    auto n = std::min(group_size, p_cache->MaxPositionSize());
+    // The groups can change between iterations while li and lj keep their initial size.
+    auto n = std::min(group_size, li.Size());
 
     auto g_li = li_full.Slice(linalg::Range(begin, end));
     auto g_lj = lj_full.Slice(linalg::Range(begin, end));
@@ -96,8 +97,6 @@ void LambdaRankUpdatePositionBias(Context const* ctx, linalg::VectorView<double 
  */
 template <typename Loss, typename Cache>
 class LambdaRankObj : public ObjFunction {
-  MetaInfo const* p_info_{nullptr};
-
   // Update position biased for unbiased click data
   void UpdatePositionBias() {
     li_full_.SetDevice(ctx_->Device());
@@ -302,23 +301,25 @@ class LambdaRankObj : public ObjFunction {
     CHECK_EQ(info.labels.Size(), predt.Size()) << error::LabelScoreSize();
 
     // init/renew cache
-    if (!p_cache_ || p_info_ != &info || p_cache_->Param() != param_) {
+    if (!p_cache_ || p_cache_->InfoGeneration() != info.Generation() ||
+        p_cache_->Param() != param_) {
       p_cache_ = std::make_shared<Cache>(ctx_, info, param_);
-      p_info_ = &info;
     }
     auto n_groups = p_cache_->Groups();
     if (!info.weights_.Empty()) {
       CHECK_EQ(info.weights_.Size(), n_groups) << error::GroupWeight();
     }
 
-    if ((ti_plus_.Empty() || li_full_.Empty()) && param_.lambdarank_unbiased) {
+    if ((ti_plus_.Empty() || li_.Empty()) && param_.lambdarank_unbiased) {
       CHECK_EQ(iter, 0);
       ti_plus_ = linalg::Constant<double>(ctx_, 1.0, p_cache_->MaxPositionSize());
       tj_minus_ = linalg::Constant<double>(ctx_, 1.0, p_cache_->MaxPositionSize());
 
       li_ = linalg::Zeros<double>(ctx_, p_cache_->MaxPositionSize());
       lj_ = linalg::Zeros<double>(ctx_, p_cache_->MaxPositionSize());
-
+    }
+    // Per-sample buffers, the number of rows can differ from the previous iteration.
+    if (param_.lambdarank_unbiased && li_full_.Size() != info.num_row_) {
       li_full_ = linalg::Zeros<double>(ctx_, info.num_row_);
       lj_full_ = linalg::Zeros<double>(ctx_, info.num_row_);
     }

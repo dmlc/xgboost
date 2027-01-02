@@ -164,6 +164,8 @@ class RankingCache {
   void InitOnCUDA(Context const* ctx, MetaInfo const& info);
   // Cached parameter
   LambdaRankParam param_;
+  // MetaInfo::Generation() of the data this cache was built from.
+  std::uint64_t info_generation_;
   // offset to data groups.
   HostDeviceVector<bst_group_t> group_ptr_;
   // store the sorted index of prediction.
@@ -203,7 +205,8 @@ class RankingCache {
   [[nodiscard]] std::size_t MaxGroupSize() const { return max_group_size_; }
 
  public:
-  RankingCache(Context const* ctx, MetaInfo const& info, LambdaRankParam const& p) : param_{p} {
+  RankingCache(Context const* ctx, MetaInfo const& info, LambdaRankParam const& p)
+      : param_{p}, info_generation_{info.Generation()} {
     CHECK(param_.GetInitialised());
     if (!info.group_ptr_.empty()) {
       CHECK_EQ(info.group_ptr_.back(), info.labels.Size())
@@ -237,6 +240,7 @@ class RankingCache {
   }
 
   [[nodiscard]] auto const& Param() const { return param_; }
+  [[nodiscard]] std::uint64_t InfoGeneration() const { return info_generation_; }
   [[nodiscard]] std::size_t Groups() const { return group_ptr_.Size() - 1; }
   [[nodiscard]] double WeightNorm() const { return weight_norm_; }
 

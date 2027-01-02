@@ -198,6 +198,11 @@ uint64_t constexpr MetaInfo::kNumField;
 
 MetaInfo::MetaInfo() : cats_{std::make_shared<CatContainer>()} {}
 
+std::uint64_t MetaInfo::NextGeneration() {
+  static std::atomic<std::uint64_t> generation{0};
+  return generation++;
+}
+
 // implementation of inline functions
 void MetaInfo::Clear() {
   num_row_ = num_col_ = num_nonzero_ = 0;
@@ -523,6 +528,8 @@ void ReshapeInfo(bst_idx_t n_samples, linalg::Matrix<float>* p_info, StringView 
 }  // namespace
 
 void MetaInfo::SetInfo(Context const& ctx, StringView key, StringView in_array) {
+  // Renew first, the data can be replaced even if a later check fails.
+  generation_ = NextGeneration();
   Json j_interface = Json::Load(in_array);
   bool is_cuda{false};
   if (IsA<Array>(j_interface)) {

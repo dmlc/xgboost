@@ -7,6 +7,7 @@
 #include <gmock/gmock.h>
 #include <xgboost/data.h>
 
+#include <limits>  // for numeric_limits
 #include <memory>
 #include <string>
 
@@ -16,6 +17,18 @@
 #include "xgboost/base.h"
 
 namespace xgboost {
+TEST(MetaInfo, Generation) {
+  Context ctx;
+  MetaInfo info;
+  ASSERT_NE(info.Generation(), MetaInfo{}.Generation());
+
+  auto generation = info.Generation();
+  float labels[2] = {1.0f, std::numeric_limits<float>::infinity()};
+  // The labels are replaced before the check fails.
+  EXPECT_THROW(info.SetInfo(ctx, "label", Make1dInterfaceTest(labels, 2)), dmlc::Error);
+  ASSERT_NE(info.Generation(), generation);
+}
+
 TEST(MetaInfo, GetSet) {
   xgboost::Context ctx;
   xgboost::MetaInfo info;

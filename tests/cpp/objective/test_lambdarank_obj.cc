@@ -10,6 +10,7 @@
 #include <initializer_list>  // for initializer_list
 #include <memory>            // for unique_ptr, shared_ptr, make_shared
 #include <numeric>           // for iota
+#include <optional>          // for optional
 #include <string>            // for char_traits, basic_string, string
 #include <vector>            // for vector
 
@@ -170,6 +171,112 @@ void TestUnbiasedNDCG(Context const* ctx) {
 TEST(LambdaRank, UnbiasedNDCG) {
   Context ctx;
   TestUnbiasedNDCG(&ctx);
+}
+
+TEST(LambdaRank, MetaInfoChange) {
+  Context ctx;
+  Args args{{"lambdarank_pair_method", "topk"}};
+  std::unique_ptr<ObjFunction> obj{ObjFunction::Create("rank:ndcg", &ctx)};
+  obj->Configure(args);
+  HostDeviceVector<float> predt{3, 2, 1, 6, 5, 4};
+
+  auto check = [&](MetaInfo const& info) {
+    std::unique_ptr<ObjFunction> fresh{ObjFunction::Create("rank:ndcg", &ctx)};
+    fresh->Configure(args);
+    linalg::Matrix<GradientPair> out, expected;
+    obj->GetGradient(predt, info, 0, &out);
+    fresh->GetGradient(predt, info, 0, &expected);
+    for (std::size_t i = 0; i < predt.Size(); ++i) {
+      ASSERT_EQ(out(i, 0).GetGrad(), expected(i, 0).GetGrad());
+      ASSERT_EQ(out(i, 0).GetHess(), expected(i, 0).GetHess());
+    }
+  };
+
+  // A new object in the same storage, like a DMatrix allocated where a freed one was.
+  std::optional<MetaInfo> info;
+  auto make_info = [&](std::vector<bst_group_t> gptr) {
+    info.emplace();
+    info->num_row_ = predt.Size();
+    info->labels = linalg::Tensor<float, 2>{{0, 1, 2, 0, 1, 2}, {6, 1}, ctx.Device()};
+    info->group_ptr_ = std::move(gptr);
+  };
+  make_info({0, 3, 6});
+  check(*info);
+  make_info({0, 6});
+  check(*info);
+
+  // Same object with new groups.
+  std::vector<bst_group_t> groups{2, 4};
+  info->SetInfo(ctx, "group", Make1dInterfaceTest(groups.data(), groups.size()));
+  check(*info);
+}
+
+TEST(LambdaRank, ZeroWeights) {
+  Context ctx;
+  std::unique_ptr<ObjFunction> obj{ObjFunction::Create("rank:ndcg", &ctx)};
+  obj->Configure(Args{{"lambdarank_pair_method", "topk"}});
+  HostDeviceVector<float> predt{3, 2, 1, 6, 5, 4};
+  MetaInfo info;
+  info.num_row_ = predt.Size();
+  info.labels = linalg::Tensor<float, 2>{{0, 1, 2, 0, 1, 2}, {6, 1}, ctx.Device()};
+  info.group_ptr_ = {0, 3, 6};
+
+  linalg::Matrix<GradientPair> out_gpair;
+  for (float w : {1.0f, 0.0f}) {
+    std::vector<float> weights(2, w);
+    info.SetInfo(ctx, "weight", Make1dInterfaceTest(weights.data(), weights.size()));
+    obj->GetGradient(predt, info, 0, &out_gpair);
+  }
+  for (std::size_t i = 0; i < predt.Size(); ++i) {
+    ASSERT_EQ(out_gpair(i, 0).GetGrad(), 0.0f);
+    ASSERT_EQ(out_gpair(i, 0).GetHess(), 0.0f);
+  }
+}
+
+// The position bias is kept between iterations while the data can change. The out of bound
+// accesses are detected by the address sanitizer.
+TEST(LambdaRank, UnbiasedMetaInfoChange) {
+  Context ctx;
+  auto make_info = [&](MetaInfo* info, std::size_t n_samples, std::vector<bst_group_t> gptr) {
+    info->num_row_ = n_samples;
+    info->labels.Reshape(n_samples, 1);
+    auto h_labels = info->labels.HostView();
+    for (std::size_t i = 0; i < n_samples; ++i) {
+      h_labels(i, 0) = i % 2;
+    }
+    info->group_ptr_ = std::move(gptr);
+  };
+  auto run = [&](char const* pair_method, std::vector<MetaInfo const*> const& infos) {
+    std::unique_ptr<ObjFunction> obj{ObjFunction::Create("rank:ndcg", &ctx)};
+    obj->Configure(Args{{"lambdarank_unbiased", "true"}, {"lambdarank_pair_method", pair_method}});
+    linalg::Matrix<GradientPair> out_gpair;
+    for (std::size_t i = 0; i < infos.size(); ++i) {
+      HostDeviceVector<float> predt(infos[i]->num_row_, 0.0f);
+      obj->GetGradient(predt, *infos[i], i, &out_gpair);
+      ASSERT_EQ(out_gpair.Size(), infos[i]->num_row_);
+    }
+  };
+
+  // More rows.
+  MetaInfo small, large;
+  make_info(&small, 4, {0, 2, 4});
+  make_info(&large, 240, {0, 2, 240});
+  run("topk", {&small, &large});
+
+  // Empty data between two iterations.
+  MetaInfo empty;
+  make_info(&empty, 0, {});
+  run("topk", {&large, &empty, &large});
+
+  // Same rows, a larger group than the number of tracked positions.
+  MetaInfo pairs, single;
+  std::vector<bst_group_t> gptr;
+  for (bst_group_t i = 0; i <= 240; i += 2) {
+    gptr.push_back(i);
+  }
+  make_info(&pairs, 240, gptr);
+  make_info(&single, 240, {0, 240});
+  run("mean", {&pairs, &single});
 }
 
 void InitMakePairTest(Context const* ctx, MetaInfo* out_info, HostDeviceVector<float>* out_predt) {
