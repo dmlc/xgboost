@@ -151,6 +151,41 @@ is fitted:
 For some objectives like MAE, there are close solutions, while for others it's estimated
 with one step Newton method.
 
+***********************************************
+Shifting the labels in squared error regression
+***********************************************
+
+By default, ``reg:squarederror`` estimates ``base_score`` as the mean of the training
+labels for unweighted samples. With no ``base_margin``, adding a constant to all labels
+shifts the initial prediction by the same amount, so the residuals stay the same.
+
+To see why this matters, consider a tree with only L2 regularization on the leaf
+weights. Before applying the learning rate, the weight of a leaf with :math:`n`
+samples and mean residual :math:`\bar r` is
+
+.. math::
+
+   w = \frac{n}{n + \lambda} \bar r, \qquad r_i = y_i - \hat y_i.
+
+The penalty shrinks each leaf's correction toward zero. It leaves the intercept
+unpenalized. In exact arithmetic, shifting the labels and the intercept together
+preserves the residuals and split gains at every round.
+
+For example, take two samples with distinct feature values and labels ``[0, 6]``.
+With ``reg_lambda=1``, ``gamma=0`` and ``learning_rate=1``, the first tree splits
+and its leaves predict corrections of ``[-1.5, 1.5]``. Changing the labels to
+``[1000, 1006]`` shifts the intercept from 3 to 1003 and gives the same corrections.
+If you fix ``base_score=0`` in both cases, the first tree splits only for ``[0, 6]``.
+
+.. note::
+
+   In floating-point arithmetic, a small tree update can round away when added to
+   the current prediction. If the labels vary very little around a common value,
+   try subtracting the training mean from both training and validation labels
+   before converting them to ``float32``. To preserve small differences when restoring
+   the original scale, add the mean back in higher precision. For example, with
+   NumPy use ``predictions.astype(np.float64) + training_mean``.
+
 ******
 Offset
 ******
