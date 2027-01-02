@@ -80,6 +80,13 @@ class TestBasic:
         predt_1 = booster.predict(dtrain)
         np.testing.assert_allclose(predt_0, predt_1)
 
+        loaded = xgb.Booster(model_file=path)
+        loaded.set_param(param)
+        assert param["eval_metric"] == ["error", "auc"]
+        scores = _parse_eval_str(loaded.eval(dtest))
+        assert [name for name, _ in scores] == ["eval-error", "eval-auc"]
+        assert scores == _parse_eval_str(booster.eval(dtest))
+
     def test_multiclass(self, tmp_path: Path) -> None:
         dtrain, dtest = tm.load_agaricus(__file__)
         param = {"max_depth": 2, "eta": 1, "num_class": 2}

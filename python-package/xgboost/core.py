@@ -2281,7 +2281,10 @@ class Booster:
            value of the specified parameter, when params is str key
         """
         if isinstance(params, Mapping):
-            params = params.items()
+            if isinstance(params.get("eval_metric"), list):
+                params = _configure_metrics(dict(params))
+            else:
+                params = params.items()
         elif isinstance(params, str) and value is not None:
             params = [(params, value)]
         prepared = self._prepare_parameters(cast(Iterable[Tuple[str, Any]], params))
