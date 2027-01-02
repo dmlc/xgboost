@@ -23,9 +23,10 @@ TEST(LeafGradSum, Basic) {
 
   // Create leaf information
   std::vector<LeafInfo> h_leaves(n_leaves);
-  h_leaves[0].nidx = 1;
+  h_leaves[0].work_id = 1;
   h_leaves[0].node.segment = Segment{0, 2};
-  h_leaves[1].nidx = 2;
+  h_leaves[0].node.buffer = 0;
+  h_leaves[1].work_id = 2;
   h_leaves[1].node.segment = Segment{2, 6};
   h_leaves[1].node.buffer = 1;
 
