@@ -445,10 +445,11 @@ __model_doc = f"""
 
         Used for boosting random forest.
 
-    monotone_constraints : {Optional[Union[Dict[str, int], str]]}
+    monotone_constraints : {Optional[Union[Dict[str, int], str, List[int], tuple]]}
 
         Constraint of variable monotonicity.  See :doc:`tutorial </tutorials/monotonic>`
-        for more information.
+        for more information.  A list, tuple or NumPy array has one value for each
+        feature.
 
     interaction_constraints : {Optional[Union[str, List[Tuple[str]]]]}
 
@@ -933,7 +934,9 @@ class XGBModel(XGBModelBase):
         ] = None,
         missing: float = np.nan,
         num_parallel_tree: Optional[int] = None,
-        monotone_constraints: Optional[Union[Dict[str, int], str]] = None,
+        monotone_constraints: Optional[
+            Union[Dict[str, int], str, List[int], Tuple[int, ...], np.ndarray]
+        ] = None,
         interaction_constraints: Optional[Union[str, Sequence[Sequence[str]]]] = None,
         importance_type: Optional[str] = None,
         device: Optional[str] = None,
