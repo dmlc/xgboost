@@ -46,6 +46,7 @@ class PseudoErrorLoss : public MetricNoCache {
     xgboost_NVTX_FN_RANGE();
 
     CHECK_EQ(info.labels.Shape(0), info.num_row_);
+    CHECK_EQ(preds.Size(), info.labels.Size()) << "MPHE requires one prediction per label.";
     CheckRowWeights(info);
     float slope = this->param_.huber_slope;
     CHECK_NE(slope, 0.0) << "slope for pseudo huber cannot be 0.";
