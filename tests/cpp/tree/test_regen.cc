@@ -1,7 +1,11 @@
 /**
- * Copyright 2022-2023 XGBoost contributors
+ * Copyright 2022-2026 XGBoost contributors
  */
 #include <gtest/gtest.h>
+#include <xgboost/linalg.h>  // for Make1dInterface
+
+#include <string>  // for string
+#include <vector>  // for vector
 
 #include "../../../src/data/adapter.h"
 #include "../../../src/data/simple_dmatrix.h"
@@ -31,10 +35,14 @@ class DMatrixForTest : public data::SimpleDMatrix {
   }
 
   auto NumRegen() const { return n_regen_; }
+  [[nodiscard]] bool HasSortedColumnPage() const {
+    return static_cast<bool>(this->sorted_column_page_);
+  }
 
   void Reset() {
     this->gradient_index_.reset();
     this->ellpack_page_.reset();
+    this->sorted_column_page_.reset();
     n_regen_ = 0;
   }
 };
@@ -63,11 +71,14 @@ class RegenTest : public ::testing::Test {
 
   template <typename Page>
   size_t TestTreeMethod(Context const* ctx, std::string tree_method, std::string obj,
-                        bool reset = true) const {
+                        bool reset = true, Args extra_args = {}) const {
     auto learner = std::unique_ptr<Learner>{Learner::Create({p_fmat_})};
     learner->Configure({{"device", ctx->DeviceName()}});
     learner->Configure({{"tree_method", tree_method}});
     learner->Configure({{"objective", obj}});
+    if (!extra_args.empty()) {
+      learner->Configure(extra_args);
+    }
     learner->Configure();
 
     for (auto i = 0; i < Iter(); ++i) {
@@ -94,6 +105,129 @@ TEST_F(RegenTest, Approx) {
   ASSERT_EQ(n, 1);
   n = this->TestTreeMethod<GHistIndexMatrix>(&ctx, "approx", "reg:logistic");
   ASSERT_EQ(n, this->Iter());
+}
+
+TEST_F(RegenTest, ApproxReuse) {
+  Context ctx;
+  auto for_test = dynamic_cast<DMatrixForTest*>(p_fmat_.get());
+  ASSERT_NE(for_test, nullptr);
+
+  // Constant-Hessian approx builds once using unsorted sketching.
+  auto n = this->TestTreeMethod<GHistIndexMatrix>(&ctx, "approx", "reg:squarederror", false);
+  ASSERT_EQ(n, 1);
+  ASSERT_FALSE(for_test->HasSortedColumnPage());
+  for_test->Reset();
+
+  // Reconfiguring an unrelated parameter mid-training does not force a rebuild.
+  {
+    auto learner = std::unique_ptr<Learner>{Learner::Create({p_fmat_})};
+    learner->Configure({{"device", ctx.DeviceName()},
+                        {"tree_method", "approx"},
+                        {"objective", "reg:squarederror"}});
+    learner->Configure();
+    learner->UpdateOneIter(0, p_fmat_);
+    learner->UpdateOneIter(1, p_fmat_);
+    learner->Configure({{"learning_rate", "0.1"}});
+    learner->Configure();
+    learner->UpdateOneIter(2, p_fmat_);
+    learner->UpdateOneIter(3, p_fmat_);
+    ASSERT_EQ(for_test->NumRegen(), 1);
+    ASSERT_FALSE(for_test->HasSortedColumnPage());
+    for_test->Reset();
+  }
+
+  // Non-constant objective followed by reg:squarederror rebuilds once and reuses across rounds.
+  n = this->TestTreeMethod<GHistIndexMatrix>(&ctx, "approx", "reg:logistic", false);
+  ASSERT_EQ(n, this->Iter());
+  ASSERT_TRUE(for_test->HasSortedColumnPage());
+  n = this->TestTreeMethod<GHistIndexMatrix>(&ctx, "approx", "reg:squarederror", true);
+  ASSERT_EQ(n, this->Iter() + 1);
+
+  // Subsampled reg:squarederror rebuilds each round; full-sample training rebuilds once.
+  n = this->TestTreeMethod<GHistIndexMatrix>(&ctx, "approx", "reg:squarederror", false,
+                                             {{"subsample", "0.5"}});
+  ASSERT_EQ(n, this->Iter());
+  n = this->TestTreeMethod<GHistIndexMatrix>(&ctx, "approx", "reg:squarederror", true,
+                                             {{"subsample", "1.0"}});
+  ASSERT_EQ(n, this->Iter() + 1);
+
+  // Changing max_bin mid-training on the same learner rebuilds once without sorted sketching.
+  {
+    auto learner = std::unique_ptr<Learner>{Learner::Create({p_fmat_})};
+    learner->Configure({{"device", ctx.DeviceName()},
+                        {"tree_method", "approx"},
+                        {"objective", "reg:squarederror"},
+                        {"max_bin", "16"}});
+    learner->Configure();
+    learner->UpdateOneIter(0, p_fmat_);
+    learner->UpdateOneIter(1, p_fmat_);
+    ASSERT_EQ(for_test->NumRegen(), 1);
+    ASSERT_FALSE(for_test->HasSortedColumnPage());
+
+    learner->Configure({{"max_bin", "32"}});
+    learner->Configure();
+    learner->UpdateOneIter(2, p_fmat_);
+    learner->UpdateOneIter(3, p_fmat_);
+    ASSERT_EQ(for_test->NumRegen(), 2);
+    ASSERT_FALSE(for_test->HasSortedColumnPage());
+    for_test->Reset();
+  }
+
+  // Updating weights mid-training on the same learner rebuilds once without sorted sketching.
+  {
+    auto learner = std::unique_ptr<Learner>{Learner::Create({p_fmat_})};
+    learner->Configure({{"device", ctx.DeviceName()},
+                        {"tree_method", "approx"},
+                        {"objective", "reg:squarederror"},
+                        {"max_bin", "16"}});
+    learner->Configure();
+    learner->UpdateOneIter(0, p_fmat_);
+    learner->UpdateOneIter(1, p_fmat_);
+    ASSERT_EQ(for_test->NumRegen(), 1);
+    ASSERT_FALSE(for_test->HasSortedColumnPage());
+
+    std::vector<float> weights(p_fmat_->Info().num_row_, 1.0f);
+    weights[0] = 2.0f;
+    p_fmat_->SetInfo("weight", linalg::Make1dInterface(weights.data(), weights.size()));
+
+    learner->UpdateOneIter(2, p_fmat_);
+    learner->UpdateOneIter(3, p_fmat_);
+    ASSERT_EQ(for_test->NumRegen(), 2);
+    ASSERT_FALSE(for_test->HasSortedColumnPage());
+    p_fmat_->SetInfo("weight", linalg::Make1dInterface(static_cast<float const*>(nullptr), 0));
+    for_test->Reset();
+  }
+
+  // Interleaved non-constant booster invalidates the cached constant-Hessian index.
+  {
+    auto b_sq = std::unique_ptr<Learner>{Learner::Create({p_fmat_})};
+    b_sq->Configure({{"device", ctx.DeviceName()},
+                     {"tree_method", "approx"},
+                     {"objective", "reg:squarederror"},
+                     {"max_bin", "16"}});
+    b_sq->Configure();
+
+    auto b_huber = std::unique_ptr<Learner>{Learner::Create({p_fmat_})};
+    b_huber->Configure({{"device", ctx.DeviceName()},
+                        {"tree_method", "approx"},
+                        {"objective", "reg:pseudohubererror"},
+                        {"max_bin", "16"}});
+    b_huber->Configure();
+
+    b_sq->UpdateOneIter(0, p_fmat_);
+    ASSERT_EQ(for_test->NumRegen(), 1);
+    ASSERT_FALSE(for_test->HasSortedColumnPage());
+
+    b_huber->UpdateOneIter(0, p_fmat_);
+    ASSERT_EQ(for_test->NumRegen(), 2);
+
+    b_sq->UpdateOneIter(1, p_fmat_);
+    ASSERT_EQ(for_test->NumRegen(), 3);
+    b_sq->UpdateOneIter(2, p_fmat_);
+    b_sq->UpdateOneIter(3, p_fmat_);
+    ASSERT_EQ(for_test->NumRegen(), 3);
+    for_test->Reset();
+  }
 }
 
 TEST_F(RegenTest, Hist) {
@@ -127,6 +261,11 @@ TEST_F(RegenTest, GpuApprox) {
 
   n = this->TestTreeMethod<EllpackPage>(&ctx, "approx", "reg:logistic", true);
   ASSERT_EQ(n, this->Iter() * 2);
+
+  n = this->TestTreeMethod<EllpackPage>(&ctx, "approx", "reg:logistic", false);
+  ASSERT_EQ(n, this->Iter());
+  n = this->TestTreeMethod<EllpackPage>(&ctx, "approx", "reg:squarederror", true);
+  ASSERT_EQ(n, this->Iter() + 1);
 }
 
 TEST_F(RegenTest, GpuHist) {

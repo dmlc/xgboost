@@ -191,6 +191,8 @@ class MetaInfo {
   void SynchronizeNumberOfColumns(Context const* ctx);
   /** @brief Whether this is a learning to rank data. */
   [[nodiscard]] bool IsRanking() const { return !group_ptr_.empty(); }
+  /** @brief Monotonic counter incremented when weights or query groups are modified. */
+  [[nodiscard]] std::uint64_t WeightVersion() const { return weight_version_; }
 
   /**
    * @brief Flag for whether the DMatrix has categorical features.
@@ -214,6 +216,7 @@ class MetaInfo {
   /*! \brief argsort of labels */
   mutable std::vector<size_t> label_order_cache_;
   bool has_categorical_{false};
+  std::uint64_t weight_version_{0};
 
   std::shared_ptr<CatContainer> cats_;
 };
@@ -253,6 +256,17 @@ struct BatchParam {
    */
   common::Span<float const> hess;
   /**
+   * @brief Synchronized weight/group version used by approx to invalidate stale sketches.
+   */
+  std::uint64_t weight_version{0};
+  /**
+   * @brief Whether the sketch is weighted by Hessians that vary across iterations.
+   *
+   * When true, CPU approx uses sorted sketching and the cached index is not reused by
+   * constant-Hessian runs.
+   */
+  bool dynamic_hess{false};
+  /**
    * @brief Whether should we force DMatrix to regenerate the batch.  Only used for
    *        GHistIndex.
    */
@@ -286,16 +300,21 @@ struct BatchParam {
       : max_bin{max_bin}, sparse_thresh{sparse_thresh} {}
   /**
    * @brief Used by the approx tree method.
-   *
-   *   Get batch with sketch weighted by hessian.  The batch will be regenerated if the
-   *   span is changed, so caller should keep the span for each iteration.
    */
   BatchParam(bst_bin_t max_bin, common::Span<float const> hessian, bool regenerate)
-      : max_bin{max_bin}, hess{hessian}, regen{regenerate} {}
+      : BatchParam{max_bin, hessian, regenerate, regenerate} {}
+  BatchParam(bst_bin_t max_bin, common::Span<float const> hessian, bool regenerate,
+             bool dynamic_hess, std::uint64_t weight_version = 0)
+      : max_bin{max_bin},
+        hess{hessian},
+        weight_version{weight_version},
+        dynamic_hess{dynamic_hess},
+        regen{regenerate} {}
 
   [[nodiscard]] bool ParamNotEqual(BatchParam const& other) const {
     // Check non-floating parameters.
-    bool cond = max_bin != other.max_bin;
+    bool cond = max_bin != other.max_bin || dynamic_hess != other.dynamic_hess ||
+                weight_version != other.weight_version;
     // Check sparse thresh.
     bool l_nan = std::isnan(sparse_thresh);
     bool r_nan = std::isnan(other.sparse_thresh);

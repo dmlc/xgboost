@@ -46,7 +46,7 @@ BatchSet<EllpackPage> SparsePageDMatrix::GetEllpackBatches(Context const* ctx,
     }
 
     this->InitializeSparsePage(ctx);  // reset after use.
-    batch_param_ = param;
+    batch_param_ = param.MakeCache();
 
     auto ft = this->Info().feature_types.ConstDeviceSpan();
     if (on_host_ && std::get_if<EllpackHostPtr>(&ellpack_page_source_) == nullptr) {

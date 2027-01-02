@@ -12,6 +12,7 @@
 #include <utility>      // for move
 #include <vector>       // for vector
 
+#include "../collective/allreduce.h"         // for Allreduce
 #include "../collective/communicator-inl.h"  // for IsDistributed
 #include "../common/categorical.h"           // for KCatBitField
 #include "../common/cuda_context.cuh"        // for CUDAContext
@@ -591,6 +592,7 @@ class GPUGlobalApproxMaker : public TreeUpdater {
     auto const& config = get<Object const>(in);
     FromJson(config.at("hist_train_param"), &this->hist_maker_param_);
     initialised_ = false;
+    first_update_ = true;
   }
   void SaveConfig(Json* p_out) const override {
     auto& out = *p_out;
@@ -618,7 +620,17 @@ class GPUGlobalApproxMaker : public TreeUpdater {
     auto const& info = p_fmat->Info();
     info.feature_types.SetDevice(ctx_->Device());
 
-    auto batch = ApproxBatch(*param, hess, *task_);
+    bool const first_update = first_update_;
+    first_update_ = false;
+    std::uint64_t weight_version = 0;
+    if (task_->const_hess) {
+      weight_version = info.WeightVersion();
+      if (collective::IsDistributed()) {
+        auto rc = collective::Allreduce(ctx_, &weight_version, collective::Op::kSum);
+        collective::SafeColl(rc);
+      }
+    }
+    auto batch = ApproxBatch(*param, hess, *task_, first_update, weight_version);
     auto [cuts, dense_compressed] = InitBatchCuts(ctx_, p_fmat, batch);
     auto batch_ptr = p_fmat->BatchPtr();
     batch.regen = false;  // Regen only at the beginning of the iteration.
@@ -669,6 +681,7 @@ class GPUGlobalApproxMaker : public TreeUpdater {
 
  private:
   bool initialised_{false};
+  bool first_update_{true};
 
   HistMakerTrainParam hist_maker_param_;
   dh::device_vector<float> hess_;

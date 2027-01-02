@@ -168,12 +168,12 @@ BatchSet<GHistIndexMatrix> SparsePageDMatrix::GetGradientIndex(Context const *ct
     cache_info_.erase(id);
     id = MakeCache(this, ".gradient_index.page", false, cache_prefix_, &cache_info_);
     LOG(INFO) << "Generating new Gradient Index.";
-    // Use sorted sketch for approx.
-    auto sorted_sketch = param.regen;
+    // Use sorted sketch for approx when Hessians vary across iterations.
+    auto sorted_sketch = param.dynamic_hess;
     auto cuts = common::SketchOnDMatrix(ctx, this, param.max_bin, sorted_sketch, param.hess);
     this->InitializeSparsePage(ctx);  // reset after use.
 
-    batch_param_ = param;
+    batch_param_ = param.MakeCache();
     ghist_index_source_.reset();
     CHECK_NE(cuts.Values().size(), 0);
     auto ft = this->info_.feature_types.ConstHostSpan();

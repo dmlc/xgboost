@@ -205,6 +205,7 @@ void MetaInfo::Clear() {
   group_ptr_.clear();
   weights_.HostVector().clear();
   base_margin_ = decltype(base_margin_){};
+  ++weight_version_;
 }
 
 /*
@@ -367,6 +368,7 @@ void MetaInfo::LoadBinary(dmlc::Stream* fi) {
   LoadVectorField(fi, u8"cats", DataType::kStr, &values);
   auto jcats = Json::Load(StringView{values.data(), values.size()}, std::ios::binary);
   this->cats_->Load(jcats);
+  ++weight_version_;
 }
 
 namespace {
@@ -536,6 +538,12 @@ void MetaInfo::SetInfo(Context const& ctx, StringView key, StringView in_array) 
     auto const& first = get<Object const>(j_interface);
     auto ptr = ArrayInterfaceHandler::GetPtrFromArrayData<void*>(first);
     is_cuda = first.find("stream") != first.cend() || ArrayInterfaceHandler::IsCudaPtr(ptr);
+  }
+
+  auto field = data::MapMetaField(key, true);
+  if (field == data::MetaField::kWeight || field == data::MetaField::kGroupPtr ||
+      field == data::MetaField::kQid) {
+    ++this->weight_version_;
   }
 
   if (is_cuda) {
@@ -733,6 +741,9 @@ void MetaInfo::Extend(MetaInfo const& that, bool accumulate_rows, bool check_col
 
   this->weights_.SetDevice(that.weights_.Device());
   this->weights_.Extend(that.weights_);
+  if (that.weights_.Size() != 0 || !that.group_ptr_.empty()) {
+    ++this->weight_version_;
+  }
 
   this->labels_lower_bound_.SetDevice(that.labels_lower_bound_.Device());
   this->labels_lower_bound_.Extend(that.labels_lower_bound_);

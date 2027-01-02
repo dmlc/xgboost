@@ -7,6 +7,7 @@
 #include <thrust/version.h>  // for THRUST_MAJOR_VERSION
 
 #include <algorithm>    // for copy_if, minmax_element, transform
+#include <cstdint>      // for uint64_t
 #include <limits>       // for numeric_limits
 #include <memory>       // for shared_ptr, unique_ptr
 #include <type_traits>  // for remove_reference_t
@@ -53,8 +54,11 @@ inline BatchParam HistBatch(TrainParam const& param) {
 }
 
 inline BatchParam ApproxBatch(TrainParam const& p, common::Span<float const> hess,
-                              ObjInfo const& task) {
-  auto batch = BatchParam{p.max_bin, hess, !task.const_hess};
+                              ObjInfo const& task, bool force_regen = false,
+                              std::uint64_t weight_version = 0) {
+  bool const dynamic_hess = !task.const_hess;
+  auto batch =
+      BatchParam{p.max_bin, hess, force_regen || dynamic_hess, dynamic_hess, weight_version};
   batch.prefetch_copy = true;
   batch.n_prefetch_batches = ::xgboost::cuda_impl::DftPrefetchBatches();
   return batch;

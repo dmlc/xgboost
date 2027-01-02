@@ -5,12 +5,14 @@
  */
 #include <algorithm>  // for max, transform, fill_n
 #include <cstddef>    // for size_t
+#include <cstdint>    // for uint64_t
 #include <map>        // for map
 #include <memory>     // for allocator, unique_ptr, make_shared, make_unique
 #include <utility>    // for move
 #include <vector>     // for vector
 
 #include "../collective/aggregator.h"        // for GlobalSum
+#include "../collective/allreduce.h"         // for Allreduce
 #include "../collective/communicator-inl.h"  // for IsDistributed
 #include "../common/hist_util.h"             // for HistogramCuts
 #include "../common/random.h"                // for ColumnSampler
@@ -43,13 +45,28 @@ namespace xgboost::tree {
 DMLC_REGISTRY_FILE_TAG(updater_approx);
 
 namespace {
-// Return the BatchParam used by DMatrix.
-auto BatchSpec(TrainParam const &p, common::Span<float> hess, ObjInfo const task) {
-  return BatchParam{p.max_bin, hess, !task.const_hess};
+[[nodiscard]] bool HasConstHess(TrainParam const &p, ObjInfo const &task) {
+  return task.const_hess && p.subsample == 1.0f;
 }
 
-auto BatchSpec(TrainParam const &p, common::Span<float> hess) {
-  return BatchParam{p.max_bin, hess, false};
+[[nodiscard]] std::uint64_t GlobalWeightVersion(Context const *ctx, MetaInfo const &info) {
+  auto version = info.WeightVersion();
+  if (collective::IsDistributed()) {
+    auto rc = collective::Allreduce(ctx, &version, collective::Op::kSum);
+    collective::SafeColl(rc);
+  }
+  return version;
+}
+
+// Return the BatchParam used by DMatrix.
+auto BatchSpec(TrainParam const &p, common::Span<float> hess, ObjInfo const &task, bool regen,
+               std::uint64_t weight_version) {
+  return BatchParam{p.max_bin, hess, regen, !HasConstHess(p, task), weight_version};
+}
+
+auto BatchSpec(TrainParam const &p, common::Span<float> hess, ObjInfo const &task,
+               std::uint64_t weight_version) {
+  return BatchParam{p.max_bin, hess, false, !HasConstHess(p, task), weight_version};
 }
 }  // anonymous namespace
 
@@ -62,6 +79,7 @@ class GlobalApproxBuilder {
   MultiHistogramBuilder histogram_builder_;
   Context const *ctx_;
   ObjInfo const *const task_;
+  std::uint64_t const weight_version_{0};
 
   std::vector<CommonRowPartitioner> partitioner_;
   // Pointer to last updated tree, used for update prediction cache.
@@ -72,15 +90,15 @@ class GlobalApproxBuilder {
   common::HistogramCuts feature_values_{0};
 
  public:
-  void InitData(DMatrix *p_fmat, RegTree const *p_tree, common::Span<float> hess) {
+  void InitData(DMatrix *p_fmat, RegTree const *p_tree, common::Span<float> hess, bool regen) {
     monitor_->Start(__func__);
 
     n_batches_ = 0;
     bst_bin_t n_total_bins = 0;
     partitioner_.clear();
     // Generating the GHistIndexMatrix is quite slow, is there a way to speed it up?
-    for (auto const &page :
-         p_fmat->GetBatches<GHistIndexMatrix>(ctx_, BatchSpec(*param_, hess, *task_))) {
+    for (auto const &page : p_fmat->GetBatches<GHistIndexMatrix>(
+             ctx_, BatchSpec(*param_, hess, *task_, regen, weight_version_))) {
       if (n_total_bins == 0) {
         n_total_bins = page.cut.TotalBins();
         feature_values_ = page.cut;
@@ -91,7 +109,8 @@ class GlobalApproxBuilder {
       n_batches_++;
     }
 
-    histogram_builder_.Reset(ctx_, n_total_bins, p_tree->NumTargets(), BatchSpec(*param_, hess),
+    histogram_builder_.Reset(ctx_, n_total_bins, p_tree->NumTargets(),
+                             BatchSpec(*param_, hess, *task_, weight_version_),
                              collective::IsDistributed(), hist_param_);
     monitor_->Stop(__func__);
   }
@@ -113,7 +132,7 @@ class GlobalApproxBuilder {
     std::vector<CPUExpandEntry> nodes{best};
     this->histogram_builder_.BuildRootHist(p_fmat, p_tree->HostScView(), partitioner_,
                                            linalg::MakeTensorView(ctx_, gpair, gpair.size(), 1),
-                                           best, BatchSpec(*param_, hess));
+                                           best, BatchSpec(*param_, hess, *task_, weight_version_));
 
     auto weight = evaluator_.InitRoot(root_sum);
     p_tree->SetRoot(weight, root_sum.GetHess());
@@ -131,7 +150,8 @@ class GlobalApproxBuilder {
     monitor_->Start(__func__);
     this->histogram_builder_.BuildHistLeftRight(
         ctx_, p_fmat, p_tree->HostScView(), partitioner_, evaluate,
-        linalg::MakeTensorView(ctx_, gpair, gpair.size(), 1), BatchSpec(*param_, hess));
+        linalg::MakeTensorView(ctx_, gpair, gpair.size(), 1),
+        BatchSpec(*param_, hess, *task_, weight_version_));
     monitor_->Stop(__func__);
   }
 
@@ -150,20 +170,22 @@ class GlobalApproxBuilder {
   explicit GlobalApproxBuilder(TrainParam const *param, HistMakerTrainParam const *hist_param,
                                MetaInfo const &info, Context const *ctx,
                                std::shared_ptr<common::ColumnSampler> column_sampler,
-                               ObjInfo const *task, common::Monitor *monitor)
+                               ObjInfo const *task, std::uint64_t weight_version,
+                               common::Monitor *monitor)
       : param_{param},
         hist_param_{hist_param},
         col_sampler_{std::move(column_sampler)},
         evaluator_{ctx, param_, info, col_sampler_},
         ctx_{ctx},
         task_{task},
+        weight_version_{weight_version},
         monitor_{monitor} {}
 
   void UpdateTree(DMatrix *p_fmat, std::vector<GradientPair> const &gpair, common::Span<float> hess,
-                  RegTree *p_tree, HostDeviceVector<bst_node_t> *p_out_position) {
+                  RegTree *p_tree, HostDeviceVector<bst_node_t> *p_out_position, bool regen) {
     CHECK(!p_tree->IsMultiTarget()) << "approx" << MTNotImplemented();
     p_last_tree_ = p_tree;
-    this->InitData(p_fmat, p_tree, hess);
+    this->InitData(p_fmat, p_tree, hess, regen);
 
     Driver<CPUExpandEntry> driver(*param_, 1, 1);
     auto &tree = *p_tree;
@@ -180,8 +202,8 @@ class GlobalApproxBuilder {
       // Partition rows for every accepted split, including those whose children stay leaves.
       monitor_->Start("UpdatePosition");
       size_t page_id = 0;
-      for (auto const &page :
-           p_fmat->GetBatches<GHistIndexMatrix>(ctx_, BatchSpec(*param_, hess))) {
+      for (auto const &page : p_fmat->GetBatches<GHistIndexMatrix>(
+               ctx_, BatchSpec(*param_, hess, *task_, weight_version_))) {
         partitioner_.at(page_id).UpdatePosition(ctx_, page, accepted, p_tree->HostScView());
         page_id++;
       }
@@ -221,8 +243,8 @@ class GlobalApproxUpdater : public TreeUpdater {
   common::Monitor monitor_;
   // specializations for different histogram precision.
   std::unique_ptr<GlobalApproxBuilder> pimpl_;
-  // pointer to the last DMatrix, used for update prediction cache.
-  DMatrix *cached_{nullptr};
+  // Forces an initial sketch build on the first update of this updater across all ranks.
+  bool first_update_{true};
   std::shared_ptr<common::ColumnSampler> column_sampler_;
   ObjInfo const *task_;
   HistMakerTrainParam hist_param_;
@@ -237,6 +259,7 @@ class GlobalApproxUpdater : public TreeUpdater {
     return UpdateAndGetUsedParameters(&hist_param_, args);
   }
   void LoadConfig(Json const &in) override {
+    first_update_ = true;
     auto const &config = get<Object const>(in);
     FromJson(config.at("hist_train_param"), &hist_param_);
   }
@@ -260,8 +283,12 @@ class GlobalApproxUpdater : public TreeUpdater {
               common::Span<HostDeviceVector<bst_node_t>> out_position,
               const std::vector<RegTree *> &trees) override {
     CHECK(hist_param_.GetInitialised());
+    bool const dynamic_hess = !HasConstHess(*param, *task_);
+    std::uint64_t const weight_version =
+        dynamic_hess ? 0 : GlobalWeightVersion(ctx_, m->Info());
     pimpl_ = std::make_unique<GlobalApproxBuilder>(param, &hist_param_, m->Info(), ctx_,
-                                                   column_sampler_, task_, &monitor_);
+                                                   column_sampler_, task_, weight_version,
+                                                   &monitor_);
     auto gpair = in_gpair->Grad();
 
     linalg::Matrix<GradientPair> h_gpair;
@@ -272,11 +299,14 @@ class GlobalApproxUpdater : public TreeUpdater {
     std::transform(s_gpair.begin(), s_gpair.end(), hess.begin(),
                    [](auto g) { return g.GetHess(); });
 
-    cached_ = m;
+    bool const first_update = first_update_;
+    first_update_ = false;
+    bool const regen_round = first_update || dynamic_hess;
 
     std::size_t t_idx = 0;
     for (auto p_tree : trees) {
-      this->pimpl_->UpdateTree(m, s_gpair, hess, p_tree, &out_position[t_idx]);
+      this->pimpl_->UpdateTree(m, s_gpair, hess, p_tree, &out_position[t_idx],
+                               t_idx == 0 && regen_round);
       hist_param_.CheckTreesSynchronized(ctx_, p_tree);
       ++t_idx;
     }
