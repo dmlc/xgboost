@@ -35,26 +35,17 @@ Note that, for repeated predictions on the same data, one might want to create a
 pass here instead of passing R types like matrices or data frames, as predictions will be
 faster on DMatrix.
 
-If \code{newdata} is a \code{data.frame}, be aware that:
-\itemize{
-\item Columns will be converted to numeric if they aren't already, which could potentially make
-the operation slower than in an equivalent \code{matrix} object.
-\item The order of the columns must match with that of the data from which the model was fitted
-(i.e. columns will not be referenced by their names, just by their order in the data),
-unless passing \code{validate_features = TRUE} (which is not the default).
-\item If the model was fitted to data with categorical columns, these columns must be of
-\code{factor} type here, and must use the same encoding (i.e. have the same levels).
-\item If \code{newdata} contains any \code{factor} columns, they will be converted to base-0
-encoding (same as during DMatrix creation) - hence, one should not pass a \code{factor}
-under a column which during training had a different type.
-\item Any columns with type other than \code{factor} will be interpreted as numeric.
-}}
+For a \code{data.frame}, supply the columns in the same order as in the training data,
+or set \code{validate_features = TRUE} to match columns by name.
 
-\item{missing}{Float value that represents missing values in data
-(e.g., 0 or some other extreme value).
+Use factors for the same columns as in the training data. XGBoost matches factor
+levels by name, so you can use any subset of the training levels in any order.
+XGBoost treats all other columns as numeric.}
 
-This parameter is not used when \code{newdata} is an \code{xgb.DMatrix} - in such cases,
-should pass this as an argument to the DMatrix constructor instead.}
+\item{missing}{Value to treat as missing in numeric columns. Use \code{NA} for missing
+observations in factor columns.
+
+If \code{newdata} is an \code{xgb.DMatrix}, set \code{missing} when creating the DMatrix.}
 
 \item{outputmargin}{Whether the prediction should be returned in the form of
 original untransformed sum of predictions from boosting iterations' results.

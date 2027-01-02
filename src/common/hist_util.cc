@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "../data/adapter.h"         // for SparsePageAdapterBatch
+#include "../data/cat_container.h"   // for CatContainer
 #include "../data/gradient_index.h"  // for GHistIndexMatrix
 #include "cache_manager.h"           // for CacheManager
 #include "io.h"                      // for AlignedResourceReadStream, AlignedFileWriteStream
@@ -32,6 +33,22 @@
 namespace xgboost::common {
 HistogramCuts::HistogramCuts(bst_feature_t n_features)
     : cut_ptrs_(static_cast<std::size_t>(n_features) + 1, 0) {}
+
+void HistogramCuts::AddCategories(bst_feature_t fidx, float observed_max,
+                                  CatContainer const *cats) {
+  // A reference QuantileDMatrix bins local codes before prediction recodes them.
+  // Reordering a dictionary can move an observed category into an unused trailing bin.
+  auto n_cats = cats ? cats->NumCats(fidx) : 0;
+  if (n_cats > OutOfRangeCat()) {
+    InvalidCategory();
+  }
+  auto max_cat = std::max(AsCat(observed_max), AsCat(n_cats) - 1);
+  this->SetCategorical(true, std::max(this->MaxCategory(), static_cast<float>(max_cat)));
+  auto &values = this->cut_values_.HostVector();
+  for (bst_cat_t i = 0; i <= max_cat; ++i) {
+    values.push_back(i);
+  }
+}
 
 void HistogramCuts::Save(common::AlignedFileWriteStream *fo) const {
   auto const &ptrs = this->Ptrs();

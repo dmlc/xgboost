@@ -164,6 +164,12 @@ test_that("xgb.DMatrix: getinfo & setinfo", {
 
   # any other label should error
   expect_error(setinfo(dtest, 'asdf', test_label))
+
+  # getinfo() validates the field before calling the native getter.
+  expect_error(
+    .Call(XGDMatrixGetStrFeatureInfo_R, dtest, "invalid"),
+    "Unknown feature info: invalid"
+  )
 })
 
 test_that("xgb.DMatrix: slice, dim", {
@@ -385,6 +391,9 @@ test_that("xgb.DMatrix: data.frame", {
   )
   m <- xgb.DMatrix(df, nthread = 1)
   expect_equal(getinfo(m, "feature_type"), c("c", "c"))
+
+  expect_error(xgb.DMatrix(data.frame(f = factor(NA))), "at least one level")
+  expect_error(xgb.DMatrix(data.frame(f = addNA(df$missing))), "NA as a level")
 })
 
 test_that("xgb.DMatrix: can take multi-dimensional 'base_margin'", {

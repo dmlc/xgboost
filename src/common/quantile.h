@@ -854,7 +854,6 @@ class HostSketchContainer {
   bst_bin_t max_bins_;
   bool use_group_ind_{false};
   int32_t n_threads_;
-  bool has_categorical_{false};
   Monitor monitor_;
 
  public:

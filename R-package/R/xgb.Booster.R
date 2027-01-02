@@ -90,23 +90,16 @@ xgb.get.handle <- function(object) {
 #'   pass here instead of passing R types like matrices or data frames, as predictions will be
 #'   faster on DMatrix.
 #'
-#'   If `newdata` is a `data.frame`, be aware that:
-#'   - Columns will be converted to numeric if they aren't already, which could potentially make
-#'     the operation slower than in an equivalent `matrix` object.
-#'   - The order of the columns must match with that of the data from which the model was fitted
-#'     (i.e. columns will not be referenced by their names, just by their order in the data),
-#'     unless passing `validate_features = TRUE` (which is not the default).
-#'   - If the model was fitted to data with categorical columns, these columns must be of
-#'     `factor` type here, and must use the same encoding (i.e. have the same levels).
-#'   - If `newdata` contains any `factor` columns, they will be converted to base-0
-#'     encoding (same as during DMatrix creation) - hence, one should not pass a `factor`
-#'     under a column which during training had a different type.
-#'   - Any columns with type other than `factor` will be interpreted as numeric.
-#' @param missing Float value that represents missing values in data
-#'   (e.g., 0 or some other extreme value).
+#'   For a `data.frame`, supply the columns in the same order as in the training data,
+#'   or set `validate_features = TRUE` to match columns by name.
 #'
-#'   This parameter is not used when `newdata` is an `xgb.DMatrix` - in such cases,
-#'   should pass this as an argument to the DMatrix constructor instead.
+#'   Use factors for the same columns as in the training data. XGBoost matches factor
+#'   levels by name, so you can use any subset of the training levels in any order.
+#'   XGBoost treats all other columns as numeric.
+#' @param missing Value to treat as missing in numeric columns. Use `NA` for missing
+#'   observations in factor columns.
+#'
+#'   If `newdata` is an `xgb.DMatrix`, set `missing` when creating the DMatrix.
 #' @param outputmargin Whether the prediction should be returned in the form of
 #'   original untransformed sum of predictions from boosting iterations' results.
 #'   E.g., setting `outputmargin = TRUE` for logistic regression would return log-odds
@@ -378,7 +371,6 @@ predict.xgb.Booster <- function(object, newdata, missing = NA, outputmargin = FA
   use_as_df <- FALSE
   use_as_dense_matrix <- FALSE
   use_as_csr_matrix <- FALSE
-  n_row <- NULL
   if (!is_dmatrix) {
 
     inplace_predict_supported <- !predcontrib && !predinteraction && !predleaf
@@ -393,26 +385,13 @@ predict.xgb.Booster <- function(object, newdata, missing = NA, outputmargin = FA
       if (is.matrix(newdata)) {
         use_as_dense_matrix <- TRUE
       } else if (is.data.frame(newdata)) {
-        # note: since here it turns it into a non-data-frame list,
-        # needs to keep track of the number of rows it had for later
-        n_row <- nrow(newdata)
-        newdata <- lapply(
-          newdata,
-          function(x) {
-            if (is.factor(x)) {
-              return(as.numeric(x) - 1)
-            } else {
-              return(as.numeric(x))
-            }
-          }
-        )
+        newdata <- lapply(newdata, .encode.df.column)
         use_as_df <- TRUE
       } else if (inherits(newdata, "dgRMatrix")) {
         use_as_csr_matrix <- TRUE
         csr_data <- list(newdata@p, newdata@j, newdata@x, ncol(newdata))
       } else if (inherits(newdata, "dsparseVector")) {
         use_as_csr_matrix <- TRUE
-        n_row <- 1L
         i <- newdata@i - 1L
         if (storage.mode(i) != "integer") {
           storage.mode(i) <- "integer"
@@ -434,11 +413,6 @@ predict.xgb.Booster <- function(object, newdata, missing = NA, outputmargin = FA
     )
     is_dmatrix <- TRUE
   }
-
-  if (is.null(n_row)) {
-    n_row <- nrow(newdata)
-  }
-
 
   if (!is.null(iterationrange)) {
     if (is.character(iterationrange)) {

@@ -52,11 +52,10 @@ Supported input types are as follows:
 \item \code{data.frame} objects, with columns of types \code{numeric}, \code{integer}, \code{logical}, or \code{factor}
 }
 
-Note that xgboost uses base-0 encoding for categorical types, hence \code{factor} types (which use base-1
-encoding') will be converted inside the function call. Be aware that the encoding used for \code{factor}
-types is not kept as part of the model, so in subsequent calls to \code{predict}, it is the user's
-responsibility to ensure that factor columns have the same levels as the ones from which the DMatrix
-was constructed.
+XGBoost converts factors to zero-based codes and saves their levels in the model.
+At prediction time, factor levels can be reordered or omitted. New levels cause an error.
+Factors must have at least one level. Missing observations are supported, but \code{NA} cannot
+itself be a level.
 
 Other column types are not supported.
 \itemize{
@@ -87,7 +86,8 @@ In the case of multi-output models, one can also pass multi-dimensional base_mar
 
 \item{missing}{A float value to represents missing values in data (not used when creating DMatrix
 from text files). It is useful to change when a zero, infinite, or some other
-extreme value represents missing values in data.}
+extreme value represents missing values in data. For factors, only \code{NA} observations
+are missing, even when a factor code equals \code{missing}.}
 
 \item{silent}{whether to suppress printing an informational message after loading from a file.}
 
@@ -98,11 +98,13 @@ must be the same as in the DMatrix construction, regardless of the column names.
 
 \item{feature_types}{Set types for features.
 
-If \code{data} is a \code{data.frame} and passing \code{feature_types} is not supplied,
-feature types will be deduced automatically from the column types.
+For a \code{data.frame}, XGBoost infers feature types from the columns. To reuse the
+factor encoding from a model or training DMatrix, pass the result of
+\code{\link[=xgb.get.categories]{xgb.get.categories()}} as \code{feature_types}. Keep columns in the same order.
+Factor levels can appear in any order and can be a subset of the original levels.
 
-Otherwise, one can pass a character vector with the same length as number of columns in \code{data},
-with the following possible values:
+To specify types manually, pass a character vector with one entry per column.  The
+supported values are
 \itemize{
 \item "c", which represents categorical columns.
 \item "q", which represents numeric columns.
@@ -114,10 +116,9 @@ Note that, while categorical types are treated differently from the rest for mod
 purposes, the other types do not influence the generated model, but have effects in other
 functionalities such as feature importances.
 
-\strong{Important}: Categorical features, if specified manually through \code{feature_types}, must
-be encoded as integers with numeration starting at zero, and the same encoding needs to be
-applied when passing data to \code{\link[=predict]{predict()}}. Even if passing \code{factor} types, the encoding will
-not be saved, so make sure that \code{factor} columns passed to \code{predict} have the same \code{levels}.}
+\strong{Important}: For manually encoded categorical features, supply integer codes
+starting at zero and use the same encoding when calling \code{\link[=predict]{predict()}}. Automatic
+recoding requires factor columns.}
 
 \item{nthread}{Number of threads used for creating DMatrix.}
 
@@ -149,10 +150,8 @@ a deprecated or renamed argument, a warning or error will be thrown depending on
 deprecation warnings will become errors. Please use only arguments that form part of
 the function signature.}
 
-\item{ref}{The training dataset that provides quantile information, needed when creating
-validation/test dataset with \code{\link[=xgb.QuantileDMatrix]{xgb.QuantileDMatrix()}}. Supplying the training DMatrix
-as a reference means that the same quantisation applied to the training data is
-applied to the validation/test data}
+\item{ref}{Training DMatrix whose quantile cuts to reuse for validation or test data.
+To also reuse its factor encoding, set \code{feature_types = xgb.get.categories(ref)}.}
 
 \item{max_bin}{The number of histogram bin, should be consistent with the training parameter
 \code{max_bin}.

@@ -98,12 +98,6 @@ Be aware that the variable name should match with the name used by ``R CMD``:
 
   R CMD config CXX17
 
-Registering native routines in R
-================================
-According to `R extension manual <https://cran.r-project.org/doc/manuals/r-release/R-exts.html#Registering-native-routines>`_,
-it is good practice to register native routines and to disable symbol search. When any changes or additions are made to the
-C++ interface of the R package, please make corresponding changes in ``src/init.c`` as well.
-
 Generating the Package and Running Tests
 ========================================
 

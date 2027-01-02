@@ -90,6 +90,8 @@ class HistogramCuts {
 
   [[nodiscard]] bool HasCategorical() const { return has_categorical_; }
   [[nodiscard]] float MaxCategory() const { return max_cat_; }
+  /** @brief Append cuts for all codes in a categorical feature. */
+  void AddCategories(bst_feature_t fidx, float observed_max, CatContainer const* cats);
   /**
    * \brief Set meta info about categorical features.
    *

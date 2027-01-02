@@ -17,11 +17,10 @@
 #' - `matrix` objects, with types `numeric`, `integer`, or `logical`.
 #' - `data.frame` objects, with columns of types `numeric`, `integer`, `logical`, or `factor`
 #'
-#' Note that xgboost uses base-0 encoding for categorical types, hence `factor` types (which use base-1
-#' encoding') will be converted inside the function call. Be aware that the encoding used for `factor`
-#' types is not kept as part of the model, so in subsequent calls to `predict`, it is the user's
-#' responsibility to ensure that factor columns have the same levels as the ones from which the DMatrix
-#' was constructed.
+#' XGBoost converts factors to zero-based codes and saves their levels in the model.
+#' At prediction time, factor levels can be reordered or omitted. New levels cause an error.
+#' Factors must have at least one level. Missing observations are supported, but `NA` cannot
+#' itself be a level.
 #'
 #' Other column types are not supported.
 #' - CSR matrices, as class `dgRMatrix` from package `Matrix`.
@@ -45,7 +44,8 @@
 #'   In the case of multi-output models, one can also pass multi-dimensional base_margin.
 #' @param missing A float value to represents missing values in data (not used when creating DMatrix
 #'   from text files). It is useful to change when a zero, infinite, or some other
-#'   extreme value represents missing values in data.
+#'   extreme value represents missing values in data. For factors, only `NA` observations
+#'   are missing, even when a factor code equals `missing`.
 #' @param silent whether to suppress printing an informational message after loading from a file.
 #' @param feature_names Set names for features. Overrides column names in data frame and matrix.
 #'
@@ -53,11 +53,13 @@
 #'   must be the same as in the DMatrix construction, regardless of the column names.
 #' @param feature_types Set types for features.
 #'
-#'   If `data` is a `data.frame` and passing `feature_types` is not supplied,
-#'   feature types will be deduced automatically from the column types.
+#'   For a `data.frame`, XGBoost infers feature types from the columns. To reuse the
+#'   factor encoding from a model or training DMatrix, pass the result of
+#'   [xgb.get.categories()] as `feature_types`. Keep columns in the same order.
+#'   Factor levels can appear in any order and can be a subset of the original levels.
 #'
-#'   Otherwise, one can pass a character vector with the same length as number of columns in `data`,
-#'   with the following possible values:
+#'   To specify types manually, pass a character vector with one entry per column.  The
+#'   supported values are
 #'   - "c", which represents categorical columns.
 #'   - "q", which represents numeric columns.
 #'   - "int", which represents integer columns.
@@ -67,10 +69,9 @@
 #'   purposes, the other types do not influence the generated model, but have effects in other
 #'   functionalities such as feature importances.
 #'
-#'   **Important**: Categorical features, if specified manually through `feature_types`, must
-#'   be encoded as integers with numeration starting at zero, and the same encoding needs to be
-#'   applied when passing data to [predict()]. Even if passing `factor` types, the encoding will
-#'   not be saved, so make sure that `factor` columns passed to `predict` have the same `levels`.
+#'   **Important**: For manually encoded categorical features, supply integer codes
+#'   starting at zero and use the same encoding when calling [predict()]. Automatic
+#'   recoding requires factor columns.
 #' @param nthread Number of threads used for creating DMatrix.
 #' @param group Group size for all ranking group.
 #' @param qid Query ID for data samples, used for ranking.
@@ -186,7 +187,7 @@ xgb.DMatrix <- function(
     tmp <- .process.df.for.dmatrix(data, feature_types)
     feature_types <- tmp$feature_types
     handle <- .Call(
-      XGDMatrixCreateFromDF_R, tmp$lst, missing, nthread
+      XGDMatrixCreateFromDF_R, tmp$lst, missing, nthread, tmp$ref_categories
     )
     rm(tmp)
   } else {
@@ -215,14 +216,43 @@ xgb.DMatrix <- function(
   return(dmat)
 }
 
+# Keep the buffers together so that the proxy iterator can retain them for the whole batch.
+.encode.df.column <- function(col) {
+  if (!is.factor(col)) {
+    return(as.numeric(col))
+  }
+
+  labels <- enc2utf8(levels(col))
+  if (!length(labels) || anyNA(labels)) {
+    stop("Factors must have at least one level and cannot have NA as a level.")
+  }
+  # The columnar adapter expects UTF-8 bytes and 32-bit byte offsets. Missing observations
+  # stay NA when converting factor codes to zero-based doubles.
+  offsets <- c(0L, cumsum(nchar(labels, type = "bytes")))
+  if (anyNA(offsets)) {
+    stop("Factor levels exceed the maximum size of a string dictionary.")
+  }
+  list(
+    codes = as.numeric(col) - 1, # 0-based indexing
+    offsets = offsets,
+    values = charToRaw(paste0(labels, collapse = ""))
+  )
+}
+
 .process.df.for.dmatrix <- function(df, feature_types) {
   if (!nrow(df) || !ncol(df)) {
     stop("'data' is an empty data.frame.")
   }
+  ref_categories <- NULL
+  if (inherits(feature_types, "xgb.Categories")) {
+    ref_categories <- feature_types
+    feature_types <- NULL
+  }
   if (!is.null(feature_types)) {
     if (!is.character(feature_types) || length(feature_types) != ncol(df)) {
       stop(
-        "'feature_types' must be a character vector with one entry per column in 'data'."
+        "'feature_types' must be an xgb.Categories object or a character vector ",
+        "with one entry per column in 'data'."
       )
     }
   } else {
@@ -242,16 +272,8 @@ xgb.DMatrix <- function(
     })
   }
 
-  lst <- lapply(df, function(col) {
-    is_factor <- is.factor(col)
-    col <- as.numeric(col)
-    if (is_factor) {
-      col <- col - 1
-    }
-    return(col)
-  })
-
-  return(list(lst = lst, feature_types = feature_types))
+  lst <- lapply(df, .encode.df.column)
+  return(list(lst = lst, feature_types = feature_types, ref_categories = ref_categories))
 }
 
 .set.dmatrix.fields <- function(
@@ -280,6 +302,9 @@ xgb.DMatrix <- function(
     setinfo(dmat, "feature_name", feature_names)
   }
   if (!is.null(feature_types)) {
+    if (inherits(feature_types, "xgb.Categories")) {
+      stop("Reference categories require a data.frame.")
+    }
     setinfo(dmat, "feature_type", feature_types)
   }
   if (!is.null(group)) {
@@ -299,10 +324,8 @@ xgb.DMatrix <- function(
   }
 }
 
-#' @param ref The training dataset that provides quantile information, needed when creating
-#' validation/test dataset with [xgb.QuantileDMatrix()]. Supplying the training DMatrix
-#' as a reference means that the same quantisation applied to the training data is
-#' applied to the validation/test data
+#' @param ref Training DMatrix whose quantile cuts to reuse for validation or test data.
+#'   To also reuse its factor encoding, set `feature_types = xgb.get.categories(ref)`.
 #' @param max_bin The number of histogram bin, should be consistent with the training parameter
 #'   `max_bin`.
 #'
@@ -326,11 +349,6 @@ xgb.QuantileDMatrix <- function(
   ref = NULL,
   max_bin = NULL
 ) {
-  nthread <- as.integer(NVL(nthread, -1L))
-  if (!is.null(ref) && !inherits(ref, "xgb.DMatrix")) {
-    stop("'ref' must be an xgb.DMatrix object.")
-  }
-
   # Note: when passing an integer matrix, it won't get casted to numeric.
   # Since 'int' values as understood by languages like C cannot have missing values,
   # R represents missingness there by assigning them a value equal to the minimum
@@ -346,7 +364,6 @@ xgb.QuantileDMatrix <- function(
       label = label,
       weight = weight,
       base_margin = base_margin,
-      missing = missing,
       feature_names = feature_names,
       feature_types = feature_types,
       group = group,
@@ -356,45 +373,13 @@ xgb.QuantileDMatrix <- function(
       feature_weights = feature_weights
     )
   )
-  data_iterator <- .single.data.iterator(iterator_env)
-
-  env_keep_alive <- new.env()
-  env_keep_alive$keepalive <- NULL
-
-  # Note: the ProxyDMatrix has its finalizer assigned in the R externalptr
-  # object, but that finalizer will only be called once the object is
-  # garbage-collected, which doesn't happen immediately after it goes out
-  # of scope, hence this piece of code to tigger its destruction earlier
-  # and free memory right away.
-  proxy_handle <- .make.proxy.handle()
-  on.exit({
-    .Call(XGDMatrixFree_R, proxy_handle)
-  })
-  iterator_next <- function() {
-    return(xgb.ProxyDMatrix(proxy_handle, data_iterator, env_keep_alive))
-  }
-  iterator_reset <- function() {
-    env_keep_alive$keepalive <- NULL
-    return(data_iterator$f_reset(iterator_env))
-  }
-  calling_env <- environment()
-
-  dmat <- .Call(
-    XGQuantileDMatrixCreateFromCallback_R,
-    iterator_next,
-    iterator_reset,
-    calling_env,
-    proxy_handle,
-    nthread,
-    missing,
-    max_bin,
-    ref
+  xgb.QuantileDMatrix.from_iterator(
+    .single.data.iterator(iterator_env),
+    missing = missing,
+    nthread = nthread,
+    ref = ref,
+    max_bin = max_bin
   )
-  attributes(dmat) <- list(
-    class = c("xgb.DMatrix", "xgb.QuantileDMatrix"),
-    fields = attributes(proxy_handle)$fields
-  )
-  return(dmat)
 }
 
 #' XGBoost Data Iterator
@@ -524,7 +509,8 @@ xgb.DataIter <- function(env = new.env(), f_next, f_reset) {
 #'     for details on this.
 #'   - `data.frame`, with the same types as supported by 'xgb.DMatrix' and same
 #'     conversions applied to it. See the documentation for parameter `data` in
-#'     [xgb.DMatrix()] for details on it.
+#'     [xgb.DMatrix()] for details. If factor levels vary across batches, pass the
+#'     same [xgb.get.categories()] result as `feature_types` in every batch.
 #'   - CSR matrices, as class `dgRMatrix` from package "Matrix".
 #' @return An object of class `xgb.DataBatch`, which is just a list containing the
 #'   data and parameters passed here. It does **not** inherit from `xgb.DMatrix`.
@@ -582,7 +568,7 @@ xgb.ProxyDMatrix <- function(proxy_handle, data_iterator, env_keep_alive) {
     lst$feature_types <- tmp$feature_types
     data <- NULL
     env_keep_alive$keepalive <- tmp
-    .Call(XGProxyDMatrixSetDataColumnar_R, proxy_handle, tmp$lst)
+    .Call(XGProxyDMatrixSetDataColumnar_R, proxy_handle, tmp$lst, tmp$ref_categories)
   } else if (is.matrix(lst$data)) {
     env_keep_alive$keepalive <- lst
     .Call(XGProxyDMatrixSetDataDense_R, proxy_handle, lst$data)
@@ -806,6 +792,7 @@ xgb.QuantileDMatrix.from_iterator <- function( # nolint
 
   env_keep_alive <- new.env()
   env_keep_alive$keepalive <- NULL
+  # Release the proxy as soon as construction finishes instead of waiting for GC.
   proxy_handle <- .make.proxy.handle()
   on.exit({
     .Call(XGDMatrixFree_R, proxy_handle)
@@ -1111,30 +1098,39 @@ setinfo.xgb.DMatrix <- function(object, name, info) {
     return(TRUE)
   }
 
-  set_feat_info <- function(name) {
-    msg <- sprintf(
-      "The number of %s must equal to the number of columns in the input data. %s vs. %s",
-      name,
-      length(info),
-      ncol(object)
-    )
-    if (!is.null(info)) {
-      info <- as.list(info)
-      if (length(info) != ncol(object)) {
-        stop(msg)
-      }
+  if (name %in% c("feature_name", "feature_type")) {
+    features <- as.character(info)
+    if (!is.null(info) && length(features) != ncol(object)) {
+      stop(sprintf(
+        "The number of %s must equal to the number of columns in the input data. %s vs. %s",
+        name, length(features), ncol(object)
+      ))
     }
-    .Call(XGDMatrixSetStrFeatureInfo_R, object, name, info)
-  }
-  if (name == "feature_name") {
-    set_feat_info("feature_name")
-    return(TRUE)
-  }
-  if (name == "feature_type") {
-    set_feat_info("feature_type")
+    .Call(XGDMatrixSetStrFeatureInfo_R, object, name, features)
     return(TRUE)
   }
   stop("setinfo: unknown info name ", name)
+}
+
+#' Get reference categories
+#'
+#' Pass the result as `feature_types` to reuse the original factor encoding.
+#'
+#' @param object An `xgb.Booster` or `xgb.DMatrix`.
+#' @return An `xgb.Categories` object or `NULL` if no categories were saved.
+#' @export
+xgb.get.categories <- function(object) {
+  if (inherits(object, "xgb.Booster")) {
+    categories <- .Call(XGBGetCategories_R, xgb.get.handle(object), TRUE)
+  } else if (inherits(object, "xgb.DMatrix")) {
+    categories <- .Call(XGBGetCategories_R, object, FALSE)
+  } else {
+    stop("'object' must be an xgb.Booster or xgb.DMatrix.")
+  }
+  if (!is.null(categories)) {
+    class(categories) <- "xgb.Categories"
+  }
+  return(categories)
 }
 
 #' Get Quantile Cuts from DMatrix

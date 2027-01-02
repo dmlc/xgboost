@@ -246,6 +246,11 @@ void CatContainer::Copy(Context const* ctx, CatContainer const& that) {
   return this->cu_impl_->columns.size();
 }
 
+std::size_t CatContainer::DeviceNumCats(bst_feature_t fidx) const {
+  // The device vectors store their sizes on the host. Avoid copying the dictionary.
+  return ColumnSize(this->cu_impl_->columns.at(fidx));
+}
+
 void CatContainer::Sort(Context const* ctx) {
   if (!this->HasCategorical()) {
     return;

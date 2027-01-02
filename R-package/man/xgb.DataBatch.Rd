@@ -30,7 +30,8 @@ as such - see the documentation for parameter \code{missing} in \code{\link[=xgb
 for details on this.
 \item \code{data.frame}, with the same types as supported by 'xgb.DMatrix' and same
 conversions applied to it. See the documentation for parameter \code{data} in
-\code{\link[=xgb.DMatrix]{xgb.DMatrix()}} for details on it.
+\code{\link[=xgb.DMatrix]{xgb.DMatrix()}} for details. If factor levels vary across batches, pass the
+same \code{\link[=xgb.get.categories]{xgb.get.categories()}} result as \code{feature_types} in every batch.
 \item CSR matrices, as class \code{dgRMatrix} from package "Matrix".
 }}
 
@@ -55,11 +56,13 @@ must be the same as in the DMatrix construction, regardless of the column names.
 
 \item{feature_types}{Set types for features.
 
-If \code{data} is a \code{data.frame} and passing \code{feature_types} is not supplied,
-feature types will be deduced automatically from the column types.
+For a \code{data.frame}, XGBoost infers feature types from the columns. To reuse the
+factor encoding from a model or training DMatrix, pass the result of
+\code{\link[=xgb.get.categories]{xgb.get.categories()}} as \code{feature_types}. Keep columns in the same order.
+Factor levels can appear in any order and can be a subset of the original levels.
 
-Otherwise, one can pass a character vector with the same length as number of columns in \code{data},
-with the following possible values:
+To specify types manually, pass a character vector with one entry per column.  The
+supported values are
 \itemize{
 \item "c", which represents categorical columns.
 \item "q", which represents numeric columns.
@@ -71,10 +74,9 @@ Note that, while categorical types are treated differently from the rest for mod
 purposes, the other types do not influence the generated model, but have effects in other
 functionalities such as feature importances.
 
-\strong{Important}: Categorical features, if specified manually through \code{feature_types}, must
-be encoded as integers with numeration starting at zero, and the same encoding needs to be
-applied when passing data to \code{\link[=predict]{predict()}}. Even if passing \code{factor} types, the encoding will
-not be saved, so make sure that \code{factor} columns passed to \code{predict} have the same \code{levels}.}
+\strong{Important}: For manually encoded categorical features, supply integer codes
+starting at zero and use the same encoding when calling \code{\link[=predict]{predict()}}. Automatic
+recoding requires factor columns.}
 
 \item{group}{Group size for all ranking group.}
 

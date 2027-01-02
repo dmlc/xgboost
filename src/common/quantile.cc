@@ -32,7 +32,6 @@ HostSketchContainer::HostSketchContainer(Context const *ctx, bst_bin_t max_bin,
   sketches_.resize(columns_size_.size());
   CHECK_GE(n_threads_, 1);
   categories_.resize(columns_size_.size());
-  has_categorical_ = std::any_of(feature_types_.cbegin(), feature_types_.cend(), IsCatOp{});
   ParallelFor(sketches_.size(), n_threads_, Sched::Auto(), [&](auto i) {
     auto const column_size = static_cast<std::size_t>(columns_size_[i]);
     auto eps = SketchEpsilon(max_bins_, column_size);
@@ -529,21 +528,7 @@ void AddCutPoints(WQSummaryContainer const &summary, size_t max_bin, HistogramCu
   cut_values.insert(cut_values.end(), queried.cbegin(), queried.cend());
 }
 
-void AddCategories(std::set<float> const &categories, float *max_cat, HistogramCuts *cuts) {
-  if (std::any_of(categories.cbegin(), categories.cend(), InvalidCat)) {
-    InvalidCategory();
-  }
-  auto &cut_values = cuts->cut_values_.HostVector();
-  auto feature_max_cat =
-      categories.empty() ? 0.0f : *std::max_element(categories.cbegin(), categories.cend());
-  CheckMaxCat(feature_max_cat, categories.size());
-  *max_cat = std::max(*max_cat, feature_max_cat);
-  for (bst_cat_t i = 0; i <= AsCat(feature_max_cat); ++i) {
-    cut_values.push_back(i);
-  }
-}
-
-HistogramCuts HostSketchContainer::MakeCuts(Context const *ctx, MetaInfo const &) {
+HistogramCuts HostSketchContainer::MakeCuts(Context const *ctx, MetaInfo const &info) {
   monitor_.Start(__func__);
   HistogramCuts cuts{static_cast<bst_feature_t>(sketches_.size())};
   auto *p_cuts = &cuts;
@@ -569,11 +554,16 @@ HistogramCuts HostSketchContainer::MakeCuts(Context const *ctx, MetaInfo const &
   }
 
   auto &h_cut_ptrs = p_cuts->cut_ptrs_.HostVector();
-  float max_cat{-1.f};
   for (size_t fid = 0; fid < reduced_numerical.size(); ++fid) {
     size_t max_num_bins = std::min(reduced_numerical[fid].Size(), static_cast<size_t>(max_bins_));
     if (IsCat(feature_types_, fid)) {
-      AddCategories(reduced_categories[categorical_index[fid]], &max_cat, p_cuts);
+      auto const &categories = reduced_categories[categorical_index[fid]];
+      if (std::any_of(categories.cbegin(), categories.cend(), InvalidCat)) {
+        InvalidCategory();
+      }
+      auto feature_max = categories.empty() ? 0.0f : *categories.rbegin();
+      CheckMaxCat(feature_max, categories.size());
+      p_cuts->AddCategories(fid, feature_max, info.Cats());
     } else {
       AddCutPoints(reduced_numerical[fid], max_num_bins, p_cuts);
     }
@@ -585,7 +575,6 @@ HistogramCuts HostSketchContainer::MakeCuts(Context const *ctx, MetaInfo const &
     h_cut_ptrs[fid + 1] = cut_size;
   }
 
-  p_cuts->SetCategorical(this->has_categorical_, max_cat);
   monitor_.Stop(__func__);
   return cuts;
 }

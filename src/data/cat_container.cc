@@ -349,6 +349,18 @@ void CatContainer::Load(Json const& in) {
   }
 }
 
+std::size_t CatContainer::NumCats(bst_feature_t fidx) const {
+  if (!this->HasCategorical()) {
+    return 0;
+  }
+#if defined(XGBOOST_USE_CUDA)
+  if (!this->HostCanRead()) {
+    return this->DeviceNumCats(fidx);
+  }
+#endif
+  return ColumnSize(this->cpu_impl_->columns.at(fidx));
+}
+
 #if !defined(XGBOOST_USE_CUDA)
 CatContainer::CatContainer() : cpu_impl_{std::make_unique<cpu_impl::CatContainerImpl>()} {}
 
