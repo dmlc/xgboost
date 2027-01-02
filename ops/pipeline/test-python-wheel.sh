@@ -24,35 +24,27 @@ while [[ $# -gt 0 ]]; do
       ;;
     *)
       echo "Unrecognized argument: $1"
-      echo "Usage: $0 --suite {gpu|mgpu|gpu-arm64|cpu|cpu-arm64} [--cuda-version {12|13}]"
+      echo "Usage: $0 --suite {gpu|mgpu|cpu|cpu-arm64} [--cuda-version {12|13}]"
       exit 1
       ;;
   esac
 done
 
-# Validate required parameters
-if [[ -z "${suite}" ]]; then
-  echo "Error: --suite is required (gpu, mgpu, gpu-arm64, cpu, or cpu-arm64)"
-  exit 1
-fi
-
-# Validate parameter values
+# Validate the suite and select its pre-built Conda environment.
 case "${suite}" in
-  gpu|mgpu|gpu-arm64|cpu|cpu-arm64)
-    ;;
-  *)
-    echo "Error: --suite must be one of: gpu, mgpu, gpu-arm64, cpu, cpu-arm64. Got '${suite}'"
-    exit 1
-    ;;
-esac
-
-# Validate --cuda-version is provided for GPU suites
-case "${suite}" in
-  gpu|mgpu|gpu-arm64)
+  gpu|mgpu)
     if [[ -z "${cuda_version}" ]]; then
       echo "Error: --cuda-version is required for GPU suites (12 or 13)"
       exit 1
     fi
+    test_env=gpu_test
+    ;;
+  cpu|cpu-arm64)
+    test_env=linux_cpu_test
+    ;;
+  *)
+    echo "Error: --suite must be one of: gpu, mgpu, cpu, cpu-arm64. Got '${suite}'"
+    exit 1
     ;;
 esac
 
@@ -68,16 +60,8 @@ if [[ -n "${cuda_version}" ]]; then
   esac
 fi
 
-# Set up the suite's pre-built conda environment
 # Cannot set -u before Conda env activation
-case "$suite" in
-  gpu|mgpu|gpu-arm64)
-    source activate gpu_test
-    ;;
-  cpu|cpu-arm64)
-    source activate linux_cpu_test
-    ;;
-esac
+source activate "$test_env"
 
 set -xu
 
@@ -107,7 +91,7 @@ PY
 fi
 
 case "$suite" in
-  gpu|gpu-arm64)
+  gpu)
     echo "-- Run Python tests, using a single GPU"
     echo "-- CuPy Jitify warm-up (cache: ${CUPY_CACHE_DIR:-default})"
     time python -c 'from cupy.cuda import jitify; jitify._init_module()'
@@ -134,9 +118,5 @@ case "$suite" in
     pytest -v -s -rxXs --durations=0 \
       tests/python/test_basic.py tests/python/test_basic_models.py \
       tests/python/test_model_compatibility.py
-    ;;
-  *)
-    echo "Unrecognized suite: $suite"
-    exit 1
     ;;
 esac
