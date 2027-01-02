@@ -89,6 +89,8 @@ def run_parent_gain(device: Device, multi_strategy: str) -> None:
     grad = np.array([3.0, -2.75, -0.125, 0.875], dtype=np.float32)
     hess = np.array([1.0, 0.5, 0.25, 0.25], dtype=np.float32)
     expected_gain = 0.25
+    gradients: np.ndarray
+    hessians: np.ndarray
     if multi_strategy == "multi_output_tree":
         gradients = np.stack([grad, 2.0 * grad], axis=1)
         hessians = np.stack([hess, hess], axis=1)

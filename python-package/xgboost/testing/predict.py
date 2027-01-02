@@ -60,6 +60,7 @@ def run_predict_shape(device: Device, case: str) -> None:
     params, groups, outputs = _PREDICT_SHAPE_CASES[case]
     rng = np.random.default_rng(2026)
     X = rng.random((24, 4), dtype=np.float32)
+    y: np.ndarray
     if "num_class" in params or params.get("objective") == "binary:logistic":
         y = rng.integers(0, params.get("num_class", 2), X.shape[0])
     else:

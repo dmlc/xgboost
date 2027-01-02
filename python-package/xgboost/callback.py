@@ -114,7 +114,7 @@ def _aggcv(rlist: List[str]) -> List[Tuple[str, float, float]]:
         as_arr = numpy.array(s)
         if not isinstance(msg, str):
             msg = msg.decode()
-        mean, std = numpy.mean(as_arr), numpy.std(as_arr)
+        mean, std = float(numpy.mean(as_arr)), float(numpy.std(as_arr))
         results.extend([(name, mean, std)])
     return results
 
@@ -406,11 +406,11 @@ class EarlyStopping(TrainingCallback):
 
         def maximize(new: _Score, best: _Score) -> bool:
             """New score should be greater than the old one."""
-            return numpy.greater(get_s(new) - self._min_delta, get_s(best))
+            return bool(numpy.greater(get_s(new) - self._min_delta, get_s(best)))
 
         def minimize(new: _Score, best: _Score) -> bool:
             """New score should be lesser than the old one."""
-            return numpy.greater(get_s(best) - self._min_delta, get_s(new))
+            return bool(numpy.greater(get_s(best) - self._min_delta, get_s(new)))
 
         if self.maximize is None:
             # Just to be compatibility with old behavior before 1.3.  We should let
