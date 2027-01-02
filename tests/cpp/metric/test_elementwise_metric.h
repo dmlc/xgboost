@@ -185,6 +185,7 @@ inline void VerifyLogLoss(DeviceOrd device) {
   xgboost::Metric *metric = xgboost::Metric::Create("logloss", &ctx);
   metric->Configure({});
   ASSERT_STREQ(metric->Name(), "logloss");
+  EXPECT_FLOAT_EQ(GetMetricEval(metric, {1.0e-8f}, {0}, {}, {}), 1.0e-8f);
   EXPECT_NEAR(GetMetricEval(metric, {0, 1}, {0, 1}, {}, {}), 0, 1e-10);
   EXPECT_NEAR(GetMetricEval(metric, {0.5f, 1e-17f, 1.0f + 1e-17f, 0.9f}, {0, 0, 1, 1}, {}, {}),
               0.1996f, 0.001f);
