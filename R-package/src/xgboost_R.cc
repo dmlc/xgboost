@@ -1639,8 +1639,6 @@ constexpr int NumArgs(SEXP (*)(Args...)) {
 }
 
 // R requires the same DL_FUNC pointer type for all registered signatures.
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wcast-function-type"
 #define XGB_CALL(fn) {#fn, reinterpret_cast<DL_FUNC>(&fn), NumArgs(&fn)}
 
 R_CallMethodDef const kCallEntries[] = {
@@ -1711,7 +1709,6 @@ R_CallMethodDef const kCallEntries[] = {
 };
 
 #undef XGB_CALL
-#pragma GCC diagnostic pop
 }  // namespace
 
 XGB_DLL void R_init_xgboost(DllInfo *dll) {
