@@ -936,6 +936,9 @@ class DMatrix:  # pylint: disable=too-many-instance-attributes,too-many-public-m
         self.handle = handle
 
     def __del__(self) -> None:
+        # Module globals can be None at interpreter shutdown.
+        if _LIB is None or _check_call is None:
+            return
         if hasattr(self, "handle"):
             assert self.handle is not None
             _check_call(_LIB.XGDMatrixFree(self.handle))
@@ -1969,6 +1972,9 @@ class Booster:
         return params
 
     def __del__(self) -> None:
+        # Module globals can be None at interpreter shutdown.
+        if _LIB is None or _check_call is None:
+            return
         if hasattr(self, "handle") and self.handle is not None:
             _check_call(_LIB.XGBoosterFree(self.handle))
             self.handle = None
