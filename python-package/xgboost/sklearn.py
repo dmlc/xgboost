@@ -28,7 +28,7 @@ from typing import (
 )
 
 import numpy as np
-from scipy.special import expit, softmax
+from scipy.special import expit
 
 from ._c_api import _parse_version, _py_version
 from ._data_utils import Categories
@@ -53,6 +53,7 @@ from .core import (
     _configure_metrics,
     _deprecate_positional_args,
     _parse_eval_str,
+    _softmax,
 )
 from .data import (
     CAT_T,
@@ -1992,7 +1993,7 @@ class XGBClassifier(XGBClassifierMixIn, XGBModel):
         """
         # custom obj:      Do nothing as we don't know what to do.
         # softprob:        Do nothing, output is proba.
-        # softmax:         Use softmax from scipy
+        # softmax:         Apply softmax to the raw margins.
         # binary:logistic: Expand the prob vector into 2-class matrix after predict.
         # binary:logitraw: Apply the sigmoid to the raw margin, then expand the same
         #                  way as binary:logistic.
@@ -2004,8 +2005,7 @@ class XGBClassifier(XGBClassifierMixIn, XGBModel):
                 iteration_range=iteration_range,
                 output_margin=True,
             )
-            class_prob = softmax(raw_predt, axis=1)
-            return class_prob
+            return _softmax(raw_predt, axis=1)
         class_probs = super().predict(
             X=X,
             validate_features=validate_features,

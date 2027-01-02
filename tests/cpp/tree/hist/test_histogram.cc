@@ -121,11 +121,13 @@ void TestHistogramMinChildWeight(bool limit, bool is_distributed) {
                    {0.0, left_hess},
                    {0.0, right_hess},
                    1.0});
-      std::vector<CPUExpandEntry> candidates{best};
-      partitioners.front().UpdatePosition(&ctx, gmat, candidates, tree.HostScView());
-      Driver<CPUExpandEntry> driver{param};
-      if (driver.IsChildValid(best, left_hess, right_hess)) {
-        builder.BuildHistLeftRight(&ctx, dmat.get(), tree.HostScView(), partitioners, candidates,
+      Driver<CPUExpandEntry> driver{param, 1, 1};
+      driver.Push(best);
+      auto [accepted, evaluate] = driver.Pop();
+      ASSERT_EQ(accepted.size(), 1);
+      partitioners.front().UpdatePosition(&ctx, gmat, accepted, tree.HostScView());
+      if (!evaluate.empty()) {
+        builder.BuildHistLeftRight(&ctx, dmat.get(), tree.HostScView(), partitioners, evaluate,
                                    view, batch);
       }
       auto const &hist = builder.Histogram(0);

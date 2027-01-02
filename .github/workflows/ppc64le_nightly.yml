@@ -1,0 +1,53 @@
+name: Nightly ppc64le
+
+on:
+  schedule:
+    - cron: "0 7 * * *"  # Run once daily
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash -el {0}
+
+concurrency:
+  group: ppc64le-nightly
+
+jobs:
+  cpu:
+    name: Test XGBoost on IBM Power
+    # IBM's runner allowlist excludes forks. See https://github.com/IBM/actionspz/issues/134.
+    if: github.repository == 'dmlc/xgboost' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04-ppc64le-p10
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+
+      # Node reports ppc64, but the Miniforge installer uses ppc64le.
+      - uses: conda-incubator/setup-miniconda@v4.1.0
+        with:
+          architecture: ppc64le
+          miniforge-version: latest
+          activate-environment: linux_ppc64le_test
+          environment-file: ops/conda_env/linux_ppc64le_test.yml
+
+      - name: Build XGBoost and C++ tests
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_PREFIX_PATH="$CONDA_PREFIX" \
+            -DGOOGLE_TEST=ON \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build build
+
+      - name: Run C++ tests
+        run: ctest --test-dir build --output-on-failure --no-tests=error
+
+      - name: Install and test Python package
+        run: |
+          python -m pip install -v ./python-package
+          python -m pytest -q tests/python/test_basic.py

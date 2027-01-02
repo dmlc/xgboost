@@ -6,7 +6,12 @@
 #ifndef XGBOOST_BASE_H_
 #define XGBOOST_BASE_H_
 
+#if defined(__APPLE__) && defined(_OPENMP)
+#error "OpenMP support has been removed on macOS. Remove OpenMP compiler flags."
+#else
 #include <dmlc/omp.h>  // for omp_uint, omp_ulong
+#endif
+
 // Put the windefs here to guard as many files as possible.
 #include <xgboost/windefs.h>
 

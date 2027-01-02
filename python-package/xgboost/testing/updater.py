@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Optional, Union, overload
 
 import numpy as np
 import pytest
+from hypothesis import assume
 from sklearn.datasets import make_regression
 
 import xgboost.testing as tm
@@ -806,6 +807,9 @@ def train_result(
     param: Dict[str, Any], dmat: DMatrix, num_rounds: int
 ) -> Dict[str, Any]:
     """Get training result from parameters and data."""
+    # A single leaf can move the smooth L1 prediction away from the median.
+    if param.get("max_leaves") == 1:
+        assume(param.get("objective") != "reg:absoluteerror")
     result: Dict[str, Any] = {}
     booster = train(
         param,

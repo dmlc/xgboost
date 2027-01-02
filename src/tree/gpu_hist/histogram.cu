@@ -21,13 +21,6 @@
 
 namespace xgboost::tree {
 namespace {
-// Convert a global row index and an entry's position within the row to a page-local ELLPACK index.
-// For dense layouts, fidx is a feature index; for sparse layouts, it is a padded-row offset.
-template <typename IterT>
-XGBOOST_DEV_INLINE bst_idx_t IterIdx(EllpackAccessorImpl<IterT> const& matrix,
-                                     RowPartitioner::RowIndexT ridx, bst_feature_t fidx) {
-  return (ridx - matrix.base_rowid) * matrix.row_stride + fidx;
-}
 // Implement swizzle to avoid within bin bank conflicts.
 //
 // Four contiguous word planes let each atomic instruction use all 32 shared-memory banks.
@@ -175,20 +168,15 @@ __device__ void HistKernelSegment(Accessor const& matrix, FeatureGroup const& gr
   };
 
   // Add one entry to the histogram, unless it is missing.
-  auto const null_bin = static_cast<bst_bin_t>(matrix.NullValue());
-  auto add = [&](bst_feature_t fidx, bst_bin_t compressed_bin, GradientPairInt64 const& g) {
-    if (!Policy::kDense && compressed_bin == null_bin) {
+  auto add = [&](bst_bin_t bin, GradientPairInt64 const& g) {
+    if (!Policy::kDense && bin < 0) {
       return;
     }
-    if constexpr (Policy::kCompressed) {
-      compressed_bin += matrix.feature_segments[fidx];
-    }
     if constexpr (Policy::kSharedMem) {
-      compressed_bin -= group.start_bin;
-      smem_hist.Add(compressed_bin, g);
+      smem_hist.Add(bin - group.start_bin, g);
     } else {
       // gmem_hist is a subspan for the current target.
-      AtomicAddGpairGlobal(gmem_hist + compressed_bin, g);
+      AtomicAddGpairGlobal(gmem_hist + bin, g);
     }
   };
 
@@ -214,7 +202,9 @@ __device__ void HistKernelSegment(Accessor const& matrix, FeatureGroup const& gr
 #pragma unroll
     for (std::uint32_t i = 0; i < kItemsPerThread; ++i) {
       if (kFull || i < n_valid) {
-        bins[i] = matrix.gidx_iter[IterIdx(matrix, ridx[i], fidx[i])];
+        // For dense layouts, fidx is a feature index; for sparse layouts, it is a padded-row
+        // offset.
+        bins[i] = matrix.GetEntryBin(ridx[i] - matrix.base_rowid, fidx[i]);
         // Loaded even for a missing entry, so that it does not wait for the bin.
         gs[i] = LoadGpair(gpair + ridx[i]);
       }
@@ -222,7 +212,7 @@ __device__ void HistKernelSegment(Accessor const& matrix, FeatureGroup const& gr
 #pragma unroll
     for (std::uint32_t i = 0; i < kItemsPerThread; ++i) {
       if (kFull || i < n_valid) {
-        add(fidx[i], bins[i], gs[i]);
+        add(bins[i], gs[i]);
       }
     }
   };
@@ -597,29 +587,59 @@ void DeviceHistogramBuilder::AllReduceHist(Context const* ctx, bst_node_t nidx,
   this->monitor_.Stop(__func__);
 }
 
+void DeviceHistogramStorage::AllocateChildren(Context const* ctx,
+                                              common::Span<bst_node_t const> parents,
+                                              std::vector<bst_node_t> const& build,
+                                              common::Span<bst_node_t const> siblings) {
+  CHECK_EQ(parents.size(), build.size());
+  CHECK_EQ(parents.size(), siblings.size());
+  // The built children come first so they can be reduced in one contiguous batch.
+  auto nodes = build;
+  for (std::size_t i = 0; i < parents.size(); ++i) {
+    if (!this->HistogramExists(parents[i])) {
+      nodes.push_back(siblings[i]);
+    }
+  }
+  if (!overflow_nidx_map_.empty() && !this->FitsInCache(nodes.size())) {
+    // This allocation will overwrite the previous overflow batch, including any parents in it.
+    for (std::size_t i = 0; i < parents.size(); ++i) {
+      if (overflow_nidx_map_.count(parents[i])) {
+        nodes.push_back(siblings[i]);
+      }
+    }
+  }
+  this->AllocateHistograms(ctx, nodes);
+}
+
 namespace {
 struct SubtractionHists {
-  GradientPairInt64 const* parent;
   GradientPairInt64 const* built;
-  GradientPairInt64* subtraction;
+  GradientPairInt64* sibling;
 };
 }  // anonymous namespace
 
-void DeviceHistogramBuilder::SubtractionTrick(Context const* ctx,
-                                              std::vector<bst_node_t> const& parent_nidx,
-                                              std::vector<bst_node_t> const& build_nidx,
-                                              std::vector<bst_node_t> const& subtraction_nidx) {
-  CHECK_EQ(parent_nidx.size(), build_nidx.size());
-  CHECK_EQ(parent_nidx.size(), subtraction_nidx.size());
-  if (parent_nidx.empty()) {
-    return;
+std::vector<bst_node_t> DeviceHistogramBuilder::SubtractHist(
+    Context const* ctx, common::Span<bst_node_t const> parents,
+    common::Span<bst_node_t const> build, common::Span<bst_node_t const> siblings) {
+  this->monitor_.Start(__func__);
+  CHECK_EQ(parents.size(), build.size());
+  CHECK_EQ(parents.size(), siblings.size());
+  std::vector<bst_node_t> need_build;
+  std::vector<SubtractionHists> h_nodes;
+  h_nodes.reserve(parents.size());
+  for (std::size_t i = 0; i < parents.size(); ++i) {
+    auto sibling = hist_.ReuseParent(parents[i], siblings[i]);
+    if (sibling.empty()) {
+      need_build.push_back(siblings[i]);
+    } else {
+      h_nodes.push_back({hist_.GetNodeHistogram(build[i]).data(), sibling.data()});
+    }
   }
-  std::vector<SubtractionHists> h_nodes(parent_nidx.size());
-  for (std::size_t i = 0; i < parent_nidx.size(); ++i) {
-    h_nodes[i] = {hist_.GetNodeHistogram(parent_nidx[i]).data(),
-                  hist_.GetNodeHistogram(build_nidx[i]).data(),
-                  hist_.GetNodeHistogram(subtraction_nidx[i]).data()};
+  if (h_nodes.empty()) {
+    this->monitor_.Stop(__func__);
+    return need_build;
   }
+
   auto stream = ctx->CUDACtx()->Stream();
   dh::TemporaryArray<SubtractionHists> nodes(h_nodes.size());
   dh::CopyTo(h_nodes, &nodes, stream);
@@ -630,7 +650,9 @@ void DeviceHistogramBuilder::SubtractionTrick(Context const* ctx,
   dh::LaunchN(n_bins * h_nodes.size(), stream, [=] __device__(std::size_t idx) {
     auto const& node = d_nodes[idx / n_bins];
     auto i = idx % n_bins;
-    node.subtraction[i] = node.parent[i] - node.built[i];
+    node.sibling[i] -= LoadGpair(node.built + i);
   });
+  this->monitor_.Stop(__func__);
+  return need_build;
 }
 }  // namespace xgboost::tree
