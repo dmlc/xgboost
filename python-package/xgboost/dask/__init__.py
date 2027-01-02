@@ -1089,6 +1089,7 @@ async def _predict_async(
                 pred_contribs=pred_contribs,
                 approx_contribs=approx_contribs,
                 pred_interactions=pred_interactions,
+                iteration_range=iteration_range,
                 strict_shape=strict_shape,
             )
         )
@@ -1113,6 +1114,7 @@ async def _predict_async(
             pred_contribs=pred_contribs,
             approx_contribs=approx_contribs,
             pred_interactions=pred_interactions,
+            iteration_range=iteration_range,
             strict_shape=strict_shape,
         )
     )
