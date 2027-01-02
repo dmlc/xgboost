@@ -1,6 +1,7 @@
 import gc
 import os
 import sys
+from typing import Any, Dict, cast
 
 import numpy as np
 import pytest
@@ -28,14 +29,16 @@ parameter_strategy = strategies.fixed_dictionaries(
     }
 ).filter(
     lambda x: (
-        (x["max_depth"] > 0 or x["max_leaves"] > 0)
-        and (x["max_depth"] > 0 or x["grow_policy"] == "lossguide")
+        (cast(int, x["max_depth"]) > 0 or cast(int, x["max_leaves"]) > 0)
+        and (cast(int, x["max_depth"]) > 0 or x["grow_policy"] == "lossguide")
     )
 )
 
 
-def train_result(param, dmat, num_rounds):
-    result = {}
+def train_result(
+    param: Dict[str, Any], dmat: xgb.DMatrix, num_rounds: int
+) -> Dict[str, Any]:
+    result: Dict[str, Any] = {}
     xgb.train(
         param,
         dmat,
@@ -50,7 +53,9 @@ def train_result(param, dmat, num_rounds):
 class TestSYCLUpdaters:
     @given(parameter_strategy, strategies.integers(1, 5), tm.make_dataset_strategy())
     @settings(deadline=None)
-    def test_sycl_hist(self, param, num_rounds, dataset):
+    def test_sycl_hist(
+        self, param: Dict[str, Any], num_rounds: int, dataset: tm.TestDataset
+    ) -> None:
         param["tree_method"] = "hist"
         param["device"] = "sycl"
         param["verbosity"] = 0
@@ -61,7 +66,9 @@ class TestSYCLUpdaters:
 
     @given(tm.make_dataset_strategy(), strategies.integers(0, 1))
     @settings(deadline=None)
-    def test_specified_device_id_sycl_update(self, dataset, device_id):
+    def test_specified_device_id_sycl_update(
+        self, dataset: tm.TestDataset, device_id: int
+    ) -> None:
         # Read the list of sycl-devicese
         sycl_ls = os.popen("sycl-ls").read()
         devices = sycl_ls.split("\n")

@@ -11,7 +11,7 @@ pytestmark = pytest.mark.skipif(**tm.no_sklearn())
 rng = np.random.RandomState(1994)
 
 
-def test_sycl_binary_classification():
+def test_sycl_binary_classification() -> None:
     from sklearn.datasets import load_digits
     from sklearn.model_selection import KFold
 
