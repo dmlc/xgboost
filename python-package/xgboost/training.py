@@ -431,7 +431,15 @@ def mknfold(
         sfk = StratifiedKFold(
             n_splits=nfold, shuffle=shuffle, random_state=seed if shuffle else None
         )
-        splits = list(sfk.split(X=dall.get_label(), y=dall.get_label()))
+        label = dall.get_label()
+        if label.size == 0:
+            raise XGBoostError(
+                "`stratified=True` requires a label, but the data has no label "
+                "(for example `survival:aft` data with label bounds only). "
+                "Use `stratified=False` or pass precomputed fold indices "
+                "through `folds`."
+            )
+        splits = list(sfk.split(X=label, y=label))
         in_idset = [x[0] for x in splits]
         out_idset = [x[1] for x in splits]
         nfold = len(out_idset)

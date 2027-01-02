@@ -289,6 +289,48 @@ class TestBasic:
             np.testing.assert_array_equal(train, expected_train)
             np.testing.assert_array_equal(test, expected_test)
 
+    @pytest.mark.skipif(**tm.no_sklearn())
+    def test_cv_stratified_requires_label(self):
+        rng = np.random.default_rng(0)
+        X = rng.normal(size=(64, 3))
+        y = rng.uniform(1.0, 2.0, size=64)
+        dm = xgb.DMatrix(X, label_lower_bound=y, label_upper_bound=y + 1.0)
+        params = {"objective": "survival:aft"}
+
+        with pytest.raises(
+            xgb.core.XGBoostError,
+            match=(
+                "Use `stratified=False` or pass precomputed fold indices "
+                "through `folds`\\."
+            ),
+        ):
+            xgb.cv(
+                params,
+                dm,
+                num_boost_round=2,
+                nfold=4,
+                stratified=True,
+                as_pandas=False,
+            )
+
+        indices = np.arange(dm.num_row())
+        folds = [
+            (np.setdiff1d(indices, test_idx), test_idx)
+            for test_idx in np.array_split(indices, 4)
+        ]
+        res = xgb.cv(
+            params,
+            dm,
+            num_boost_round=2,
+            folds=folds,
+            stratified=True,
+            as_pandas=False,
+        )
+        assert isinstance(res, dict)
+        assert len(res) == 4
+        assert len(res["train-aft-nloglik-mean"]) == 2
+        assert len(res["test-aft-nloglik-mean"]) == 2
+
     def test_cv_explicit_fold_indices(self):
         dm, _ = tm.load_agaricus(__file__)
         params = {"max_depth": 2, "eta": 1, "objective": "binary:logistic"}
