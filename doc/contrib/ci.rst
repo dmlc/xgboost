@@ -235,7 +235,7 @@ Examples: useful tasks for local development
     python3 ops/docker_run.py \
       --image-uri ${DOCKER_REGISTRY}/xgb-ci.gpu_aarch64:main \
       --use-gpus \
-      -- ops/pipeline/test-python-wheel.sh --suite gpu-arm64 --cuda-version 13
+      -- ops/pipeline/test-python-wheel.sh --suite gpu --cuda-version 13
 
 * Run Python tests with GPU algorithm, with multiple GPUs
 
