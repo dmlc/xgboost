@@ -2,9 +2,17 @@
 // This file contains the customization implementations of R module
 // to change behavior of libxgboost
 
-#include <xgboost/logging.h>
-#include "../../src/common/random.h"
-#include "./xgboost_R.h"
+#include <R_ext/Arith.h>      // for ISNAN
+#include <R_ext/Print.h>      // for REprintf, Rprintf
+#include <dmlc/logging.h>     // for CustomLogMessage
+#include <xgboost/logging.h>  // for ConsoleLogger, TrackerLogger
+
+#include <string>  // for string
+
+#include "../../src/common/math.h"  // for CheckNAN, LogGamma
+
+// Include Rmath.h last because its beta macro conflicts with std::beta.
+#include <Rmath.h>  // for lgammafn
 
 // redirect the messages to R's console.
 namespace dmlc {

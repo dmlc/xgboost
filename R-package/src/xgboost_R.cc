@@ -1,8 +1,6 @@
 /**
  * Copyright 2014-2024, XGBoost Contributors
  */
-#include "./xgboost_R.h"  // Must follow other includes.
-
 #include <dmlc/common.h>
 #include <dmlc/omp.h>
 #include <xgboost/c_api.h>
@@ -19,6 +17,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -26,6 +25,17 @@
 #include "../../src/c_api/c_api_utils.h"  // MakeSparseFromPtr
 #include "../../src/common/threading_utils.h"
 #include "../../src/data/array_interface.h"  // for ArrayInterface
+
+#ifndef R_NO_REMAP
+#define R_NO_REMAP
+#endif
+// Rinternals.h must precede the ALTREP declarations.
+// clang-format off
+#include <R.h>
+#include <Rinternals.h>
+#include <R_ext/Altrep.h>
+#include <R_ext/Rdynload.h>
+// clang-format on
 
 #ifdef _MSC_VER
 #error "Compilation of R package with MSVC is not supported due to issues handling R headers"
@@ -683,6 +693,7 @@ XGB_DLL SEXP XGProxyDMatrixSetDataDense_R(SEXP handle, SEXP R_mat) {
   return R_NilValue;
 }
 
+// The R list contains the dgRMatrix slots p, j, x, followed by the number of columns.
 XGB_DLL SEXP XGProxyDMatrixSetDataCSR_R(SEXP handle, SEXP lst) {
   R_API_BEGIN();
   DMatrixHandle proxy_dmat = R_ExternalPtrAddr(handle);
@@ -715,6 +726,7 @@ XGB_DLL SEXP XGProxyDMatrixSetDataColumnar_R(SEXP handle, SEXP lst) {
 
 namespace {
 
+// The R callback fills the proxy DMatrix and returns 1 for a new batch or 0 at the end.
 struct _RDataIterator {
   SEXP f_next;
   SEXP f_reset;
@@ -817,6 +829,7 @@ XGB_DLL SEXP XGDMatrixFree_R(SEXP proxy_dmat) {
   return R_NilValue;
 }
 
+// Expose the integer NA sentinel as a non-missing R double.
 XGB_DLL SEXP XGGetRNAIntAsDouble() {
   double sentinel_as_double = static_cast<double>(R_NaInt);
   return Rf_ScalarReal(sentinel_as_double);
@@ -1550,6 +1563,7 @@ XGB_DLL SEXP XGBoosterGetAttrNames_R(SEXP handle) {
   return out;
 }
 
+// Return the feature names, score shape, and flattened scores in that order.
 XGB_DLL SEXP XGBoosterFeatureScore_R(SEXP handle, SEXP json_config) {
   SEXP out_features_sexp;
   SEXP out_scores_sexp;
@@ -1615,4 +1629,94 @@ XGB_DLL SEXP XGBoosterSliceAndReplace_R(SEXP handle, SEXP begin_layer, SEXP end_
   CHECK_CALL(XGBoosterFree(old_handle));
   R_API_END();
   return R_NilValue;
+}
+
+namespace {
+template <typename... Args>
+constexpr int NumArgs(SEXP (*)(Args...)) {
+  static_assert((std::is_same_v<Args, SEXP> && ...), ".Call arguments must be SEXP");
+  return sizeof...(Args);
+}
+
+// R requires the same DL_FUNC pointer type for all registered signatures.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wcast-function-type"
+#define XGB_CALL(fn) {#fn, reinterpret_cast<DL_FUNC>(&fn), NumArgs(&fn)}
+
+R_CallMethodDef const kCallEntries[] = {
+    XGB_CALL(XGDuplicate_R),
+    XGB_CALL(XGPointerEqComparison_R),
+    XGB_CALL(XGBoosterTrainOneIter_R),
+    XGB_CALL(XGBoosterCreate_R),
+    XGB_CALL(XGBoosterReset_R),
+    XGB_CALL(XGBoosterCopyInfoFromDMatrix_R),
+    XGB_CALL(XGBoosterSetStrFeatureInfo_R),
+    XGB_CALL(XGBoosterGetStrFeatureInfo_R),
+    XGB_CALL(XGBoosterBoostedRounds_R),
+    XGB_CALL(XGBoosterGetNumFeature_R),
+    XGB_CALL(XGBoosterDumpModel_R),
+    XGB_CALL(XGBoosterEvalOneIter_R),
+    XGB_CALL(XGBoosterGetAttrNames_R),
+    XGB_CALL(XGBoosterGetAttr_R),
+    XGB_CALL(XGBoosterLoadModelFromRaw_R),
+    XGB_CALL(XGBoosterSaveModelToRaw_R),
+    XGB_CALL(XGBoosterLoadModel_R),
+    XGB_CALL(XGBoosterSaveJsonConfig_R),
+    XGB_CALL(XGBoosterLoadJsonConfig_R),
+    XGB_CALL(XGBoosterSerializeToBuffer_R),
+    XGB_CALL(XGBoosterUnserializeFromBuffer_R),
+    XGB_CALL(XGBoosterPredictFromDMatrix_R),
+    XGB_CALL(XGBoosterPredictFromDense_R),
+    XGB_CALL(XGBoosterPredictFromCSR_R),
+    XGB_CALL(XGBoosterPredictFromColumnar_R),
+    XGB_CALL(XGBoosterSaveModel_R),
+    XGB_CALL(XGBoosterSetAttr_R),
+    XGB_CALL(XGBoosterSetParam_R),
+    XGB_CALL(XGBoosterSetParams_R),
+    XGB_CALL(XGBoosterUpdateOneIter_R),
+    XGB_CALL(XGCheckNullPtr_R),
+    XGB_CALL(XGSetArrayDimNamesInplace_R),
+    XGB_CALL(XGSetVectorNamesInplace_R),
+    XGB_CALL(XGDMatrixCreateFromCSC_R),
+    XGB_CALL(XGDMatrixCreateFromCSR_R),
+    XGB_CALL(XGDMatrixCreateFromURI_R),
+    XGB_CALL(XGDMatrixCreateFromMat_R),
+    XGB_CALL(XGDMatrixGetFloatInfo_R),
+    XGB_CALL(XGDMatrixGetUIntInfo_R),
+    XGB_CALL(XGDMatrixCreateFromDF_R),
+    XGB_CALL(XGDMatrixGetStrFeatureInfo_R),
+    XGB_CALL(XGDMatrixNumCol_R),
+    XGB_CALL(XGDMatrixNumRow_R),
+    XGB_CALL(XGProxyDMatrixCreate_R),
+    XGB_CALL(XGProxyDMatrixSetDataDense_R),
+    XGB_CALL(XGProxyDMatrixSetDataCSR_R),
+    XGB_CALL(XGProxyDMatrixSetDataColumnar_R),
+    XGB_CALL(XGDMatrixCreateFromCallback_R),
+    XGB_CALL(XGQuantileDMatrixCreateFromCallback_R),
+    XGB_CALL(XGDMatrixFree_R),
+    XGB_CALL(XGGetRNAIntAsDouble),
+    XGB_CALL(XGDMatrixGetQuantileCut_R),
+    XGB_CALL(XGDMatrixNumNonMissing_R),
+    XGB_CALL(XGDMatrixGetDataAsCSR_R),
+    XGB_CALL(XGDMatrixSaveBinary_R),
+    XGB_CALL(XGDMatrixSetInfo_R),
+    XGB_CALL(XGDMatrixSetStrFeatureInfo_R),
+    XGB_CALL(XGDMatrixSliceDMatrix_R),
+    XGB_CALL(XGBSetGlobalConfig_R),
+    XGB_CALL(XGBGetGlobalConfig_R),
+    XGB_CALL(XGBoosterFeatureScore_R),
+    XGB_CALL(XGBoosterSlice_R),
+    XGB_CALL(XGBoosterSliceAndReplace_R),
+    {nullptr, nullptr, 0},
+};
+
+#undef XGB_CALL
+#pragma GCC diagnostic pop
+}  // namespace
+
+XGB_DLL void R_init_xgboost(DllInfo *dll) {
+  R_registerRoutines(dll, nullptr, kCallEntries, nullptr, nullptr);
+  R_useDynamicSymbols(dll, FALSE);
+  R_forceSymbols(dll, TRUE);
+  XGBInitializeAltrepClass_R(dll);
 }
