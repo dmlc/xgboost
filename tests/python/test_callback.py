@@ -2,7 +2,7 @@ import math
 from collections import namedtuple
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, Tuple, Union
+from typing import Callable, Optional, Tuple, Union
 
 import numpy as np
 import pytest
@@ -201,6 +201,66 @@ class TestCallbacks:
         # No iteration can be made with min_delta == 100
         assert booster.best_iteration == 0
         assert booster.num_boosted_rounds() == 1
+
+    @pytest.mark.parametrize("maximize", [True, False])
+    def test_early_stopping_nan(
+        self, breast_cancer: BreastCancer, maximize: bool
+    ) -> None:
+        """A valid score replaces an initial NaN."""
+        D_train = xgb.DMatrix(*breast_cancer.tr)
+        D_valid = xgb.DMatrix(*breast_cancer.va)
+
+        sign = 1.0 if maximize else -1.0
+        scores = [np.nan, np.nan, 0.1, 0.2, 0.3, 0.3, np.nan, 0.3, 0.3, 0.3]
+        rounds = 3
+        params = {"objective": "binary:logistic", "disable_default_eval_metric": True}
+
+        def make_metric(n_calls: int) -> Callable:
+            # The metric is called `n_calls` times in each boosting round.
+            it = iter(np.repeat(scores, n_calls) * sign)
+            return lambda predt, Xy: ("custom", next(it))
+
+        booster = xgb.train(
+            params,
+            D_train,
+            evals=[(D_valid, "Valid")],
+            custom_metric=make_metric(1),
+            num_boost_round=len(scores),
+            callbacks=[xgb.callback.EarlyStopping(rounds=rounds, maximize=maximize)],
+            verbose_eval=False,
+        )
+        assert booster.best_iteration == 4
+        assert booster.best_score == 0.3 * sign
+        assert booster.num_boosted_rounds() == 4 + rounds + 1
+
+        # cv evaluates both the train and the test data of each fold.
+        results = xgb.cv(
+            params,
+            D_train,
+            nfold=2,
+            custom_metric=make_metric(4),
+            num_boost_round=len(scores),
+            callbacks=[xgb.callback.EarlyStopping(rounds=rounds, maximize=maximize)],
+            as_pandas=False,
+        )
+        assert len(results["test-custom-mean"]) == 4 + 1
+
+        # Stop if there's no valid score.
+        booster = xgb.train(
+            params,
+            D_train,
+            evals=[(D_valid, "Valid")],
+            custom_metric=lambda predt, Xy: ("custom", np.nan),
+            num_boost_round=len(scores),
+            callbacks=[xgb.callback.EarlyStopping(rounds=rounds, maximize=maximize)],
+            verbose_eval=False,
+        )
+        assert booster.num_boosted_rounds() == rounds + 1
+
+    def test_early_stopping_invalid_min_delta(self) -> None:
+        for min_delta in (-1.0, np.nan):
+            with pytest.raises(ValueError, match="min_delta"):
+                xgb.callback.EarlyStopping(rounds=3, min_delta=min_delta)
 
     def test_early_stopping_skl(self, breast_cancer: BreastCancer) -> None:
         X, y = breast_cancer.full

@@ -380,7 +380,7 @@ class EarlyStopping(TrainingCallback):
         self.maximize = maximize
         self.stopping_history: EvalsLog = {}
         self._min_delta = min_delta
-        if self._min_delta < 0:
+        if numpy.isnan(self._min_delta) or self._min_delta < 0:
             raise ValueError("min_delta must be greater or equal to 0.")
 
         self.current_rounds: int = 0
@@ -439,6 +439,12 @@ class EarlyStopping(TrainingCallback):
         else:
             improve_op = minimize
 
+        def improved(new: _Score, best: _Score) -> bool:
+            # Any valid score is better than NaN.
+            if numpy.isnan(get_s(best)):
+                return not numpy.isnan(get_s(new))
+            return improve_op(new, best)
+
         if not self.stopping_history:  # First round
             self.current_rounds = 0
             self.stopping_history[name] = {}
@@ -446,7 +452,7 @@ class EarlyStopping(TrainingCallback):
             self.best_scores[name] = {}
             self.best_scores[name][metric] = [score]
             model.set_attr(best_score=str(get_s(score)), best_iteration=str(epoch))
-        elif not improve_op(score, self.best_scores[name][metric][-1]):
+        elif not improved(score, self.best_scores[name][metric][-1]):
             # Not improved
             self.stopping_history[name][metric].append(score)  # type: ignore[arg-type]
             self.current_rounds += 1
