@@ -333,8 +333,15 @@ These parameters are only used for training with categorical data. See
 
   .. versionadded:: 1.7.0
 
-  - Maximum number of categories considered for each split. Used only by partition-based
-    splits for preventing over-fitting.
+  - Limits each scan over the sorted category bins when partitioning a categorical feature.
+    Each scan direction considers at most one fewer split position than the smaller of
+    this limit and the number of category bins in the histogram, leaving at least one bin
+    on each side. A limit of ``1`` considers no split positions.
+    The bin count includes any bins for unused encoded category values. For example,
+    if codes 0, 3, and 7 produce bins 0 through 7, a limit of 8 allows at most 7
+    split positions per direction. The selected category set can contain more categories
+    than the limit. This parameter does not limit the number of categories in the input
+    feature or affect one-hot splits.
 
 Additional dropout parameters for tree boosters
 ================================================
