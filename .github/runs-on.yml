@@ -28,7 +28,6 @@ runners:
     image: linux-amd64
     spot: "false"
     prerun: |
-      # Older AMIs can still pull normally until the archive AMI is rolled out.
       if [ -x /usr/local/sbin/restore-xgb-ci-gpu-image ]; then
         /usr/local/sbin/restore-xgb-ci-gpu-image
       fi
