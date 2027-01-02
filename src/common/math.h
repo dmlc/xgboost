@@ -1,5 +1,5 @@
 /**
- * Copyright 2015-2026, XGBoost Contributors
+ * Copyright 2015-2027, XGBoost Contributors
  * \file math.h
  * \brief additional math utils
  * \author Tianqi Chen
@@ -172,12 +172,6 @@ XGBOOST_DEVICE bool inline CheckNAN(float x) {
 #endif  // defined(__CUDA_ARCH__)
 }
 
-#if XGBOOST_STRICT_R_MODE && !defined(__CUDA_ARCH__)
-
-bool CheckNAN(double v);
-
-#else
-
 XGBOOST_DEVICE bool inline CheckNAN(double x) {
 #if defined(__CUDA_ARCH__)
   return isnan(x);
@@ -186,9 +180,7 @@ XGBOOST_DEVICE bool inline CheckNAN(double x) {
 #endif  // defined(__CUDA_ARCH__)
 }
 
-#endif  // XGBOOST_STRICT_R_MODE && !defined(__CUDA_ARCH__)
-// GPU version is not uploaded in CRAN anyway.
-// Specialize only when using R with CPU.
+// CPU-only R builds use R's lgammafn.
 #if XGBOOST_STRICT_R_MODE && !defined(XGBOOST_USE_CUDA)
 double LogGamma(double v);
 

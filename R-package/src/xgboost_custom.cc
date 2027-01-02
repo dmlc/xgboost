@@ -3,14 +3,13 @@
  * @brief R-specific logging and math functions for libxgboost.
  */
 
-#include <R_ext/Arith.h>      // for ISNAN
 #include <R_ext/Print.h>      // for REprintf, Rprintf
 #include <dmlc/logging.h>     // for CustomLogMessage
 #include <xgboost/logging.h>  // for ConsoleLogger, TrackerLogger
 
 #include <string>  // for string
 
-#include "../../src/common/math.h"  // for CheckNAN, LogGamma
+#include "../../src/common/math.h"  // for LogGamma
 
 // Include Rmath.h last because its beta macro conflicts with std::beta.
 #include <Rmath.h>  // for lgammafn
@@ -31,16 +30,10 @@ ConsoleLogger::~ConsoleLogger() {
   }
 }
 TrackerLogger::~TrackerLogger() { dmlc::CustomLogMessage::Log(log_stream_.str()); }
-}  // namespace xgboost
 
-namespace xgboost {
-namespace common {
-
-// redirect the nath functions.
-bool CheckNAN(double v) { return ISNAN(v); }
 #if !defined(XGBOOST_USE_CUDA)
+namespace common {
 double LogGamma(double v) { return lgammafn(v); }
-#endif  // !defined(XGBOOST_USE_CUDA)
-
 }  // namespace common
+#endif  // !defined(XGBOOST_USE_CUDA)
 }  // namespace xgboost
