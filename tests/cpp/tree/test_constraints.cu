@@ -25,10 +25,10 @@ struct FConstraintWrapper : public FeatureInteractionConstraintDevice {
 
   void Split(Context const* ctx, bst_node_t parent, bst_node_t nidx, bst_feature_t fidx) {
     tree::EvaluateSplitInputs input{};
-    input.parent = parent;
-    input.nidx = nidx;
+    input.parent_work_id = parent;
+    input.work_id = nidx;
     tree::GPUExpandEntry winner{};
-    winner.nidx = nidx;
+    winner.work_id = nidx;
     winner.findex = fidx;
     winner.split.loss_chg = 1.0f;
     dh::device_vector<tree::EvaluateSplitInputs> inputs(1, input);
@@ -77,10 +77,7 @@ TEST(GPUFeatureInteractionConstraint, Init) {
     FConstraintWrapper constraints;
     constraints.Reset(&ctx, param, kFeatures);
     ASSERT_EQ(constraints.Features(), kFeatures);
-    auto masks = constraints.FeatureMasks();
-    for (bst_node_t nidx = 0; nidx < param.MaxNodes(); ++nidx) {
-      CompareBitField(masks[nidx], {});
-    }
+    EXPECT_TRUE(constraints.FeatureMasks().words.empty());
   }
 
   {
@@ -118,7 +115,7 @@ TEST(GPUFeatureInteractionConstraint, Init) {
     constraints.Split(&ctx, -1, 0, 128);
     CompareBitField(constraints.FeatureMasks()[0], {3, 5, 127, 128});
     constraints.Reset(&ctx, param, kFeatures);
-    CompareBitField(constraints.FeatureMasks()[0], {});
+    EXPECT_TRUE(constraints.FeatureMasks().words.empty());
   }
 }
 

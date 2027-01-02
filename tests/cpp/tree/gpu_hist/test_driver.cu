@@ -12,6 +12,14 @@
 namespace xgboost {
 namespace tree {
 
+namespace {
+GPUExpandEntry MakeGPUExpandEntry(bst_node_t nidx, bst_node_t depth, float loss_chg) {
+  DeviceSplitCandidate split;
+  split.loss_chg = loss_chg;
+  return GPUExpandEntry{nidx, depth, split, 2 * nidx + 1, 1.0, 1.0};
+}
+}  // namespace
+
 TEST(GpuHist, DriverDepthWise) {
   TrainParam p;
   p.UpdateAllowUnknown(Args{{"grow_policy", "depthwise"}});
@@ -20,13 +28,13 @@ TEST(GpuHist, DriverDepthWise) {
   EXPECT_TRUE(driver.Pop().accepted.empty());
   DeviceSplitCandidate split;
   split.loss_chg = 1.0f;
-  GPUExpandEntry root{0, 0, split, 1.0, 1.0};
+  GPUExpandEntry root{0, 0, split, 1, 1.0, 1.0};
   driver.Push({root});
-  EXPECT_EQ(driver.Pop().accepted.front().nidx, 0);
-  driver.Push({GPUExpandEntry{1, 1, split, 1.0, 1.0}});
-  driver.Push({GPUExpandEntry{2, 1, split, 1.0, 1.0}});
-  driver.Push({GPUExpandEntry{3, 1, split, 1.0, 1.0}});
-  driver.Push({GPUExpandEntry{4, 2, split, 1.0, 1.0}});
+  EXPECT_EQ(driver.Pop().accepted.front().work_id, 0);
+  driver.Push({MakeGPUExpandEntry(1, 1, split.loss_chg)});
+  driver.Push({MakeGPUExpandEntry(2, 1, split.loss_chg)});
+  driver.Push({MakeGPUExpandEntry(3, 1, split.loss_chg)});
+  driver.Push({MakeGPUExpandEntry(4, 2, split.loss_chg)});
   // Should return 2 entries from level 1
   // as we limited the driver to pop maximum 2 nodes
   auto res = driver.Pop().accepted;
@@ -56,35 +64,29 @@ TEST(GpuHist, DriverLossGuided) {
 
   Driver<GPUExpandEntry> driver(p, 1, 1);
   EXPECT_TRUE(driver.Pop().accepted.empty());
-  GPUExpandEntry root{0, 0, high_gain, 1.0, 1.0};
+  GPUExpandEntry root{0, 0, high_gain, 1, 1.0, 1.0};
   driver.Push({root});
-  EXPECT_EQ(driver.Pop().accepted.front().nidx, 0);
+  EXPECT_EQ(driver.Pop().accepted.front().work_id, 0);
   // Select high gain first
-  driver.Push({GPUExpandEntry{1, 1, low_gain, 1.0, 1.0}});
-  driver.Push({GPUExpandEntry{2, 2, high_gain, 1.0, 1.0}});
+  driver.Push({MakeGPUExpandEntry(1, 1, low_gain.loss_chg)});
+  driver.Push({MakeGPUExpandEntry(2, 2, high_gain.loss_chg)});
   auto res = driver.Pop().accepted;
   EXPECT_EQ(res.size(), 1);
-  EXPECT_EQ(res[0].nidx, 2);
+  EXPECT_EQ(res[0].work_id, 2);
   res = driver.Pop().accepted;
   EXPECT_EQ(res.size(), 1);
-  EXPECT_EQ(res[0].nidx, 1);
+  EXPECT_EQ(res[0].work_id, 1);
 
-  // If equal gain, use nid
-  driver.Push({GPUExpandEntry{2, 1, low_gain, 1.0, 1.0}});
-  driver.Push({GPUExpandEntry{1, 1, low_gain, 1.0, 1.0}});
+  // For equal gains, use evaluation order even if the older candidate has a larger work ID.
+  auto older = MakeGPUExpandEntry(1, 1, low_gain.loss_chg);
+  older.work_id = 9;
+  driver.Push({MakeGPUExpandEntry(2, 1, low_gain.loss_chg)});
+  driver.Push({older});
   res = driver.Pop().accepted;
-  EXPECT_EQ(res[0].nidx, 1);
+  EXPECT_EQ(res[0].work_id, 9);
   res = driver.Pop().accepted;
-  EXPECT_EQ(res[0].nidx, 2);
+  EXPECT_EQ(res[0].work_id, 2);
 }
-
-namespace {
-GPUExpandEntry MakeGPUExpandEntry(bst_node_t nidx, bst_node_t depth, float loss_chg) {
-  DeviceSplitCandidate split;
-  split.loss_chg = loss_chg;
-  return GPUExpandEntry{nidx, depth, split, 1.0, 1.0};
-}
-}  // namespace
 
 TEST(GpuHist, DriverChildHessian) {
   TestDriverChildHessian<GPUExpandEntry>([](bst_node_t nidx, bst_node_t depth, double l, double r) {
@@ -107,7 +109,7 @@ TEST(GpuHist, DriverMultiTargetChildHessian) {
   auto [accepted, evaluate] = driver.Pop();
   ASSERT_EQ(accepted.size(), 1);
   EXPECT_TRUE(evaluate.empty());
-  entry.nidx = 1;
+  entry.work_id = 1;
   entry.right_hess = 4.0;
   driver.Push(entry);
   EXPECT_EQ(driver.Pop().evaluate.size(), 1);

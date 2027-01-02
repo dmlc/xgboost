@@ -26,6 +26,7 @@ void GPUHistEvaluator::Reset(Context const *ctx, common::Span<std::uint32_t cons
   CHECK_GT(feature_segments.size(), 0);
   CHECK_GT(n_targets, 0);
   auto n_features = static_cast<bst_feature_t>(feature_segments.size() - 1);
+  next_work_id_ = 1;
   this->interaction_constraints_.Reset(ctx, param, n_features);
   this->tree_evaluator_ =
       std::make_unique<TreeEvaluator>(param, n_features, ctx->Device(), n_targets);
@@ -79,7 +80,7 @@ common::Span<bst_bin_t const> GPUHistEvaluator::SortHistogram(
         // The % maps index back to node-local
         auto fidx = d_feature_idx[i % n_total_bins];
         return shared.FeatSplitKind(fidx) == SplitKind::kPartition &&
-               masks.Allows(d_inputs[i / n_total_bins].parent, fidx);
+               masks.Allows(d_inputs[i / n_total_bins].parent_work_id, fidx);
       });
   auto partition_n = std::distance(partition_bins.data(), partition_end);
   auto d_partition_bins = dh::ToSpan(partition_bins).subspan(0, partition_n);

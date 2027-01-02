@@ -403,7 +403,8 @@ class TreeEvaluator {
    * @brief Propagate monotonic bounds for a batch of independent splits.
    *
    * The accessor returns SplitBounds for (split index, target index) on the evaluator's
-   * device. max_nidx is the maximum child node ID.
+   * device. A negative parent ID skips an entry without a winning split. max_nidx is the
+   * maximum child node ID.
    */
   template <bool CompiledWithCuda = WITH_CUDA(), typename GetSplit>
   void AddSplits(std::size_t n_splits, bst_node_t max_nidx, GetSplit get_split) {
@@ -417,6 +418,9 @@ class TreeEvaluator {
                            common::Span<int> monotone) {
           auto t = i % n_targets;
           auto split = get_split(i / n_targets, t);
+          if (split.nidx < 0) {
+            return;
+          }
           auto parent_idx = static_cast<std::size_t>(split.nidx) * n_targets + t;
           auto left_idx = static_cast<std::size_t>(split.left_nidx) * n_targets + t;
           auto right_idx = static_cast<std::size_t>(split.right_nidx) * n_targets + t;
