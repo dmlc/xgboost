@@ -34,7 +34,6 @@ endif()
 set(R_SOURCES
   ${r_source_dir}/xgboost_custom.cc
   ${r_source_dir}/xgboost_R.cc
-  ${r_source_dir}/init.c
 )
 
 # Use object library to expose symbols

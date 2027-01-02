@@ -2,9 +2,14 @@
 // This file contains the customization implementations of R module
 // to change behavior of libxgboost
 
+#include <R_ext/Arith.h>
+#include <R_ext/Print.h>
 #include <xgboost/logging.h>
+
 #include "../../src/common/random.h"
-#include "./xgboost_R.h"
+
+// Include Rmath.h last because its beta macro conflicts with std::beta.
+#include <Rmath.h>
 
 // redirect the messages to R's console.
 namespace dmlc {
