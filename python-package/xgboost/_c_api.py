@@ -3,6 +3,7 @@
 import ctypes
 import json
 import os
+import platform
 import sys
 import warnings
 from typing import Any, Callable, List, Tuple, Union, cast, overload
@@ -146,17 +147,18 @@ def _load_lib() -> ctypes.CDLL:
             os.environ["PATH"] = os.pathsep.join(path_backup)
     if not lib_success:
         libname = os.path.basename(lib_paths[0])
+        python_bits = ctypes.sizeof(ctypes.c_void_p) * 8
         openmp_hint = ""
         if sys.platform != "darwin":
             openmp_hint = """
+Possible cause:
   * OpenMP runtime is not installed
     - vcomp140.dll or libgomp-1.dll for Windows
-    - libgomp.so for Linux and other UNIX-like OSes
-"""
+    - libgomp.so for Linux and other UNIX-like OSes"""
         raise XGBoostError(f"""
 XGBoost Library ({libname}) could not be loaded.
-Likely causes:{openmp_hint}
-  * You are running 32-bit Python on a 64-bit OS
+Python interpreter: {python_bits}-bit
+Machine: {platform.machine() or "unknown"}{openmp_hint}
 
 Error message(s): {os_error_list}
 """)

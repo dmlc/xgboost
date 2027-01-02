@@ -1,6 +1,11 @@
 import json
 import math
+import platform
+import struct
+import subprocess
+import sys
 from pathlib import Path
+from textwrap import dedent
 
 import numpy as np
 import pytest
@@ -372,6 +377,33 @@ class TestBasicPathLike:
         """An invalid model_file path should raise XGBoostError."""
         with pytest.raises(xgb.core.XGBoostError):
             xgb.Booster(model_file=Path("invalidpath"))
+
+
+def test_native_library_load_error() -> None:
+    script = dedent("""\
+        import ctypes
+        from pathlib import Path
+        from unittest.mock import patch
+
+        load_library = ctypes.cdll.LoadLibrary
+
+        def fail_xgboost_load(name):
+            if "xgboost" in Path(name).name:
+                raise OSError("native loader test failure")
+            return load_library(name)
+
+        with patch.object(ctypes.cdll, "LoadLibrary", side_effect=fail_xgboost_load):
+            import xgboost
+        """)
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, check=False
+    )
+    assert result.returncode != 0
+    assert "XGBoost Library (" in result.stderr
+    assert "native loader test failure" in result.stderr
+    assert "You are running 32-bit Python" not in result.stderr
+    assert f"Python interpreter: {struct.calcsize('P') * 8}-bit" in result.stderr
+    assert f"Machine: {platform.machine() or 'unknown'}" in result.stderr
 
 
 def test_parse_ver() -> None:
