@@ -86,9 +86,9 @@ def run_cat_container(device: Device) -> None:
                 categories[i],
             )
 
-        # Test with missing values.
+        # Only the null is missing, even when the sentinel matches the largest code.
         df = Df({"c": ["猫", None, "café", "café"]}, dtype="category")
-        Xy = DMatrixT(df, enable_categorical=True)
+        Xy = DMatrixT(df, missing=1.0, enable_categorical=True)
 
         cats = Xy.get_categories(export_to_arrow=True).to_arrow()
         assert cats is not None
@@ -292,7 +292,8 @@ def run_cat_container_iter(device: Device) -> None:
 
     it = IteratorForTest(X, y, None, cache="cache", on_host=device == "cuda")
 
-    Xy = ExtMemQuantileDMatrix(it, enable_categorical=True)
+    Xy = ExtMemQuantileDMatrix(it, missing=0.0, enable_categorical=True)
+    assert Xy.num_nonmissing() == sum(batch.count().sum() for batch in X)
     cats = Xy.get_categories(export_to_arrow=True).to_arrow()
     assert cats is not None and len(cats) == n_features
     cats_di = dict(cats)
@@ -702,7 +703,9 @@ def run_recode_dmatrix(device: Device) -> None:
     )
     df = Df({"f0": col0, "f1": col1})
 
-    Xy_0 = DMatrix(df, enable_categorical=True)
+    # Only the numeric zero in f0 is missing. Code zero in f1 is a valid category.
+    Xy_0 = DMatrix(df, missing=0.0, enable_categorical=True)
+    assert Xy_0.num_nonmissing() == df.size - 1
     cats_0 = Xy_0.get_categories(export_to_arrow=True)
     assert Xy_0.feature_types == ["int", "c"]
 
@@ -712,7 +715,7 @@ def run_recode_dmatrix(device: Device) -> None:
         codes=[0, 0, 2, 3, 1, 2, 2, 3, 1],
     )
     df = Df({"f0": col0, "f1": col1})
-    Xy_1 = DMatrix(df, enable_categorical=True, feature_types=cats_0)
+    Xy_1 = DMatrix(df, missing=0.0, enable_categorical=True, feature_types=cats_0)
     # feature_types is still correct
     assert Xy_1.feature_names == ["f0", "f1"]
     assert Xy_1.feature_types == ["int", "c"]
@@ -865,7 +868,8 @@ def run_recode_dmatrix_predict(device: Device, *, n_features: int = 16) -> None:
     # Cover both the categorical dataframe loader and the plain array loader at
     # each width. The reordered dataframe must predict like the original encoding.
     predt_3 = booster.inplace_predict(enc)
-    predt_4 = booster.inplace_predict(reenc)
+    # Reordering changes which category has code zero. Numeric columns have no zeros.
+    predt_4 = booster.inplace_predict(reenc, missing=0.0)
     array = np.empty(shape=enc.shape)
     array[:, enc.dtypes == "category"] = col_categorical
     array[:, enc.dtypes != "category"] = col_numeric
@@ -874,7 +878,7 @@ def run_recode_dmatrix_predict(device: Device, *, n_features: int = 16) -> None:
         assert_allclose(device, predt_0, predt)
 
     for DMatrixT in (DMatrix, QuantileDMatrix):
-        Xy_1 = _make_dm(DMatrixT, Xy, reenc, y, feature_types=cats_0)
+        Xy_1 = _make_dm(DMatrixT, Xy, reenc, y, missing=0.0, feature_types=cats_0)
         Xy_2 = _make_dm(DMatrixT, Xy, reenc, y)
 
         predt_1 = booster.predict(Xy_1)

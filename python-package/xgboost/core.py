@@ -768,7 +768,8 @@ class DMatrix:  # pylint: disable=too-many-instance-attributes,too-many-public-m
             Global bias for each instance. See :doc:`/tutorials/intercept` for details.
         missing :
             Value in the input data which needs to be present as a missing value. If
-            None, defaults to np.nan.
+            None, defaults to np.nan. It's not applied to the dataframe columns with a
+            categorical type, where only the null values are missing.
         silent :
             Whether print messages during construction
         feature_names :

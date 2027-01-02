@@ -108,7 +108,7 @@ struct DeviceAdapterLoader {
         acc_{std::forward<EncAccessor>(acc)},
         n_features{n_features},
         use_shared{use_shared},
-        is_valid{missing} {
+        is_valid{data::MakeIsValid(batch_, missing)} {
     extern __shared__ float _smem[];
     this->smem = _smem;
     if (this->use_shared) {
@@ -134,9 +134,9 @@ struct DeviceAdapterLoader {
     if (use_shared) {
       return smem[threadIdx.x * n_features + fidx];
     }
-    auto value = this->batch_.GetElement(ridx * n_features + fidx).value;
-    if (is_valid(value)) {
-      return this->acc_(value, fidx);
+    auto e = this->batch_.GetElement(ridx * n_features + fidx);
+    if (is_valid(e)) {
+      return this->acc_(e);
     } else {
       return std::numeric_limits<float>::quiet_NaN();
     }

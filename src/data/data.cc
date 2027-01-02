@@ -24,12 +24,11 @@
 #include "../common/group_data.h"             // for ParallelGroupBuilder
 #include "../common/io.h"                     // for PeekableInStream
 #include "../common/linalg_op.h"              // for ElementWiseTransformHost
-#include "../common/math.h"                   // for CheckNAN
 #include "../common/numeric.h"                // for Iota, RunLengthEncode
 #include "../common/threading_utils.h"        // for ParallelFor
 #include "../common/version.h"                // for Version
 #include "../data/adapter.h"                  // for FileAdapter
-#include "../data/entry.h"                    // for COOTuple, IsValidFunctor
+#include "../data/entry.h"                    // for COOTuple, MakeIsValid
 #include "../data/extmem_quantile_dmatrix.h"  // for ExtMemQuantileDMatrix
 #include "../data/iterative_dmatrix.h"        // for IterativeDMatrix
 #include "./sparse_page_dmatrix.h"            // for SparsePageDMatrix
@@ -1139,6 +1138,7 @@ bst_idx_t SparsePage::Push(AdapterBatchT const& batch, float missing, std::int32
   builder.InitBudget(expected_rows, nthread);
   std::vector<std::vector<uint64_t>> max_columns_vector(nthread, std::vector<uint64_t>{0});
   std::atomic<bool> valid{true};
+  auto is_valid = data::MakeIsValid(batch, missing);
   // First-pass over the batch counting valid elements
   common::ParallelFor(static_cast<std::size_t>(nthread), nthread, [&](std::size_t tid) {
     std::size_t begin = tid * thread_size;
@@ -1158,7 +1158,7 @@ bst_idx_t SparsePage::Push(AdapterBatchT const& batch, float missing, std::int32
         max_columns_local =
             std::max(max_columns_local, static_cast<uint64_t>(element.column_idx + 1));
 
-        if (!common::CheckNAN(element.value) && element.value != missing) {
+        if (is_valid(element)) {
           // Adapter row index is absolute, here we want it relative to
           // current page
           builder.AddBudget(key, static_cast<int>(tid));
@@ -1174,7 +1174,6 @@ bst_idx_t SparsePage::Push(AdapterBatchT const& batch, float missing, std::int32
   builder.InitStorage();
 
   // Second pass over batch, placing elements in correct position
-  auto is_valid = data::IsValidFunctor{missing};
   common::ParallelFor(static_cast<std::size_t>(nthread), nthread, [&](std::size_t tid) {
     std::size_t begin = tid * thread_size;
     std::size_t end =

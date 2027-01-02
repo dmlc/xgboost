@@ -16,7 +16,7 @@
 #include <type_traits>  // for enable_if_t, is_same_v, is_signed_v
 
 #include "../data/adapter.h"  // for SparsePageAdapterBatch
-#include "../data/entry.h"    // for IsValidFunctor
+#include "../data/entry.h"    // for MakeIsValid
 #include "../data/gradient_index.h"
 #include "bitfield.h"  // for RBitField8
 #include "hist_util.h"
@@ -361,7 +361,7 @@ class ColumnMatrix {
       CHECK_EQ(num_nonzeros_.size(), n_features);
     }
 
-    auto is_valid = data::IsValidFunctor{missing};
+    auto is_valid = data::MakeIsValid(batch, missing);
 
     DispatchBinType(bins_type_size_, [&](auto t) {
       using ColumnBinT = decltype(t);

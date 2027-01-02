@@ -363,7 +363,7 @@ void HostSketchContainer::PushAdapterBatch(Batch const &batch, size_t base_rowid
     CHECK_EQ(h_weights.size(), batch.Size()) << "Invalid size of sample weight.";
   }
 
-  auto is_valid = data::IsValidFunctor{missing};
+  auto is_valid = data::MakeIsValid(batch, missing);
   auto weights = OptionalWeights{Span<float const>{h_weights}};
   // the nnz from info is not reliable as sketching might be the first place to go through
   // the data.
