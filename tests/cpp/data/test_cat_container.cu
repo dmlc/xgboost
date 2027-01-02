@@ -34,6 +34,11 @@ TEST(CatContainer, StrGpu) {
 TEST(CatContainer, MixedGpu) {
   auto ctx = MakeCUDACtx(0);
   auto df = TestCatContainerMixed<DfTest>(&ctx, eq_check);
+  CatContainer host{df.View(), false}, device;
+  device.Copy(&ctx, host);
+  ASSERT_EQ(device.NumCats(0), host.NumCats(0));
+  ASSERT_EQ(device.NumCats(1), host.NumCats(1));
+  ASSERT_FALSE(device.HostCanRead());
 }
 
 TEST(CatContainer, ThreadSafety) {

@@ -31,9 +31,9 @@ input classes are:
 observation.
 }
 
-In the case of data frames, if there are any categorical features, they should be of class
-\code{factor} and should have the same levels as the \code{factor} columns of the data from which the model
-was constructed. Any columns with type other than \code{factor} will be interpreted as numeric.
+Supply categorical features as factors. Models with saved factor levels allow
+reordered or omitted levels and reject new levels. For older models without saved
+levels, use the original levels in the same order. Other columns are interpreted as numeric.
 
 If there are named columns and the model was fitted to data with named columns, they will be
 matched by name by default (see \code{validate_features}).}
@@ -104,7 +104,7 @@ in the column, and reorder them in the data otherwise.
 If passing \code{FALSE}, it is assumed that the feature names and types are the same,
 and come in the same order as in the training data.
 
-Be aware that this only applies to column names and not to factor levels in categorical columns.
+Matching factor levels by name is independent of this setting.
 
 Note that this check might add some sizable latency to the predictions, so it's
 recommended to disable it for performance-sensitive applications.}

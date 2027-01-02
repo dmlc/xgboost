@@ -30,7 +30,8 @@ as such - see the documentation for parameter \code{missing} in \code{\link[=xgb
 for details on this.
 \item \code{data.frame}, with the same types as supported by 'xgb.DMatrix' and same
 conversions applied to it. See the documentation for parameter \code{data} in
-\code{\link[=xgb.DMatrix]{xgb.DMatrix()}} for details on it.
+\code{\link[=xgb.DMatrix]{xgb.DMatrix()}} for details on it. Use the same factor levels in the same order
+across all batches.
 \item CSR matrices, as class \code{dgRMatrix} from package "Matrix".
 }}
 
@@ -71,10 +72,9 @@ Note that, while categorical types are treated differently from the rest for mod
 purposes, the other types do not influence the generated model, but have effects in other
 functionalities such as feature importances.
 
-\strong{Important}: Categorical features, if specified manually through \code{feature_types}, must
-be encoded as integers with numeration starting at zero, and the same encoding needs to be
-applied when passing data to \code{\link[=predict]{predict()}}. Even if passing \code{factor} types, the encoding will
-not be saved, so make sure that \code{factor} columns passed to \code{predict} have the same \code{levels}.}
+\strong{Important}: For manually encoded categorical features, supply integer codes
+starting at zero and use the same encoding when calling \code{\link[=predict]{predict()}}. Automatic
+recoding requires factor columns.}
 
 \item{group}{Group size for all ranking group.}
 

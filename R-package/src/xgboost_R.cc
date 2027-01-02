@@ -172,32 +172,24 @@ SEXP SafeAllocInteger(size_t size, SEXP continuation_token) {
   R_xlen_t n_features = Rf_xlength(R_df);
   std::vector<xgboost::Json> array(n_features);
   CHECK_GT(n_features, 0);
-  std::size_t len = Rf_xlength(VECTOR_ELT(R_df, 0));
-
-  // The `data.frame` in R actually converts all data into numeric. The other type
-  // handlers here are not used. At the moment they are kept as a reference for when we
-  // can avoid making data copies during transformation.
   for (R_xlen_t i = 0; i < n_features; ++i) {
-    switch (TYPEOF(VECTOR_ELT(R_df, i))) {
-      case INTSXP: {
-        auto const *ptr = INTEGER(VECTOR_ELT(R_df, i));
-        array[i] = make_vec(ptr, len);
-        break;
-      }
-      case REALSXP: {
-        auto const *ptr = REAL(VECTOR_ELT(R_df, i));
-        array[i] = make_vec(ptr, len);
-        break;
-      }
-      case LGLSXP: {
-        auto const *ptr = LOGICAL(VECTOR_ELT(R_df, i));
-        array[i] = make_vec(ptr, len);
-        break;
-      }
-      default: {
-        LOG(FATAL) << "data.frame has unsupported type.";
-      }
+    SEXP col = VECTOR_ELT(R_df, i);
+    if (TYPEOF(col) == REALSXP) {
+      array[i] = make_vec(REAL(col), Rf_xlength(col));
+      continue;
     }
+
+    // .encode.df.column supplies a string dictionary and zero-based factor codes.
+    CHECK_EQ(TYPEOF(col), VECSXP);
+    CHECK_EQ(Rf_xlength(col), 3);
+    SEXP codes = VECTOR_ELT(col, 0);
+    SEXP offsets = VECTOR_ELT(col, 1);
+    SEXP values = VECTOR_ELT(col, 2);
+    xgboost::Json names{xgboost::Object{}};
+    names["offsets"] = make_vec(INTEGER(offsets), Rf_xlength(offsets));
+    names["values"] = make_vec(RAW(values), Rf_xlength(values));
+    array[i] =
+        std::vector<xgboost::Json>{std::move(names), make_vec(REAL(codes), Rf_xlength(codes))};
   }
 
   xgboost::Json jinterface{std::move(array)};

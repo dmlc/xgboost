@@ -9,6 +9,7 @@
 #include <string>   // for string
 #include <tuple>    // for tuple
 #include <utility>  // for move
+#include <variant>  // for visit
 #include <vector>   // for vector
 
 #include "../common/categorical.h"       // for AsCat
@@ -167,6 +168,8 @@ class CatContainer {
   [[nodiscard]] bool NeedRecode() const { return this->HasCategorical() && !this->is_ref_; }
 
   [[nodiscard]] std::size_t NumFeatures() const;
+  /** @brief Number of declared categories, including those absent from the data. */
+  [[nodiscard]] std::size_t NumCats(bst_feature_t fidx) const;
   /**
    * @brief The number of categories across all features.
    */
@@ -213,6 +216,11 @@ class CatContainer {
 #endif  // defined(XGBOOST_USE_CUDA)
 
  private:
+  template <typename Column>
+  static std::size_t ColumnSize(Column const& column) {
+    return std::visit([](auto const& values) { return values.size(); }, column);
+  }
+
   mutable std::mutex device_mu_;  // mutex for copying between devices.
   HostDeviceVector<std::int32_t> feature_segments_;
   bst_cat_t n_total_cats_{0};
@@ -221,6 +229,7 @@ class CatContainer {
 
   HostDeviceVector<bst_cat_t> sorted_idx_;
 #if defined(XGBOOST_USE_CUDA)
+  [[nodiscard]] std::size_t DeviceNumCats(bst_feature_t fidx) const;
   std::unique_ptr<cuda_impl::CatContainerImpl> cu_impl_;
 #endif  // defined(XGBOOST_USE_CUDA)
   bool is_ref_{false};

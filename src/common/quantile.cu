@@ -696,7 +696,7 @@ void SketchContainer::AllReduce(Context const *ctx) {
   LOG(FATAL) << "Distributed GPU quantile sketch reduction requires NCCL support.";
 }
 
-HistogramCuts SketchContainer::MakeCuts(Context const *ctx) {
+HistogramCuts SketchContainer::MakeCuts(Context const *ctx, CatContainer const *cats) {
   curt::SetDevice(ctx->Ordinal());
   HistogramCuts cuts{num_columns_};
   auto *p_cuts = &cuts;
@@ -715,7 +715,6 @@ HistogramCuts SketchContainer::MakeCuts(Context const *ctx) {
   dh::CopyDeviceSpanToVector(&h_entries, dh::ToSpan(this->entries_));
   auto const &h_feature_types = this->feature_types_.ConstHostSpan();
 
-  float max_cat{-1.f};
   WQSummaryContainer summary;
   for (bst_feature_t i = 0; i < num_columns_; ++i) {
     auto begin = h_in_columns_ptr[i];
@@ -730,10 +729,7 @@ HistogramCuts SketchContainer::MakeCuts(Context const *ctx) {
         InvalidCategory();
       }
       CheckMaxCat(feature_max, column_size);
-      max_cat = std::max(max_cat, feature_max);
-      for (std::size_t cat = 0; cat <= static_cast<std::size_t>(feature_max); ++cat) {
-        h_out_cut_values.push_back(cat);
-      }
+      p_cuts->AddCategories(i, feature_max, cats);
     } else {
       summary.Reserve(column.size());
       std::copy(column.cbegin(), column.cend(), summary.space.begin());
@@ -743,7 +739,6 @@ HistogramCuts SketchContainer::MakeCuts(Context const *ctx) {
     }
     h_out_columns_ptr[i + 1] = h_out_cut_values.size();
   }
-  p_cuts->SetCategorical(this->has_categorical_, max_cat);
   p_cuts->SetDevice(ctx->Device());
   timer_.Stop(__func__);
   return cuts;

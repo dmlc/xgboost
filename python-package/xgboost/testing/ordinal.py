@@ -339,10 +339,21 @@ def run_basic_predict(DMatrixT: Type, device: Device, tdevice: Device) -> None:
 
 def run_cat_predict(device: Device) -> None:
     """Basic tests for re-coding during prediction."""
+    import pandas as pd
+
     Df, _ = get_df_impl(device)
 
+    # The unused last category becomes the first, moving "a" beyond the largest
+    # code observed during training. Quantization must preserve it for recoding.
+    values = ["a", "b", "a", "b"]
+    original = Df({"f": pd.Categorical(values, categories=["a", "b", "c"])})
+    reordered = Df({"f": pd.Categorical(values, categories=["c", "b", "a"])})
     for dm in (DMatrix, QuantileDMatrix):
         run_basic_predict(dm, device, device)
+        ref = dm(original, label=np.array([0, 1, 0, 1]))
+        booster = train({"device": device}, ref, num_boost_round=1)
+        test = QuantileDMatrix(reordered, ref=ref)
+        assert_allclose(device, booster.predict(test), booster.predict(ref))
 
     def run_mixed(DMatrixT: Type) -> None:
         df = Df({"b": [2, 1, 3], "c": ["cdef", "abc", "def"]}, dtype="category")

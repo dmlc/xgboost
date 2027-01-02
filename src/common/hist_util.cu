@@ -315,6 +315,6 @@ HistogramCuts DeviceSketchWithHessian(Context const* ctx, DMatrix* p_fmat, bst_b
     }
   }
 
-  return sketch_container.MakeCuts(ctx);
+  return sketch_container.MakeCuts(ctx, info.Cats());
 }
 }  // namespace xgboost::common

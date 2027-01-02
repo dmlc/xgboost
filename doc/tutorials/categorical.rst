@@ -184,20 +184,21 @@ Auto-recoding (Data Consistency)
   Starting with XGBoost 3.1, the **Python** interface can perform automatic re-coding for
   new inputs.
 
-XGBoost accepts parameters to indicate which feature is considered categorical, either
-through the ``dtypes`` of a dataframe or through the ``feature_types`` parameter. However,
-except for the Python interface, XGBoost doesn't store the information about how
-categories are encoded in the first place. For instance, given an encoding schema that
-maps music genres to integer codes:
+.. versionchanged:: 3.6
+
+  The **R** interface saves factor levels and automatically recodes factors during
+  prediction.
+
+XGBoost identifies categorical features from dataframe column types or the
+``feature_types`` parameter. For manually encoded features, XGBoost only sees the codes.
+For instance, a preprocessing pipeline might map music genres to integers:
 
 .. code-block:: python
 
   {"acoustic": 0, "indie": 1, "blues": 2, "country": 3}
 
-Aside from the Python interface (R/Java/C, etc), XGBoost doesn't know this mapping from
-the input and hence cannot store it in the model. The mapping usually happens in the
-users' data engineering pipeline. To ensure the correct result from XGBoost, users need to
-keep the pipeline for transforming data consistent across training and testing data.
+If you supply these integer codes directly, use the same mapping during training and
+prediction.
 
 Starting with 3.1, the **Python** interface can remember the encoding and perform recoding
 during inference and training continuation when the input is a dataframe (`pandas`,
@@ -286,42 +287,20 @@ during training and synthesize some samples with this category as missing values
 you might consider the new category similar to an existing one based on your domain
 knowledge, and map to that category during ETL.
 
-For **R**, the auto-recoding is not yet supported as of 3.1. To provide an example:
+In **R**, use factors in a data frame to let XGBoost save the levels in the model.
+For example, the code for ``"c"`` changes when the test data omits ``"b"``:
 
 .. code-block:: R
 
-    > f0 = factor(c("a", "b", "c"))
-    > as.numeric(f0)
-    [1] 1 2 3
-    > f0
-    [1] a b c
-    Levels: a b c
+    train <- data.frame(f = factor(c("a", "b", "c")))
+    test <- data.frame(f = factor(c("a", "c")))
+    model <- xgboost::xgboost(train, c(0, 0, 1), nrounds = 2)
+    predict(model, test)
 
-In the above snippet, we have the mapping: ``a -> 1, b -> 2, c -> 3``. Assuming the above
-is the training data, and the next snippet is the test data:
-
-.. code-block:: R
-
-    > f1 = factor(c("a", "c"))
-    > as.numeric(f1)
-    [1] 1 2
-    > f1
-    [1] a c
-    Levels: a c
-
-
-Now, we have ``a -> 1, c -> 2`` because ``b`` is missing, and the R factor encodes the data
-differently, resulting in invalid test-time encoding. XGBoost cannot remember the original
-encoding for the R package. You will have to encode the data explicitly during inference:
-
-.. code-block:: R
-
-    > f1 = factor(c("a", "c"), levels = c("a", "b", "c"))
-    > f1
-    [1] a c
-    Levels: a b c
-    > as.numeric(f1)
-      [1] 1 3
+XGBoost matches factor levels by name, so the test data can omit or reorder levels.
+A new level raises an error. Only missing observations (``NA``) are missing in a factor,
+even when a code equals the ``missing`` parameter. Keep the original levels in the same
+order when continuing training or predicting with older R models that lack saved levels.
 
 
 *************
