@@ -10,10 +10,10 @@
 #include <algorithm>  // for max
 #include <cstddef>    // for size_t
 #include <cstdint>    // for int32_t
-#include <sstream>    // for ostringstream
 #include <string>     // for string
 
 #include "../common/kernel.h"   // for DispatchKernel
+#include "../common/tweedie.h"  // for TweedieMetricName
 #include "init_estimation.h"    // for CheckInitInputs, FitInterceptGlmLike
 #include "xgboost/json.h"       // for FromJson, Json, String, ToJson
 #include "xgboost/logging.h"    // for CHECK, LOG
@@ -35,9 +35,7 @@ class TweedieRegression : public FitInterceptGlmLike {
  public:
   std::set<std::string> Configure(Args const& args) override {
     auto used = UpdateAndGetUsedParameters(&param_, args);
-    std::ostringstream os;
-    os << "tweedie-nloglik@" << param_.tweedie_variance_power;
-    metric_ = os.str();
+    metric_ = common::TweedieMetricName(param_.tweedie_variance_power);
     return used;
   }
   [[nodiscard]] ObjInfo Task() const override { return ObjInfo::kRegression; }
