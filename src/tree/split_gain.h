@@ -124,6 +124,31 @@ XGBOOST_DEVICE T CalcGain(const TrainingParams &p, StatT stat) {
   return CalcGain(p, stat.GetGrad(), stat.GetHess());
 }
 
+/**
+ * @brief Combined gain of two children for one target without monotone constraints.
+ */
+template <typename TrainingParams, typename StatT>
+XGBOOST_DEVICE double CalcGainPair(TrainingParams const &p, StatT const &left, StatT const &right) {
+  if (p.max_delta_step == 0.0f && p.reg_alpha == 0.0f) {
+    // A child with a non-positive Hessian contributes zero to this target's score.
+    double lh = left.GetHess(), rh = right.GetHess();
+    double lg = lh <= 0.0 ? 0.0 : left.GetGrad();
+    double rg = rh <= 0.0 ? 0.0 : right.GetGrad();
+    double lden = lh <= 0.0 ? 1.0 : lh + p.reg_lambda;
+    double rden = rh <= 0.0 ? 1.0 : rh + p.reg_lambda;
+    // Put both child scores over a common denominator to use one FP64 division.
+    double num = common::Sqr(lg) * rden + common::Sqr(rg) * lden;
+    double den = lden * rden;
+    // Extreme inputs can overflow or underflow a product even when both scores are finite.
+    using Limits = std::numeric_limits<double>;
+    if (num >= Limits::min() && num <= Limits::max() && den >= Limits::min() &&
+        den <= Limits::max()) {
+      return num / den;
+    }
+  }
+  return CalcGain(p, left) + CalcGain(p, right);
+}
+
 // Used in GPU code where GradientPair is used for gradient sum, not GradStats.
 template <typename TrainingParams, typename GpairT>
 XGBOOST_DEVICE float CalcWeight(const TrainingParams &p, GpairT sum_grad) {
