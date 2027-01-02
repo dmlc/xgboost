@@ -605,7 +605,7 @@ def cv(
     )
 
     booster = _PackedBooster(cvfolds)
-    callbacks_container.before_training(booster)
+    booster = callbacks_container.before_training(booster)
 
     for i in range(num_boost_round):
         if callbacks_container.before_iteration(booster, i, dtrain, None):
