@@ -51,6 +51,11 @@ def run_dmatrix_ctor(is_feature_cols: bool, is_qdm: bool, on_gpu: bool) -> None:
         w -= w.min()
 
         valid = rng.binomial(n=1, p=0.5, size=16).astype(np.bool_)
+        # Include a training-only batch and a validation-only batch.
+        if i == 0:
+            valid[:] = False
+        elif i == 1:
+            valid[:] = True
 
         df = pd.DataFrame(
             {alias.label: y, alias.margin: m, alias.weight: w, alias.valid: valid}
