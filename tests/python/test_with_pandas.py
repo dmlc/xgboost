@@ -454,6 +454,22 @@ class TestPandas:
                 np.testing.assert_allclose(m_orig.get_label(), m_etype.get_label())
                 np.testing.assert_allclose(m_etype.get_label(), y.values)
 
+    def test_mixed_numpy_type(self) -> None:
+        df = pd.DataFrame(
+            {
+                "f0": np.array([0.5, np.nan], dtype=np.float32),
+                "i0": np.array([1, 2], dtype=np.int64),
+                "b0": np.array([True, False]),
+                "f1": np.array([3.5, 4.5], dtype=np.float32),
+            }
+        )
+        m = xgb.DMatrix(df)
+        assert m.feature_types == ["float", "int", "i", "float"]
+        assert m.num_nonmissing() == df.size - 1
+        np.testing.assert_array_equal(
+            m.get_data().toarray(), [[0.5, 1, 1, 3.5], [0, 2, 0, 4.5]]
+        )
+
     @pytest.mark.parametrize("DMatrixT", [xgb.DMatrix, xgb.QuantileDMatrix])
     def test_mixed_type(self, DMatrixT: Type[xgb.DMatrix]) -> None:
         f0 = np.arange(0, 4)
