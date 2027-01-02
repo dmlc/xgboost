@@ -7,6 +7,8 @@ import sys
 import warnings
 from typing import Any, Callable, List, Tuple, Union, cast, overload
 
+import numpy as np
+
 from ._typing import CStrPptr, c_bst_ulong
 from .compat import py_str
 from .libpath import find_lib_path
@@ -48,9 +50,18 @@ def from_cstr_to_pystr(data: CStrPptr, length: c_bst_ulong) -> List[str]:
     return res
 
 
+def _np_scalar_to_py(value: Any) -> Union[int, float]:
+    """Convert the NumPy scalars that the JSON encoder doesn't support."""
+    if isinstance(value, np.integer):
+        return int(value)
+    if isinstance(value, np.floating):
+        return float(value)
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+
 def make_jcargs(**kwargs: Any) -> bytes:
     """Make JSON-based arguments for C functions."""
-    return from_pystr_to_cstr(json.dumps(kwargs))
+    return from_pystr_to_cstr(json.dumps(kwargs, default=_np_scalar_to_py))
 
 
 def _log_callback(msg: bytes) -> None:

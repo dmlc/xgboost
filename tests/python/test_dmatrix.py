@@ -452,6 +452,26 @@ class TestDMatrix:
             m1 = xgb.DMatrix(x)
             assert predictor_equal(m0, m1)
 
+    @pytest.mark.parametrize("dtype", [np.float32, np.int64])
+    @pytest.mark.skipif(**tm.no_pandas())
+    def test_numpy_scalar_missing(self, dtype: type) -> None:
+        import pandas as pd
+
+        X = np.array([[1.0, -1.0], [2.0, 3.0], [-1.0, 4.0]])
+        y = np.arange(3)
+        missing = dtype(-1)
+
+        for data in (X, pd.DataFrame(X), csr_matrix(X)):
+            for DMatrixT in (xgb.DMatrix, xgb.QuantileDMatrix):
+                Xy = DMatrixT(data, y, missing=missing)
+                assert Xy.num_nonmissing() == 4
+
+        booster = xgb.train({}, Xy, num_boost_round=2)
+        np.testing.assert_array_equal(
+            booster.inplace_predict(X, missing=missing),
+            booster.inplace_predict(X, missing=-1),
+        )
+
 
 class TestDMatrixColumnSplitRemoved:
     def test_numpy(self) -> None:
