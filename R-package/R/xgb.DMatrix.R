@@ -16,6 +16,8 @@
 #' Supported input types are as follows:
 #' - `matrix` objects, with types `numeric`, `integer`, or `logical`.
 #' - `data.frame` objects, with columns of types `numeric`, `integer`, `logical`, or `factor`
+#' - Apache Arrow `Table` and `RecordBatch` objects from the `arrow` package. These are
+#'   materialized as a data frame in memory, with the same column type restrictions as above.
 #'
 #' Note that xgboost uses base-0 encoding for categorical types, hence `factor` types (which use base-1
 #' encoding') will be converted inside the function call. Be aware that the encoding used for `factor`
@@ -137,6 +139,9 @@ xgb.DMatrix <- function(
     )
   }
   nthread <- as.integer(NVL(nthread, -1L))
+  if (inherits(data, "ArrowTabular")) {
+    data <- as.data.frame(data)
+  }
   if (typeof(data) == "character") {
     if (length(data) > 1) {
       stop(
@@ -331,6 +336,9 @@ xgb.QuantileDMatrix <- function(
     stop("'ref' must be an xgb.DMatrix object.")
   }
 
+  if (inherits(data, "ArrowTabular")) {
+    data <- as.data.frame(data)
+  }
   # Note: when passing an integer matrix, it won't get casted to numeric.
   # Since 'int' values as understood by languages like C cannot have missing values,
   # R represents missingness there by assigning them a value equal to the minimum
