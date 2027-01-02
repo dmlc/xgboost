@@ -27,10 +27,19 @@ runners:
     family: ["g4dn.xlarge"]
     image: linux-amd64
     spot: "false"
+    prerun: |
+      # Older AMIs can still pull normally until the archive AMI is rolled out.
+      if [ -x /usr/local/sbin/restore-xgb-ci-gpu-image ]; then
+        /usr/local/sbin/restore-xgb-ci-gpu-image
+      fi
   linux-amd64-mgpu:
     family: ["g4dn.12xlarge"]
     image: linux-amd64
     spot: "false"
+    prerun: |
+      if [ -x /usr/local/sbin/restore-xgb-ci-gpu-image ]; then
+        /usr/local/sbin/restore-xgb-ci-gpu-image
+      fi
   linux-arm64-cpu:
     cpu: 16
     family: ["c6g", "c7g"]
