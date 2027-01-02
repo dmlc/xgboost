@@ -1,40 +1,40 @@
 /**
- * Copyright 2014-2024, XGBoost Contributors
+ * Copyright 2014-2027, XGBoost Contributors
  */
-#include <dmlc/common.h>
-#include <dmlc/omp.h>
-#include <xgboost/c_api.h>
-#include <xgboost/context.h>
-#include <xgboost/data.h>
-#include <xgboost/logging.h>
+#include <dmlc/base.h>            // for BeginPtr
+#include <xgboost/c_api.h>        // for XGB_DLL, BoosterHandle, DMatrixHandle, bst_ulong
+#include <xgboost/context.h>      // for DeviceOrd
+#include <xgboost/json.h>         // for Integer, Json, Object
+#include <xgboost/linalg.h>       // for ArrayInterface, ArrayInterfaceStr, MakeVec, MatrixView
+#include <xgboost/logging.h>      // for CHECK, CHECK_EQ, CHECK_GT, LOG
+#include <xgboost/span.h>         // for Span
+#include <xgboost/string_view.h>  // for StringView
 
-#include <algorithm>
-#include <cmath>
-#include <cstdint>
-#include <cstdio>
-#include <cstring>
-#include <limits>
-#include <memory>
-#include <sstream>
-#include <string>
-#include <type_traits>
-#include <utility>
-#include <vector>
+#include <algorithm>    // for copy, copy_n, max, transform
+#include <cstddef>      // for size_t
+#include <cstdint>      // for int32_t
+#include <cstring>      // for memcpy, strcmp, strncpy
+#include <exception>    // for exception
+#include <limits>       // for numeric_limits
+#include <memory>       // for unique_ptr
+#include <sstream>      // for stringstream
+#include <string>       // for string
+#include <type_traits>  // for is_floating_point_v, is_integral_v, is_same_v, remove_pointer_t
+#include <utility>      // for move
+#include <vector>       // for vector
 
-#include "../../src/c_api/c_api_error.h"
-#include "../../src/c_api/c_api_utils.h"  // MakeSparseFromPtr
-#include "../../src/common/threading_utils.h"
-#include "../../src/data/array_interface.h"  // for ArrayInterface
+#include "../../src/c_api/c_api_utils.h"     // for MakeSparseFromPtr
+#include "../../src/data/array_interface.h"  // for ArrayInterface, DispatchDType
 
 #ifndef R_NO_REMAP
 #define R_NO_REMAP
 #endif
 // Rinternals.h must precede the ALTREP declarations.
 // clang-format off
-#include <R.h>
-#include <Rinternals.h>
-#include <R_ext/Altrep.h>
-#include <R_ext/Rdynload.h>
+#include <R.h>               // for ISNAN, R_NaInt, Rprintf
+#include <Rinternals.h>      // for SEXP, Rf_allocVector, Rf_protect, Rf_unprotect
+#include <R_ext/Altrep.h>    // for R_altrep_class_t, R_make_altlist_class, R_new_altrep
+#include <R_ext/Rdynload.h>  // for DL_FUNC, DllInfo, R_CallMethodDef, R_registerRoutines
 // clang-format on
 
 #ifdef _MSC_VER

@@ -1,6 +1,7 @@
-// Copyright (c) 2015 by Contributors
-// This file contains the customization implementations of R module
-// to change behavior of libxgboost
+/**
+ * Copyright 2015-2027, XGBoost Contributors
+ * @brief R-specific logging and math functions for libxgboost.
+ */
 
 #include <R_ext/Arith.h>      // for ISNAN
 #include <R_ext/Print.h>      // for REprintf, Rprintf
