@@ -728,6 +728,22 @@ def test_dask_classifier_objective(
     np.testing.assert_array_equal(proba.argmax(axis=1), expected)
 
 
+def test_dask_load_two_class_softprob(client: "Client") -> None:
+    X, y = make_classification(n_samples=64, random_state=1994)
+    booster = xgb.train(
+        {"objective": "multi:softprob", "num_class": 2},
+        xgb.DMatrix(X, label=y),
+        num_boost_round=4,
+    )
+    clf = dxgb.DaskXGBClassifier()
+    clf.client = client
+    clf.load_model(booster.save_raw())
+    dX = da.from_array(X, chunks=(16, X.shape[1]))
+
+    expected = booster.inplace_predict(X).argmax(axis=1)
+    np.testing.assert_array_equal(clf.predict(dX).compute(), expected)
+
+
 def test_dask_classifier_logitraw_proba(client: "Client") -> None:
     X, y = make_classification(n_samples=256, random_state=1994)
     dX, dy = da.from_array(X, chunks=64), da.from_array(y, chunks=64)

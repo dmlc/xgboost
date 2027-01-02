@@ -1865,7 +1865,7 @@ class DaskXGBClassifier(XGBClassifierMixIn, DaskScikitLearnBase):
         else:
             assert len(pred_probs.shape) == 2
             assert isinstance(pred_probs, da.Array)
-            if self.n_classes_ != 2:
+            if self.n_classes_ != 2 or self.objective == "multi:softprob":
                 # When using da.argmax directly, dask will construct a numpy based
                 # return array, which runs into error when computing GPU predictions.
 
