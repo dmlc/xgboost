@@ -198,7 +198,7 @@ XGBOOST_DEVICE bool inline CheckNAN(double x) {
 XGBOOST_DEVICE inline double LogGamma(double v) {
 #if defined(__CUDA_ARCH__)
   return cuda::std::lgamma(v);
-#elif defined(xgboost_IS_WIN)
+#elif defined(xgboost_IS_WIN) || defined(__APPLE__)
   return std::lgamma(v);
 #else
   int sign;
