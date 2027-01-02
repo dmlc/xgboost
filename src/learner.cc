@@ -1099,6 +1099,14 @@ class LearnerImpl : public LearnerIO {
     CHECK_EQ(this->model_state_.OutputLength(), in_gpair->Grad()->Shape(1))
         << "The number of columns in gradient should be equal to the number of "
            "targets/classes in the model.";
+    // Custom objectives supply arbitrary per-iteration Hessians regardless of the
+    // configured objective's const_hess flag.
+    struct RestoreConstHess {
+      bool* field;
+      bool prev;
+      ~RestoreConstHess() { *field = prev; }
+    } restore{&this->model_state_.task.const_hess, this->model_state_.task.const_hess};
+    this->model_state_.task.const_hess = false;
     this->gbm_->DoBoost(train, in_gpair, obj_.get());
     this->monitor_.Stop(__func__);
   }
