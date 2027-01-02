@@ -344,23 +344,29 @@ test_that("early stopping works with titanic", {
 
 test_that("early stopping xgb.cv works", {
   set.seed(11)
-  expect_output(
-    {
-      cv <- xgb.cv(
-        c(params, list(learning_rate = 0.3)),
-        dtrain,
-        nfold = 5,
-        nrounds = 20,
-        early_stopping_rounds = 3,
-        maximize = FALSE
-      )
-    },
-    "Stopping. Best iteration"
-  )
+  output <- capture.output({
+    cv <- xgb.cv(
+      c(params, list(learning_rate = 0.3)),
+      dtrain,
+      nfold = 5,
+      nrounds = 20,
+      early_stopping_rounds = 3,
+      maximize = FALSE
+    )
+  })
   expect_false(is.null(cv$early_stop$best_iteration))
   expect_lt(cv$early_stop$best_iteration, 19)
   # the best error is min error:
   expect_true(cv$evaluation_log[, test_error_mean[cv$early_stop$best_iteration] == min(test_error_mean)])
+  best_row <- cv$evaluation_log[cv$early_stop$best_iteration]
+  expect_equal(
+    output[match("Stopping. Best iteration:", output) + 1L],
+    sprintf(
+      "[%d]\ttrain-error:%f\u00b1%f\ttest-error:%f\u00b1%f",
+      best_row$iter, best_row$train_error_mean, best_row$train_error_std,
+      best_row$test_error_mean, best_row$test_error_std
+    )
+  )
 })
 
 test_that("prediction in xgb.cv works", {

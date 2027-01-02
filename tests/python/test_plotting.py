@@ -26,7 +26,7 @@ class TestPlotting:
         ax = xgb.plot_tree(booster, tree_idx=0, with_stats=with_stats)
         assert isinstance(ax, Axes)
 
-    def test_plotting(self):
+    def test_plotting(self) -> None:
         m, _ = tm.load_agaricus(__file__)
         booster = xgb.train(
             {"max_depth": 2, "eta": 1, "objective": "binary:logistic"},
@@ -89,7 +89,7 @@ class TestPlotting:
         )
         self._check_tree_plot(booster, with_stats=True)
 
-    def test_importance_plot_lim(self):
+    def test_importance_plot_lim(self) -> None:
         np.random.seed(1)
         dm = xgb.DMatrix(np.random.randn(100, 100), label=[0, 1] * 50)
         bst = xgb.train({}, dm)

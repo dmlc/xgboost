@@ -464,6 +464,10 @@ test_that("xgb.cv works with stratified folds", {
   )
   # Stratified folds should result in a different evaluation logs
   expect_true(all(cv$evaluation_log[, test_logloss_mean] != cv2$evaluation_log[, test_logloss_mean]))
+  for (label in unique(train$label)) {
+    counts <- vapply(cv2$folds, function(idx) sum(train$label[idx] == label), integer(1))
+    expect_lte(diff(range(counts)), 1L)
+  }
 })
 
 test_that("train and predict with non-strict classes", {
@@ -1073,6 +1077,14 @@ test_that("xgb.cv works for AFT", {
   )
 })
 
+test_that("xgb.cv errors when there are fewer rows than folds", {
+  dtrain <- xgb.DMatrix(matrix(c(1, 2, 3, 4, 5, 6), nrow = 3), label = c(0, 1, 0), nthread = n_threads)
+  expect_error(
+    xgb.cv(params = xgb.params(nthread = n_threads), data = dtrain, nrounds = 1L, nfold = 5L),
+    "fewer rows than folds"
+  )
+})
+
 test_that("xgb.cv works for ranking", {
   data(iris)
   x <- iris[, -(4:5)]
@@ -1203,25 +1215,47 @@ test_that("xgb.train works with nrounds=0 (serialization, continuation, callback
 
   # --- Case 3: Callback Robustness ---
   # Verify early stopping and evals work with nrounds=0
+  params <- list(objective = "binary:logistic", seed = 456, nthread = 1)
   bst_cb <- xgb.train(
-    params = list(objective = "binary:logistic", seed = 456, nthread = 1),
+    params = params,
     data = dtrain,
     nrounds = 0,
     evals = watchlist,
     early_stopping_rounds = 3,
     verbose = 0
   )
+  expect_null(attr(bst_cb, "early_stop"))
+  expect_null(xgb.attr(bst_cb, "best_iteration"))
+  expect_null(xgb.attr(bst_cb, "best_score"))
 
   # Verify that continuation works
-  bst_cb_cont <- xgb.train(
-    params = list(objective = "binary:logistic", seed = 456, nthread = 1),
+  new_early_stop <- function() {
+    xgb.cb.early.stop(stopping_rounds = 3, verbose = FALSE, save_best = TRUE)
+  }
+  expect_no_warning(
+    bst_cb_cont <- xgb.train(
+      params = params,
+      data = dtrain,
+      nrounds = 5,
+      evals = watchlist,
+      callbacks = list(new_early_stop()),
+      xgb_model = bst_cb,
+      verbose = 0
+    )
+  )
+  expect_false(is.null(attr(bst_cb_cont, "early_stop")))
+
+  # Continuing for zero rounds should preserve the previous early stopping result.
+  bst_unchanged <- xgb.train(
+    params = params,
     data = dtrain,
-    nrounds = 5,
+    nrounds = 0,
     evals = watchlist,
-    early_stopping_rounds = 3,
-    xgb_model = bst_cb,
+    callbacks = list(new_early_stop()),
+    xgb_model = bst_cb_cont,
     verbose = 0
   )
+  expect_identical(attr(bst_unchanged, "early_stop"), attr(bst_cb_cont, "early_stop"))
 
   # Handle NULL niter for continued model with early stopping
   iter_cb <- bst_cb_cont$niter

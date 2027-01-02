@@ -2,57 +2,24 @@
  * Copyright 2022-2026, XGBoost Contributors
  */
 
-#include <thrust/reduce.h>  // for reduce_by_key
+#include <thrust/iterator/discard_iterator.h>  // for make_discard_iterator
+#include <thrust/reduce.h>                     // for reduce_by_key
 
-#include <cstddef>              // size_t
-#include <cuda/std/functional>  // for plus
+#include <cstddef>                       // size_t
+#include <cub/device/device_reduce.cuh>  // for DeviceReduce
+#include <cuda/std/functional>           // for plus
+#include <functional>                    // for equal_to
 
 #include "../collective/aggregator.h"  // for GlobalSum
 #include "cuda_compat.cuh"             // for CUDA compatibility
 #include "cuda_context.cuh"            // CUDAContext
-#include "device_helpers.cuh"          // dh::MakeTransformIterator, tcbegin, tcend
-#include "optional_weight.h"           // common::OptionalWeights
-#include "stats.cuh"          // common::SegmentedQuantile, common::SegmentedWeightedQuantile
+#include "device_helpers.cuh"          // dh::MakeTransformIterator, Reduce
+#include "stats.h"
 #include "xgboost/base.h"     // for XGBOOST_DEVICE
 #include "xgboost/context.h"  // for Context
-#include "xgboost/host_device_vector.h"  // for HostDeviceVector
-#include "xgboost/linalg.h"              // for TensorView, UnravelIndex, Apply
+#include "xgboost/linalg.h"   // for MatrixView, VectorView
 
 namespace xgboost::common::cuda_impl {
-void Median(Context const* ctx, linalg::TensorView<float const, 2> t,
-            common::OptionalWeights weights, linalg::Tensor<float, 1>* out) {
-  CHECK_GE(t.Shape(1), 1);
-  auto n_rows = t.Shape(0);
-  auto n_columns = t.Shape(1);
-  HostDeviceVector<std::size_t> segments(n_columns + 1, 0);
-  segments.SetDevice(ctx->Device());
-  auto d_segments = segments.DeviceSpan();
-  dh::LaunchN(d_segments.size(), ctx->CUDACtx()->Stream(),
-              [=] XGBOOST_DEVICE(std::size_t i) { d_segments[i] = n_rows * i; });
-  auto val_it = dh::MakeTransformIterator<float>(dh::make_counting_iterator(0ul),
-                                                 [=] XGBOOST_DEVICE(std::size_t i) {
-                                                   auto cidx = i / n_rows;
-                                                   auto ridx = i % n_rows;
-                                                   return t(ridx, cidx);
-                                                 });
-
-  out->SetDevice(ctx->Device());
-  out->Reshape(n_columns);
-  if (weights.Empty()) {
-    common::SegmentedQuantile(ctx, 0.5, dh::tcbegin(d_segments), dh::tcend(d_segments), val_it,
-                              val_it + t.Size(), out->Data());
-  } else {
-    auto w_it = dh::MakeTransformIterator<float>(dh::make_counting_iterator(0ul),
-                                                 [=] XGBOOST_DEVICE(std::size_t i) {
-                                                   auto ridx = i % n_rows;
-                                                   return weights[ridx];
-                                                 });
-    common::SegmentedWeightedQuantile(ctx, 0.5, dh::tcbegin(d_segments), dh::tcend(d_segments),
-                                      val_it, val_it + t.Size(), w_it, w_it + t.Size(),
-                                      out->Data());
-  }
-}
-
 void Mean(Context const* ctx, linalg::VectorView<float const> v, linalg::VectorView<float> out) {
   float n = v.Size();
   auto it = dh::MakeTransformIterator<float>(

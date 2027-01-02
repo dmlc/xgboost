@@ -1,4 +1,6 @@
 #!/usr/bin/python
+from typing import Any, Dict, Tuple
+
 import numpy as np
 
 import xgboost as xgb
@@ -24,7 +26,9 @@ print("running cross validation, with preprocessing function")
 # used to return the preprocessed training, test data, and parameter
 # we can use this to do weight rescale, etc.
 # as a example, we try to set scale_pos_weight
-def fpreproc(dtrain, dtest, param):
+def fpreproc(
+    dtrain: xgb.DMatrix, dtest: xgb.DMatrix, param: Dict[str, Any]
+) -> Tuple[xgb.DMatrix, xgb.DMatrix, Dict[str, Any]]:
     label = dtrain.get_label()
     ratio = float(np.sum(label == 0)) / np.sum(label == 1)
     param["scale_pos_weight"] = ratio

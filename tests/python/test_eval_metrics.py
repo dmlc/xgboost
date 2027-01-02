@@ -98,16 +98,20 @@ class TestEvalMetrics:
 
     xgb_params_04 = {"nthread": 1, "eval_metric": ["error", "rmse"]}
 
-    def evalerror_01(self, preds, dtrain):
+    def evalerror_01(self, preds: np.ndarray, dtrain: xgb.DMatrix) -> Tuple[str, float]:
         labels = dtrain.get_label()
         return "custom_error", float(sum(labels != (preds > 0.0))) / len(labels)
 
-    def evalerror_02(self, preds, dtrain):
+    def evalerror_02(
+        self, preds: np.ndarray, dtrain: xgb.DMatrix
+    ) -> List[Tuple[str, float]]:
         labels = dtrain.get_label()
         return [("custom_error", float(sum(labels != (preds > 0.0))) / len(labels))]
 
     @pytest.mark.skipif(**tm.no_sklearn())
-    def evalerror_03(self, preds, dtrain):
+    def evalerror_03(
+        self, preds: np.ndarray, dtrain: xgb.DMatrix
+    ) -> List[Tuple[str, float]]:
         from sklearn.metrics import mean_squared_error
 
         labels = dtrain.get_label()
@@ -117,7 +121,9 @@ class TestEvalMetrics:
         ]
 
     @pytest.mark.skipif(**tm.no_sklearn())
-    def evalerror_04(self, preds, dtrain):
+    def evalerror_04(
+        self, preds: np.ndarray, dtrain: xgb.DMatrix
+    ) -> List[Tuple[str, float]]:
         from sklearn.metrics import mean_squared_error
 
         labels = dtrain.get_label()
@@ -127,7 +133,7 @@ class TestEvalMetrics:
         ]
 
     @pytest.mark.skipif(**tm.no_sklearn())
-    def test_eval_metrics(self):
+    def test_eval_metrics(self) -> None:
         try:
             from sklearn.model_selection import train_test_split
         except ImportError:
@@ -246,7 +252,7 @@ class TestEvalMetrics:
                     assert list(cv_result[f"{dataset}-{name}-mean"]) == target
 
     @pytest.mark.skipif(**tm.no_sklearn())
-    def test_gamma_deviance(self):
+    def test_gamma_deviance(self) -> None:
         from sklearn.metrics import mean_gamma_deviance
 
         rng = np.random.RandomState(1994)
@@ -283,6 +289,7 @@ class TestEvalMetrics:
             (n_samples, n_features)
         )
 
+        beta: Union[int, np.ndarray]
         alpha, loc, beta = 5.0, 11.1, 22
         y = stats.gamma.rvs(
             alpha, loc=loc, scale=beta, size=n_samples, random_state=rng

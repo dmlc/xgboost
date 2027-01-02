@@ -7,7 +7,6 @@
 #include <set>     // for set
 #include <vector>  // for vector
 
-#include "../../../src/common/compressed_iterator.h"
 #include "../../../src/data/ellpack_page.cuh"
 #include "../../../src/data/ellpack_page.h"
 #include "../../../src/data/sparse_page_dmatrix.h"

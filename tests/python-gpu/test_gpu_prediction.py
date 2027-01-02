@@ -10,6 +10,7 @@ from hypothesis.extra.pandas import column, data_frames, range_indexes
 import xgboost as xgb
 from xgboost import testing as tm
 from xgboost.compat import import_cupy
+from xgboost.testing.params import shap_parameter_strategy
 from xgboost.testing.predict import (
     predict_shape_cases,
     run_base_margin_vs_base_score,
@@ -22,14 +23,6 @@ sys.path.append("tests/python")
 from test_predict import run_threaded_predict  # noqa
 
 rng = np.random.RandomState(1994)
-
-shap_parameter_strategy = strategies.fixed_dictionaries(
-    {
-        "max_depth": strategies.integers(1, 11),
-        "max_leaves": strategies.integers(0, 256),
-        "num_parallel_tree": strategies.sampled_from([1, 10]),
-    }
-).filter(lambda x: x["max_depth"] > 0 or x["max_leaves"] > 0)
 
 predict_parameter_strategy = strategies.fixed_dictionaries(
     {
@@ -349,15 +342,11 @@ class TestGPUPredict:
     @settings(deadline=None, max_examples=20, print_blob=True)
     @pytest.mark.timeout(120)
     def test_shap(self, num_rounds: int, dataset: tm.TestDataset, param: dict) -> None:
-        if dataset.name.endswith("-l1"):  # not supported by the exact tree method
-            return
         param.update({"tree_method": "hist", "device": "gpu:0"})
         param = dataset.set_params(param)
         dmat = dataset.get_dmat()
         bst = xgb.train(param, dmat, num_rounds)
-        test_dmat = xgb.DMatrix(
-            dataset.X, dataset.y, weight=dataset.w, base_margin=dataset.margin
-        )
+        test_dmat = dataset.get_dmat()
         bst.set_param({"device": "gpu:0"})
         shap = bst.predict(test_dmat, pred_contribs=True)
         margin = bst.predict(test_dmat, output_margin=True)
@@ -378,16 +367,12 @@ class TestGPUPredict:
     def test_shap_interactions(
         self, num_rounds: int, dataset: tm.TestDataset, param: dict
     ) -> None:
-        if dataset.name.endswith("-l1"):  # not supported by the exact tree method
-            return
         param.update({"tree_method": "hist", "device": "cuda:0"})
         param = dataset.set_params(param)
         dmat = dataset.get_dmat()
         bst = xgb.train(param, dmat, num_rounds)
 
-        test_dmat = xgb.DMatrix(
-            dataset.X, dataset.y, weight=dataset.w, base_margin=dataset.margin
-        )
+        test_dmat = dataset.get_dmat()
         bst.set_param({"device": "cuda:0"})
         shap = bst.predict(test_dmat, pred_interactions=True)
         margin = bst.predict(test_dmat, output_margin=True)
@@ -472,20 +457,12 @@ class TestGPUPredict:
     def test_predict_leaf_gbtree(
         self, param: dict, dataset: tm.TestDataset, DMatrixT: Type[xgb.DMatrix]
     ) -> None:
-        # Unsupported for random forest
-        if param.get("num_parallel_tree", 1) > 1 and dataset.name.endswith("-l1"):
-            return
-
         param.update({"booster": "gbtree", "tree_method": "hist", "device": "cuda:0"})
         self.run_predict_leaf_booster(param, 10, dataset, DMatrixT)
 
     @given(predict_parameter_strategy, tm.make_dataset_strategy())
     @settings(deadline=None, max_examples=20, print_blob=True)
     def test_predict_leaf_dart(self, param: dict, dataset: tm.TestDataset) -> None:
-        # Unsupported for random forest
-        if param.get("num_parallel_tree", 1) > 1 and dataset.name.endswith("-l1"):
-            return
-
         param.update({"booster": "dart", "tree_method": "hist", "device": "cuda:0"})
         self.run_predict_leaf_booster(param, 10, dataset, xgb.DMatrix)
 

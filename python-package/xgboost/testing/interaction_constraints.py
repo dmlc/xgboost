@@ -5,7 +5,8 @@ from typing import Optional, Sequence, Union
 import numpy as np
 
 from .._typing import FeatureNames
-from ..core import DMatrix
+from ..callback import TrainingCallback
+from ..core import Booster, DMatrix
 from ..training import train
 from .utils import Device
 
@@ -77,6 +78,46 @@ def run_interaction_constraints(  # pylint: disable=too-many-locals
     assert np.all(np.abs(diff1 - diff1[0]) < 1e-4)
     diff2 = preds[2] - preds[1]
     assert np.all(np.abs(diff2 - diff2[0]) < 1e-4)
+
+
+def run_reconfigure_interaction_constraints(tree_method: str, device: Device) -> None:
+    """Change the constraints with ``set_param`` between boosting rounds.
+
+    The groups from the new constraints must replace the old ones. Shared between the
+    CPU and the GPU tests.
+
+    """
+
+    class Tighten(TrainingCallback):
+        """Replace ``[[0, 1]]`` by ``[[0], [1]]`` after the first iteration."""
+
+        def after_iteration(
+            self, model: Booster, epoch: int, evals_log: TrainingCallback.EvalsLog
+        ) -> bool:
+            if epoch == 0:
+                model.set_param({"interaction_constraints": "[[0], [1]]"})
+            return False
+
+    X = np.array([[0, 0], [0, 1], [1, 0], [1, 1]], dtype=np.float32)
+    y = np.array([0, 1, 3, 4], dtype=np.float32)
+    Xy = DMatrix(X, label=y, nthread=1)
+    params = {
+        "tree_method": tree_method,
+        "device": device,
+        "interaction_constraints": "[[0, 1]]",
+        "max_depth": 2,
+        "learning_rate": 0.5,
+        "reg_lambda": 0.0,
+        "base_score": 0.0,
+        "nthread": 1,
+    }
+    booster = train(params, Xy, num_boost_round=2, callbacks=[Tighten()])
+    np.testing.assert_allclose(booster.predict(Xy, iteration_range=(0, 1)), y / 2)
+    # The second tree can only split on f0, so its leaves average y/2 within each f0
+    # group and apply the learning rate again.
+    np.testing.assert_allclose(
+        booster.predict(Xy, iteration_range=(1, 2)), [0.125, 0.125, 0.875, 0.875]
+    )
 
 
 def training_accuracy(tree_method: str, dpath: str, device: Device) -> None:
