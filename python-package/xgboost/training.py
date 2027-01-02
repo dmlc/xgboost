@@ -436,7 +436,8 @@ def mknfold(
             raise XGBoostError(
                 "`stratified=True` requires a label, but the data has no label "
                 "(for example `survival:aft` data with label bounds only). "
-                "Use `stratified=False` or pass a splitter through `folds`."
+                "Use `stratified=False` or pass precomputed fold indices "
+                "through `folds`."
             )
         splits = list(sfk.split(X=label, y=label))
         in_idset = [x[0] for x in splits]
