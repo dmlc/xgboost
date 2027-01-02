@@ -26,9 +26,7 @@ BatchSet<EllpackPage> SparsePageDMatrix::GetEllpackBatches(Context const* ctx,
 
   if (!cache_info_.at(id)->written || detail::RegenGHist(batch_param_, param)) {
     this->InitializeSparsePage(ctx);
-    // reinitialize the cache
-    cache_info_.erase(id);
-    id = MakeCache(this, ".ellpack.page", on_host_, cache_prefix_, &cache_info_);
+    cache_info_.at(id) = cache_info_.at(id)->Regenerate();
     LOG(INFO) << "Generating new a Ellpack page.";
     std::shared_ptr<common::HistogramCuts> cuts;
     if (!param.hess.empty()) {

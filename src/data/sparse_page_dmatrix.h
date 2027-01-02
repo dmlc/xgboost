@@ -88,8 +88,6 @@ class SparsePageDMatrix : public DMatrix {
   explicit SparsePageDMatrix(DataIterHandle iter, DMatrixHandle proxy, DataIterResetCallback *reset,
                              XGDMatrixCallbackNext *next, ExtMemConfig const &config);
 
-  ~SparsePageDMatrix() override;
-
   [[nodiscard]] MetaInfo &Info() override;
   [[nodiscard]] const MetaInfo &Info() const override;
   [[nodiscard]] Context const *Ctx() const override { return &fmat_ctx_; }
