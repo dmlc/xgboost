@@ -33,5 +33,6 @@ DMLC_REGISTRY_LINK_TAG(updater_quantile_hist);
 DMLC_REGISTRY_LINK_TAG(updater_approx);
 #ifdef XGBOOST_USE_CUDA
 DMLC_REGISTRY_LINK_TAG(updater_gpu_hist);
+DMLC_REGISTRY_LINK_TAG(updater_refresh_kernel_cuda);
 #endif  // XGBOOST_USE_CUDA
 }  // namespace xgboost::tree

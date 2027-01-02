@@ -4,10 +4,14 @@
  * \brief refresh the statistics and leaf value on the tree on the dataset
  * \author Tianqi Chen
  */
+#include "updater_refresh.h"  // for RefreshStatsKernel
+
 #include <limits>
+#include <utility>  // for move
 #include <vector>
 
 #include "../collective/allreduce.h"
+#include "../common/kernel.h"  // for DispatchKernel, KernelRegistration
 #include "../common/threading_utils.h"
 #include "../predictor/predict_fn.h"
 #include "../tree/tree_view.h"  // for ScalarTreeView
@@ -21,6 +25,91 @@
 namespace xgboost::tree {
 
 DMLC_REGISTRY_FILE_TAG(updater_refresh);
+
+namespace {
+inline bst_node_t AddStats(const RegTree &tree, const RegTree::FVec &feat,
+                           const std::vector<GradientPair> &gpair, const MetaInfo &,
+                           const bst_uint ridx, GradStats *gstats) {
+  // start from groups that belongs to current data
+  auto pid = RegTree::kRoot;
+  gstats[pid].Add(gpair[ridx]);
+  // traverse tree
+  auto sc_tree = tree.HostScView();
+  while (!sc_tree.IsLeaf(pid)) {
+    unsigned split_index = sc_tree.SplitIndex(pid);
+    pid =
+        predictor::GetNextNode<true, true>(sc_tree, pid, feat.GetFvalue(split_index), sc_tree.cats);
+    gstats[pid].Add(gpair[ridx]);
+  }
+  return pid;
+}
+
+std::vector<GradStats> RefreshStatsCPU(Context const *ctx,
+                                       linalg::Matrix<GradientPair> const &gpair, DMatrix *p_fmat,
+                                       const std::vector<RegTree *> &trees,
+                                       common::Span<HostDeviceVector<bst_node_t>> out_position) {
+  const std::vector<GradientPair> &gpair_h = gpair.Data()->ConstHostVector();
+  // Thread local variables.
+  std::vector<std::vector<GradStats>> stemp;
+  std::vector<RegTree::FVec> fvec_temp;
+  // setup temp space for each thread
+  const int nthread = ctx->Threads();
+  fvec_temp.resize(nthread, RegTree::FVec());
+  stemp.resize(nthread, std::vector<GradStats>());
+
+  bst_node_t num_nodes = 0;
+  for (auto tree : trees) {
+    num_nodes += tree->NumNodes();
+  }
+  common::ParallelFor(nthread, nthread, [&](auto tid) {
+    stemp[tid].resize(num_nodes);
+    std::fill(stemp[tid].begin(), stemp[tid].end(), GradStats{});
+    fvec_temp[tid].Init(trees.front()->NumFeatures());
+  });
+
+  const MetaInfo &info = p_fmat->Info();
+  std::vector<std::vector<bst_node_t> *> h_position(trees.size());
+  for (std::size_t i = 0; i < trees.size(); ++i) {
+    auto &position = out_position[i].HostVector();
+    position.resize(info.num_row_);
+    h_position[i] = &position;
+  }
+
+  // start accumulating statistics
+  for (const auto &batch : p_fmat->GetBatches<SparsePage>()) {
+    auto page = batch.GetView();
+    CHECK_LT(batch.Size(), std::numeric_limits<unsigned>::max());
+    common::ParallelFor(
+        batch.Size(), ctx->Threads(), common::WithWorker([&](auto i, common::Worker worker) {
+          SparsePage::Inst inst = page[i];
+          const int tid = worker.Id();
+          const auto ridx = static_cast<bst_uint>(batch.base_rowid + i);
+          RegTree::FVec &feats = fvec_temp[tid];
+          feats.Fill(inst);
+          bst_node_t offset = 0;
+          for (std::size_t tree_idx = 0; tree_idx < trees.size(); ++tree_idx) {
+            auto tree = trees[tree_idx];
+            auto leaf =
+                AddStats(*tree, feats, gpair_h, info, ridx, dmlc::BeginPtr(stemp[tid]) + offset);
+            (*h_position[tree_idx])[ridx] = SamplePosition::Encode(leaf, true);
+            offset += tree->NumNodes();
+          }
+          feats.Drop();
+        }));
+  }
+
+  // aggregate the statistics
+  common::ParallelFor(num_nodes, ctx->Threads(), [&](int nid) {
+    for (int tid = 1; tid < nthread; ++tid) {
+      stemp[0][nid].Add(stemp[tid][nid]);
+    }
+  });
+  return std::move(stemp[0]);
+}
+
+common::KernelRegistration<RefreshStatsKernel> const kRefreshStatsCPU{DeviceOrd::kCPU,
+                                                                      &RefreshStatsCPU};
+}  // namespace
 
 /*! \brief pruner that prunes a tree after growing finishes */
 class TreeRefresher : public TreeUpdater {
@@ -44,66 +133,11 @@ class TreeRefresher : public TreeUpdater {
 
     auto gpair = in_gpair->Grad();
     CHECK_EQ(gpair->Shape(1), 1) << MTNotImplemented();
-    const std::vector<GradientPair> &gpair_h = gpair->Data()->ConstHostVector();
-    // Thread local variables.
-    std::vector<std::vector<GradStats>> stemp;
-    std::vector<RegTree::FVec> fvec_temp;
-    // setup temp space for each thread
-    const int nthread = ctx_->Threads();
-    fvec_temp.resize(nthread, RegTree::FVec());
-    stemp.resize(nthread, std::vector<GradStats>());
-
-    bst_node_t num_nodes = 0;
-    for (auto tree : trees) {
-      num_nodes += tree->NumNodes();
-    }
-    common::ParallelFor(nthread, nthread, [&](auto tid) {
-      stemp[tid].resize(num_nodes);
-      std::fill(stemp[tid].begin(), stemp[tid].end(), GradStats{});
-      fvec_temp[tid].Init(trees.front()->NumFeatures());
-    });
-
     CHECK_EQ(out_position.size(), trees.size());
-    const MetaInfo &info = p_fmat->Info();
-    std::vector<std::vector<bst_node_t> *> h_position(trees.size());
-    for (std::size_t i = 0; i < trees.size(); ++i) {
-      auto &position = out_position[i].HostVector();
-      position.resize(info.num_row_);
-      h_position[i] = &position;
-    }
-
-    // start accumulating statistics
-    for (const auto &batch : p_fmat->GetBatches<SparsePage>()) {
-      auto page = batch.GetView();
-      CHECK_LT(batch.Size(), std::numeric_limits<unsigned>::max());
-      common::ParallelFor(
-          batch.Size(), ctx_->Threads(), common::WithWorker([&](auto i, common::Worker worker) {
-            SparsePage::Inst inst = page[i];
-            const int tid = worker.Id();
-            const auto ridx = static_cast<bst_uint>(batch.base_rowid + i);
-            RegTree::FVec &feats = fvec_temp[tid];
-            feats.Fill(inst);
-            bst_node_t offset = 0;
-            for (std::size_t tree_idx = 0; tree_idx < trees.size(); ++tree_idx) {
-              auto tree = trees[tree_idx];
-              auto leaf =
-                  AddStats(*tree, feats, gpair_h, info, ridx, dmlc::BeginPtr(stemp[tid]) + offset);
-              (*h_position[tree_idx])[ridx] = SamplePosition::Encode(leaf, true);
-              offset += tree->NumNodes();
-            }
-            feats.Drop();
-          }));
-    }
-
-    // aggregate the statistics
-    common::ParallelFor(num_nodes, ctx_->Threads(), [&](int nid) {
-      for (int tid = 1; tid < nthread; ++tid) {
-        stemp[0][nid].Add(stemp[tid][nid]);
-      }
-    });
+    auto sum_grad =
+        common::DispatchKernel<RefreshStatsKernel>(ctx_, *gpair, p_fmat, trees, out_position);
 
     // Synchronize the aggregated result.
-    auto &sum_grad = stemp[0];
     // x2 for gradient and hessian.
     auto rc = collective::Allreduce(
         ctx_, linalg::MakeVec(&sum_grad.data()->sum_grad, sum_grad.size() * 2),
@@ -117,22 +151,6 @@ class TreeRefresher : public TreeUpdater {
   }
 
  private:
-  inline static bst_node_t AddStats(const RegTree &tree, const RegTree::FVec &feat,
-                                    const std::vector<GradientPair> &gpair, const MetaInfo &,
-                                    const bst_uint ridx, GradStats *gstats) {
-    // start from groups that belongs to current data
-    auto pid = RegTree::kRoot;
-    gstats[pid].Add(gpair[ridx]);
-    // traverse tree
-    auto sc_tree = tree.HostScView();
-    while (!sc_tree.IsLeaf(pid)) {
-      unsigned split_index = sc_tree.SplitIndex(pid);
-      pid = predictor::GetNextNode<true, true>(sc_tree, pid, feat.GetFvalue(split_index),
-                                               sc_tree.cats);
-      gstats[pid].Add(gpair[ridx]);
-    }
-    return pid;
-  }
   void Refresh(TrainParam const *param, const GradStats *gstats, int nid, RegTree *p_tree) {
     RegTree &tree = *p_tree;
     tree.Stat(nid).base_weight = static_cast<bst_float>(CalcWeight(*param, gstats[nid]));
