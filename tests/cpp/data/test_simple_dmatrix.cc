@@ -3,9 +3,11 @@
  */
 #include <xgboost/data.h>
 
-#include <array>   // std::array
-#include <limits>  // std::numeric_limits
-#include <memory>  // std::unique_ptr
+#include <algorithm>  // std::fill_n
+#include <array>      // std::array
+#include <limits>     // std::numeric_limits
+#include <memory>     // std::unique_ptr
+#include <vector>     // std::vector
 
 #include "../../../src/data/adapter.h"         // ArrayAdapter
 #include "../../../src/data/simple_dmatrix.h"  // SimpleDMatrix
@@ -13,6 +15,7 @@
 #include "../filesystem.h"                     // for TemporaryDirectory
 #include "../helpers.h"                        // RandomDataGenerator,CreateSimpleTestData
 #include "xgboost/base.h"
+#include "xgboost/c_api.h"               // for XGDMatrixSetDenseInfo
 #include "xgboost/host_device_vector.h"  // HostDeviceVector
 #include "xgboost/string_view.h"         // StringView
 
@@ -368,4 +371,43 @@ TEST(SimpleDMatrix, Threads) {
   std::unique_ptr<DMatrix> p_fmat{
       DMatrix::Create(&adapter, std::numeric_limits<float>::quiet_NaN(), 0, "")};
   ASSERT_EQ(p_fmat->Ctx()->Threads(), AllThreadsForTest());
+}
+
+namespace {
+// Get the cuts at the beginning of a training.
+[[nodiscard]] std::vector<float> GetCutsForTraining(DMatrix *p_fmat) {
+  Context ctx;
+  BatchParam param{16, 0.2};
+  param.check_weights = true;
+  auto const &page = *p_fmat->GetBatches<GHistIndexMatrix>(&ctx, param).begin();
+  return page.cut.Values();
+}
+}  // namespace
+
+TEST(SimpleDMatrix, NewWeightsDistributed) {
+  std::vector<std::vector<float>> results(2);
+  collective::TestDistributedGlobal(2, [&] {
+    auto rank = collective::GetRank();
+    auto p_fmat = RandomDataGenerator{1024, 1, 0.0f}.Seed(rank).GenerateDMatrix();
+    auto old_cuts = GetCutsForTraining(p_fmat.get());
+    // Only one of the workers has new weights.
+    if (rank == 0) {
+      std::vector<float> weights(p_fmat->Info().num_row_, 1e-3f);
+      std::fill_n(weights.begin(), 8, 1.0f);
+      p_fmat->SetInfo("weight", linalg::Make1dInterface(weights.data(), weights.size()));
+    }
+    results[rank] = GetCutsForTraining(p_fmat.get());
+    EXPECT_NE(old_cuts, results[rank]);
+  });
+  ASSERT_EQ(results[0], results[1]);
+}
+
+TEST(SimpleDMatrix, NewWeightsDenseInfo) {
+  auto p_fmat = RandomDataGenerator{1024, 1, 0.0f}.GenerateDMatrix();
+  auto old_cuts = GetCutsForTraining(p_fmat.get());
+  std::vector<float> weights(p_fmat->Info().num_row_, 1e-3f);
+  std::fill_n(weights.begin(), 8, 1.0f);
+  // Deprecated C function.
+  ASSERT_EQ(XGDMatrixSetDenseInfo(&p_fmat, "weight", weights.data(), weights.size(), 1), 0);
+  ASSERT_NE(old_cuts, GetCutsForTraining(p_fmat.get()));
 }

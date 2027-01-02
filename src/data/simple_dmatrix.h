@@ -31,6 +31,7 @@ class SimpleDMatrix : public DMatrix {
   MetaInfo& Info() override;
   const MetaInfo& Info() const override;
   Context const* Ctx() const override { return &fmat_ctx_; }
+  void SetInfo(const char* key, std::string const& interface_str) override;
 
   DMatrix* Slice(common::Span<int32_t const> ridxs) override;
 
@@ -53,6 +54,13 @@ class SimpleDMatrix : public DMatrix {
   std::shared_ptr<EllpackPage> ellpack_page_{nullptr};
   std::shared_ptr<GHistIndexMatrix> gradient_index_{nullptr};
   BatchParam batch_param_;
+  // Whether the weights have changed since the gradient index was generated.
+  bool weights_changed_{false};
+  // Whether a QuantileDMatrix has copied the cuts. They must stay the same to match its bins.
+  bool is_ref_{false};
+
+  // Whether the gradient index must be generated again because of the weights.
+  [[nodiscard]] bool CheckWeights(Context const* ctx, BatchParam const& param) const;
 
   bool EllpackExists() const override { return static_cast<bool>(ellpack_page_); }
   bool GHistIndexExists() const override { return static_cast<bool>(gradient_index_); }
