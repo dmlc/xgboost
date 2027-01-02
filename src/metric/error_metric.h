@@ -6,8 +6,10 @@
 #ifndef XGBOOST_METRIC_ERROR_METRIC_H_
 #define XGBOOST_METRIC_ERROR_METRIC_H_
 
-#include <cstdio>   // for sscanf
-#include <sstream>  // for ostringstream
+#include <cmath>    // for fpclassify
+#include <limits>   // for numeric_limits
+#include <locale>   // for locale
+#include <sstream>  // for istringstream, ostringstream
 #include <string>   // for string
 
 #include "elementwise_metric.h"  // for elementwise kernels
@@ -17,7 +19,7 @@ namespace xgboost::metric {
 struct EvalError {
   explicit EvalError(const char* param) {
     if (param != nullptr) {
-      CHECK_EQ(sscanf(param, "%f", &threshold_), 1)
+      CHECK(ParseThreshold(param, &threshold_))
           << "unable to parse the threshold value for the error metric";
       has_param_ = true;
     } else {
@@ -26,16 +28,26 @@ struct EvalError {
     }
   }
   [[nodiscard]] const char* Name() const {
-    static thread_local std::string name;
-    if (has_param_) {
-      std::ostringstream os;
-      os << "error";
-      if (threshold_ != 0.5f) os << '@' << threshold_;
-      name = os.str();
-      return name.c_str();
-    } else {
+    if (!has_param_ || threshold_ == 0.5f) {
       return "error";
     }
+    // The metric name is also its saved configuration. Keep the usual six significant
+    // digits when possible, but add enough digits to recover the threshold exactly.
+    static thread_local std::string name;
+    constexpr auto kMaxDigits = std::numeric_limits<bst_float>::max_digits10;
+    for (int digits = 6; digits <= kMaxDigits; ++digits) {
+      std::ostringstream out;
+      out.imbue(std::locale::classic());
+      out.precision(digits);
+      out << threshold_;
+      auto value = out.str();
+      bst_float parsed;
+      if (digits == kMaxDigits || (ParseThreshold(value, &parsed) && parsed == threshold_)) {
+        name = "error@" + value;
+        break;
+      }
+    }
+    return name.c_str();
   }
 
   [[nodiscard]] XGBOOST_DEVICE bst_float operator()(bst_float label, bst_float pred) const {
@@ -46,6 +58,20 @@ struct EvalError {
   static double GetFinal(double esum, double wsum) { return wsum == 0 ? esum : esum / wsum; }
 
  private:
+  static bool ParseThreshold(std::string value, bst_float* threshold) {
+    // Preserve the optional float suffix accepted by error@0.5f.
+    if (!value.empty() && (value.back() == 'f' || value.back() == 'F')) {
+      value.pop_back();
+    }
+    std::istringstream in{value};
+    in.imbue(std::locale::classic());
+    *threshold = 0.0f;
+    in >> *threshold;
+    // libc++ can set failbit for underflow while still storing the correctly
+    // rounded subnormal. Parsing again through double can round it twice.
+    return in.eof() && (in || std::fpclassify(*threshold) == FP_SUBNORMAL);
+  }
+
   bst_float threshold_;
   bool has_param_;
 };
