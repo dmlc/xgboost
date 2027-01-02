@@ -465,8 +465,21 @@ def pandas_pa_type(ser: Any) -> np.ndarray:
     # no copy in __arrow_array__
     # ArrowExtensionArray._data is a chunked array
     aa: "pa.ChunkedArray" = d_array.__arrow_array__()
-    # combine_chunks takes the most significant amount of time
-    chunk: "pa.Array" = aa.combine_chunks()
+    if (
+        aa.num_chunks == 1
+        and len(aa) > 0
+        and getattr(aa, "is_cpu", False)
+        and aa.null_count == 0
+        and (
+            pa.types.is_integer(aa.type)
+            or pa.types.is_float32(aa.type)
+            or pa.types.is_float64(aa.type)
+        )
+    ):
+        # Concatenation copies the values buffer even for a single chunk.
+        chunk = aa.chunk(0)
+    else:
+        chunk = aa.combine_chunks()
     # When there's null value, we have to use copy
     zero_copy = chunk.null_count == 0 and not pa.types.is_boolean(chunk.type)
     # Alternately, we can use chunk.buffers(), which returns a list of buffers and

@@ -454,6 +454,34 @@ class TestPandas:
                 np.testing.assert_allclose(m_orig.get_label(), m_etype.get_label())
                 np.testing.assert_allclose(m_etype.get_label(), y.values)
 
+    @pytest.mark.skipif(**tm.no_arrow())
+    @pytest.mark.parametrize("dtype", [np.int64, np.uint64, np.float32, np.float64])
+    def test_pyarrow_single_chunk_slice(self, dtype: Type) -> None:
+        import pyarrow as pa
+
+        from xgboost.data import pandas_pa_type
+
+        def convert() -> np.ndarray:
+            chunk = pa.array([90, 3, 10, 5, 14, 70], type=pa.from_numpy_dtype(dtype))
+            chunk = chunk.slice(1, 4)
+            series = pd.Series(pd.arrays.ArrowExtensionArray(chunk), copy=False)
+            arrow = series.array.__arrow_array__()
+            assert arrow.num_chunks == 1
+            source = arrow.chunk(0)
+            assert source.offset != 0
+            actual = pandas_pa_type(series)
+            if getattr(arrow, "is_cpu", False):
+                expected_ptr = (
+                    source.buffers()[1].address + source.offset * actual.itemsize
+                )
+                assert actual.ctypes.data == expected_ptr
+            return actual
+
+        actual = convert()
+        assert actual.dtype == np.dtype(dtype)
+        assert not actual.flags.writeable
+        np.testing.assert_array_equal(actual, np.array([3, 10, 5, 14], dtype=dtype))
+
     @pytest.mark.parametrize("DMatrixT", [xgb.DMatrix, xgb.QuantileDMatrix])
     def test_mixed_type(self, DMatrixT: Type[xgb.DMatrix]) -> None:
         f0 = np.arange(0, 4)
