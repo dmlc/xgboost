@@ -307,6 +307,55 @@ def groups_to_rows(groups: np.ndarray, boundaries: np.ndarray) -> np.ndarray:
     return np.concatenate([np.arange(boundaries[g], boundaries[g + 1]) for g in groups])
 
 
+def rows_to_groups(rows: np.ndarray, boundaries: np.ndarray) -> np.ndarray:
+    """
+    Convert row indexes to the indexes of the query groups they cover
+    :param rows: row indexes of a fold
+    :param boundaries: rows index limits of each group
+    :return: group indexes
+    """
+    rows = np.asarray(rows)
+    if (
+        rows.size == 0
+        or rows.dtype.kind not in "iu"
+        or rows.min() < 0
+        or rows.max() >= boundaries[-1]
+    ):
+        raise ValueError(
+            "Cross-validation folds must be non-empty arrays of row indexes within "
+            "the data."
+        )
+    groups = np.unique(np.searchsorted(boundaries, rows, side="right") - 1)
+    if not np.array_equal(np.sort(rows), groups_to_rows(groups, boundaries)):
+        raise ValueError(
+            "When the data has query groups (qid or group), each cross-validation "
+            "fold must contain every row of its query groups exactly once."
+        )
+    return groups
+
+
+def _get_group_weights(dall: DMatrix) -> Optional[np.ndarray]:
+    # Ranking weights are defined per query group. Slicing selects rows, so the
+    # weights are assigned to each fold along with its groups.
+    group_weights = dall.get_weight()
+    if group_weights.size != len(dall.get_uint_info("group_ptr")) - 1:
+        return None
+    return group_weights
+
+
+def _slice_groups(
+    dall: DMatrix,
+    groups: np.ndarray,
+    boundaries: np.ndarray,
+    group_weights: Optional[np.ndarray],
+) -> DMatrix:
+    dmat = dall.slice(groups_to_rows(groups, boundaries), allow_groups=True)
+    dmat.set_group(np.diff(boundaries)[groups])
+    if group_weights is not None:
+        dmat.set_weight(group_weights[groups])
+    return dmat
+
+
 def mkgroupfold(
     *,
     dall: DMatrix,
@@ -323,11 +372,7 @@ def mkgroupfold(
     # we have groups for pairwise ranking... get a list of the group indexes
     group_boundaries = dall.get_uint_info("group_ptr")
     group_sizes = np.diff(group_boundaries)
-    # Ranking weights are defined per query group. Slicing selects rows, so the
-    # weights are assigned to each fold below, along with its groups.
-    group_weights = dall.get_weight()
-    if group_weights.size != group_sizes.size:
-        group_weights = None
+    group_weights = _get_group_weights(dall)
 
     if shuffle is True:
         idx = np.random.permutation(len(group_sizes))
@@ -340,25 +385,13 @@ def mkgroupfold(
         np.concatenate([out_group_idset[i] for i in range(nfold) if k != i])
         for k in range(nfold)
     ]
-    # from the group indexes, convert them to row indexes
-    in_idset = [
-        groups_to_rows(in_groups, group_boundaries) for in_groups in in_group_idset
-    ]
-    out_idset = [
-        groups_to_rows(out_groups, group_boundaries) for out_groups in out_group_idset
-    ]
 
     # build the folds by taking the appropriate slices
     ret = []
     for k in range(nfold):
         # perform the slicing using the indexes determined by the above methods
-        dtrain = dall.slice(in_idset[k], allow_groups=True)
-        dtrain.set_group(group_sizes[in_group_idset[k]])
-        dtest = dall.slice(out_idset[k], allow_groups=True)
-        dtest.set_group(group_sizes[out_group_idset[k]])
-        if group_weights is not None:
-            dtrain.set_weight(group_weights[in_group_idset[k]])
-            dtest.set_weight(group_weights[out_group_idset[k]])
+        dtrain = _slice_groups(dall, in_group_idset[k], group_boundaries, group_weights)
+        dtest = _slice_groups(dall, out_group_idset[k], group_boundaries, group_weights)
         # run preprocessing on the data set if needed
         if fpreproc is not None:
             dtrain, dtest, tparam = fpreproc(dtrain, dtest, param.copy())
@@ -386,10 +419,17 @@ def mknfold(
     """
     evals = list(evals)
     np.random.seed(seed)
+    group_boundaries = dall.get_uint_info("group_ptr")
+    has_groups = len(group_boundaries) > 1
+    if has_groups and stratified:
+        raise ValueError(
+            "Stratified cross-validation is not supported for data with query "
+            "groups. Pass `folds` that keep each query group whole instead."
+        )
 
     if stratified is False and folds is None:
         # Do standard k-fold cross validation. Automatically determine the folds.
-        if len(dall.get_uint_info("group_ptr")) > 1:
+        if has_groups:
             return mkgroupfold(
                 dall=dall,
                 nfold=nfold,
@@ -415,7 +455,15 @@ def mknfold(
             out_idset = [x[1] for x in folds]
         except TypeError:
             # Custom stratification using Sklearn KFoldSplit object
-            splits = list(folds.split(X=dall.get_label(), y=dall.get_label()))
+            split_kwargs = {}
+            if has_groups:
+                # Query group of each row, for group-aware splitters like GroupKFold.
+                split_kwargs["groups"] = np.repeat(
+                    np.arange(len(group_boundaries) - 1), np.diff(group_boundaries)
+                )
+            splits = list(
+                folds.split(X=dall.get_label(), y=dall.get_label(), **split_kwargs)
+            )
             in_idset = [x[0] for x in splits]
             out_idset = [x[1] for x in splits]
         nfold = len(out_idset)
@@ -436,11 +484,27 @@ def mknfold(
         out_idset = [x[1] for x in splits]
         nfold = len(out_idset)
 
+    group_weights = _get_group_weights(dall)
     ret = []
     for k in range(nfold):
         # perform the slicing using the indexes determined by the above methods
-        dtrain = dall.slice(in_idset[k])
-        dtest = dall.slice(out_idset[k])
+        if has_groups:
+            # Custom folds on ranking data must keep whole query groups.
+            dtrain = _slice_groups(
+                dall,
+                rows_to_groups(in_idset[k], group_boundaries),
+                group_boundaries,
+                group_weights,
+            )
+            dtest = _slice_groups(
+                dall,
+                rows_to_groups(out_idset[k], group_boundaries),
+                group_boundaries,
+                group_weights,
+            )
+        else:
+            dtrain = dall.slice(in_idset[k])
+            dtest = dall.slice(out_idset[k])
         # run preprocessing on the data set if needed
         if fpreproc is not None:
             dtrain, dtest, tparam = fpreproc(dtrain, dtest, param.copy())
@@ -495,6 +559,9 @@ def cv(
         Each tuple is ``(in,out)`` where ``in`` is a list of indices to be used
         as the training samples for the ``n`` th fold and ``out`` is a list of
         indices to be used as the testing samples for the ``n`` th fold.
+        For data with query groups (``qid`` or ``group``), each fold must contain
+        whole query groups, and an sklearn splitter receives the query group of
+        each row as ``groups``, so ``GroupKFold`` can be used.
     metrics : string or list of strings
         Evaluation metrics to be watched in CV.
     obj :
