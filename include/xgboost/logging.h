@@ -1,5 +1,5 @@
 /*!
- * Copyright (c) 2015-2019 by Contributors
+ * Copyright 2015-2027, XGBoost Contributors
  * \file logging.h
  *
  * \brief defines console logging options for xgboost.  Use to enforce unified print
@@ -63,11 +63,6 @@ class ConsoleLogger : public BaseLogger {
   ~ConsoleLogger();
 };
 
-class TrackerLogger : public BaseLogger {
- public:
-  ~TrackerLogger();
-};
-
 // custom logging callback; disabled for R wrapper
 #if !defined(XGBOOST_STRICT_R_MODE) || XGBOOST_STRICT_R_MODE == 0
 class LogCallbackRegistry {
@@ -122,8 +117,6 @@ using LogCallbackRegistryStore = dmlc::ThreadLocalStore<LogCallbackRegistry>;
 
 // Enable LOG(CONSOLE) for print messages to console.
 #define LOG_CONSOLE ::xgboost::ConsoleLogger(::xgboost::ConsoleLogger::LogVerbosity::kIgnore)
-// Enable LOG(TRACKER) for print messages to tracker
-#define LOG_TRACKER ::xgboost::TrackerLogger()
 
 #if defined(CHECK)
 #undef CHECK

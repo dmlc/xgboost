@@ -7,18 +7,29 @@
 #ifndef XGBOOST_COMMON_MATH_H_
 #define XGBOOST_COMMON_MATH_H_
 
-#include <xgboost/base.h>  // for XGBOOST_DEVICE
+#include <xgboost/base.h>     // for XGBOOST_DEVICE
+#include <xgboost/windefs.h>  // for xgboost_IS_WIN
 
 #include <algorithm>    // for max
-#include <cmath>        // for exp, abs, log, lgamma
+#include <cmath>        // for exp, abs, log, lgamma, lgamma_r
 #include <cstdint>      // for uint32_t
-#include <cstring>      // for memcpy
 #include <limits>       // for numeric_limits
 #include <type_traits>  // for is_floating_point_v, conditional, is_signed, is_same, declval
 #include <utility>      // for pair
 
-namespace xgboost {
-namespace common {
+#if defined(XGBOOST_USE_CUDA)
+
+#include <cuda/std/cmath>  // for lgamma
+
+#endif  // defined(XGBOOST_USE_CUDA)
+
+#if defined(_MSC_VER)
+
+#include <cstring>  // for memcpy
+
+#endif  // defined(_MSC_VER)
+
+namespace xgboost::common {
 
 template <typename T>
 XGBOOST_DEVICE T Sqr(T const &w) {
@@ -166,6 +177,10 @@ XGBOOST_DEVICE bool inline CheckNAN(float x) {
 #elif defined(_MSC_VER)
   std::uint32_t bits;
   std::memcpy(&bits, &x, sizeof(bits));
+  // An optimization for MSVC
+  // - 0x7fffffff clears the sign bit
+  // - 0x7f800000 represents positive infinity
+  // Any larger magnitude bit pattern represents NaN.
   return (bits & 0x7fffffffu) > 0x7f800000u;
 #else
   return std::isnan(x);
@@ -180,33 +195,15 @@ XGBOOST_DEVICE bool inline CheckNAN(double x) {
 #endif  // defined(__CUDA_ARCH__)
 }
 
-// CPU-only R builds use R's lgammafn.
-#if XGBOOST_STRICT_R_MODE && !defined(XGBOOST_USE_CUDA)
-double LogGamma(double v);
-
-#else  // Not R or R with GPU.
-
-template <typename T>
-XGBOOST_DEVICE inline T LogGamma(T v) {
-#ifdef _MSC_VER
-
-#if _MSC_VER >= 1800
-  return lgamma(v);
+XGBOOST_DEVICE inline double LogGamma(double v) {
+#if defined(__CUDA_ARCH__)
+  return cuda::std::lgamma(v);
+#elif defined(xgboost_IS_WIN)
+  return std::lgamma(v);
 #else
-#pragma message(                                              \
-    "Warning: lgamma function was not available until VS2013" \
-    ", poisson regression will be disabled")
-  utils::Error("lgamma function was not available until VS2013");
-  return static_cast<T>(1.0);
-#endif  // _MSC_VER >= 1800
-
-#else
-  return lgamma(v);
-#endif  // _MSC_VER
+  int sign;
+  return ::lgamma_r(v, &sign);
+#endif
 }
-
-#endif  // XGBOOST_STRICT_R_MODE && !defined(XGBOOST_USE_CUDA)
-
-}  // namespace common
-}  // namespace xgboost
+}  // namespace xgboost::common
 #endif  // XGBOOST_COMMON_MATH_H_

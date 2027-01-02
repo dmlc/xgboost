@@ -1,18 +1,13 @@
 /**
  * Copyright 2015-2027, XGBoost Contributors
- * @brief R-specific logging and math functions for libxgboost.
+ * @brief R-specific logging for libxgboost.
  */
 
 #include <R_ext/Print.h>      // for REprintf, Rprintf
 #include <dmlc/logging.h>     // for CustomLogMessage
-#include <xgboost/logging.h>  // for ConsoleLogger, TrackerLogger
+#include <xgboost/logging.h>  // for ConsoleLogger
 
 #include <string>  // for string
-
-#include "../../src/common/math.h"  // for LogGamma
-
-// Include Rmath.h last because its beta macro conflicts with std::beta.
-#include <Rmath.h>  // for lgammafn
 
 // redirect the messages to R's console.
 namespace dmlc {
@@ -29,11 +24,4 @@ ConsoleLogger::~ConsoleLogger() {
     }
   }
 }
-TrackerLogger::~TrackerLogger() { dmlc::CustomLogMessage::Log(log_stream_.str()); }
-
-#if !defined(XGBOOST_USE_CUDA)
-namespace common {
-double LogGamma(double v) { return lgammafn(v); }
-}  // namespace common
-#endif  // !defined(XGBOOST_USE_CUDA)
 }  // namespace xgboost
