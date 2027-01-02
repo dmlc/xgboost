@@ -1,5 +1,5 @@
 /**
- * Copyright 2018-2026, XGBoost contributors
+ * Copyright 2018-2027, XGBoost contributors
  */
 #pragma once
 #include <xgboost/json.h>
@@ -253,6 +253,8 @@ inline void VerifyPoissonNegLogLik(DeviceOrd device) {
   xgboost::Metric *metric = xgboost::Metric::Create("poisson-nloglik", &ctx);
   metric->Configure({});
   ASSERT_STREQ(metric->Name(), "poisson-nloglik");
+  // With a unit rate and two events, the log-factorial term is log(2!).
+  EXPECT_FLOAT_EQ(GetMetricEval(metric, {1}, {2}, {}, {}), 1.0f + std::log(2.0f));
   auto inf = std::numeric_limits<bst_float>::infinity();
   EXPECT_EQ(GetMetricEval(metric, {inf}, {1}, {}, {}), inf);
   EXPECT_NEAR(GetMetricEval(metric, {0, 1}, {0, 1}, {}, {}), 0.5f, 1e-10);
