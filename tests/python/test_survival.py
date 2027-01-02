@@ -120,6 +120,27 @@ def test_aft_survival_toy_data(
         assert gather_split_thresholds(tree).issubset({2.5, 3.5, 4.5})
 
 
+def test_cox_tied_times_row_order() -> None:
+    rng = np.random.default_rng(1994)
+    X = rng.normal(size=(512, 4))
+    # Times recorded in whole units, each of them is shared by many events.
+    time = np.ceil(rng.exponential(np.exp(-X[:, 0])) * 4).clip(1, 12)
+    y = np.where(rng.random(512) < 0.6, time, -time)
+
+    def fit(order: np.ndarray) -> np.ndarray:
+        Xy = xgb.DMatrix(X[order], y[order])
+        booster = xgb.train(
+            {"objective": "survival:cox", "max_depth": 3, "tree_method": "exact"}, Xy, 8
+        )
+        return booster.predict(xgb.DMatrix(X), output_margin=True)
+
+    order = np.arange(512)
+    # Events first, then events last within each of the tied times.
+    np.testing.assert_allclose(
+        fit(order[np.argsort(-y)]), fit(order[np.argsort(y)]), rtol=1e-3, atol=1e-3
+    )
+
+
 def test_aft_empty_dmatrix():
     X = np.array([]).reshape((0, 2))
     y_lower, y_upper = np.array([]), np.array([])
