@@ -1,0 +1,57 @@
+name: Python tests
+
+on:
+  push:
+    branches:
+      - master
+      - 'release_*'
+  pull_request:
+
+permissions:
+  contents: read # to fetch code (actions/checkout)
+
+defaults:
+  run:
+    shell: bash -l {0}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python-sdist-test:
+    runs-on: ${{ matrix.os }}
+    name: Test installing Python XGBoost from the source distribution (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15-intel, windows-latest, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          submodules: 'true'
+      - uses: dmlc/xgboost-devops/actions/miniforge-setup@main
+        with:
+          environment-name: sdist_test
+          environment-file: ops/conda_env/sdist_test.yml
+      - uses: dmlc/xgboost-devops/actions/sccache@main
+        with:
+          cache-key-prefix: ${{ github.job }}-${{ matrix.os }}
+      - name: Build and install XGBoost
+        run: bash ops/pipeline/test-python-sdist.sh
+      - run: sccache --show-stats
+
+  python-system-installation-on-ubuntu:
+    name: Test XGBoost Python package System Installation on Ubuntu
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          submodules: 'true'
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: dmlc/xgboost-devops/actions/sccache@main
+      - run: bash ops/pipeline/test-python-with-sysprefix.sh
+      - run: sccache --show-stats
