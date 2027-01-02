@@ -383,6 +383,23 @@ class TestEvalMetrics:
     def test_expectile_error(self) -> None:
         check_expectile_error("hist", "cpu")
 
+    @pytest.mark.parametrize(
+        "residual,slope,expected", [(1.0, 10000.0, 0.5), (1e-4, 1.0, 5e-9)]
+    )
+    def test_mphe_small_residual(
+        self, residual: float, slope: float, expected: float
+    ) -> None:
+        """Small residuals relative to the slope must not cancel to zero."""
+        Xy = xgb.DMatrix(np.zeros((1, 1)), label=[0], base_margin=[residual])
+        params = {
+            "objective": "reg:pseudohubererror",
+            "eval_metric": "mphe",
+            "huber_slope": slope,
+        }
+        booster = xgb.train(params, Xy, 0)
+        score = float(booster.eval(Xy).split("mphe:")[1])
+        np.testing.assert_allclose(score, expected, rtol=1e-3)
+
     def test_expectile_uniform_convergence(self) -> None:
         rng = np.random.default_rng(42)
         n_samples = 1_000
