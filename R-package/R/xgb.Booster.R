@@ -245,6 +245,13 @@ xgb.get.handle <- function(object) {
 #' If passing `avoid_transpose=TRUE`, then the dimensions in all cases will be in reverse order - for
 #' example, for `predinteraction`, they will be `[nfeats+1, nfeats+1, ngroups, nrows]`
 #' instead of `[nrows, ngroups, nfeats+1, nfeats+1]`.
+#'
+#' For normal predictions, unless passing `outputmargin=TRUE`, the values are on the scale of
+#' the objective's output rather than the raw margin. For example, for objective `survival:cox`
+#' they are hazard ratios (`HR = exp(margin)` in the proportional hazard function
+#' `h(t) = h0(t) * HR`), and for objective `survival:aft` they are predicted survival times
+#' (`exp(margin)`). This does not apply to `predcontrib` and `predinteraction`, which are always
+#' on the raw margin scale, or to `predleaf`, which returns leaf indices.
 #' @seealso [xgb.train()]
 #' @references
 #' 1. Scott M. Lundberg, Su-In Lee, "A Unified Approach to Interpreting Model Predictions",
